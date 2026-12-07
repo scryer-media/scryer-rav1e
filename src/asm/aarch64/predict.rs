@@ -724,3 +724,32 @@ pub(crate) fn pred_cfl_ac<T: Pixel, const XDEC: usize, const YDEC: usize>(
     }
   }
 }
+
+#[test]
+fn chroma_from_luma_abi() {
+  let samples = [63u16; 16 * 16];
+  let mut ac = [0i16; 8 * 8];
+  for (kernel, stride) in [
+    (rav1e_ipred_cfl_ac_420_8bpc_neon as *const (), 16),
+    (rav1e_ipred_cfl_ac_422_8bpc_neon as *const (), 16),
+    (rav1e_ipred_cfl_ac_444_8bpc_neon as *const (), 16),
+    (rav1e_ipred_cfl_ac_420_16bpc_neon as *const (), 32),
+    (rav1e_ipred_cfl_ac_422_16bpc_neon as *const (), 32),
+    (rav1e_ipred_cfl_ac_444_16bpc_neon as *const (), 32),
+  ] {
+    let args = [
+      ac.as_mut_ptr() as usize,
+      samples.as_ptr() as usize,
+      stride,
+      0,
+      0,
+      8,
+      8,
+      0,
+    ];
+    // SAFETY: The source covers 16x16 luma samples for the 8x8 chroma block.
+    unsafe {
+      super::dist::abi::check(kernel, args, "chroma from luma");
+    }
+  }
+}

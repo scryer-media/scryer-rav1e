@@ -189,3 +189,26 @@ cpu_function_lookup_table!(
   default: [None; CDEF_DIST_KERNEL_FNS_LENGTH],
   [NEON]
 );
+
+#[test]
+fn cdef_dist_abi() {
+  use super::abi::{check_distortion, Kernel};
+  for (w, h) in [(4, 4), (4, 8), (8, 4), (8, 8)] {
+    let i = kernel_fn_index(w, h);
+    // SAFETY: These are the low- and high-bit-depth CDEF distortion tables.
+    unsafe {
+      check_distortion(
+        Kernel::Cdef,
+        i,
+        8,
+        CDEF_DIST_KERNEL_FNS_NEON[i].unwrap() as *const (),
+      );
+      check_distortion(
+        Kernel::Cdef,
+        i,
+        12,
+        CDEF_DIST_KERNEL_HBD_FNS_NEON[i].unwrap() as *const (),
+      );
+    }
+  }
+}

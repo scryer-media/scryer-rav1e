@@ -15,6 +15,8 @@ use crate::partition::BlockSize;
 use crate::tiling::*;
 use crate::util::*;
 
+#[cfg(test)]
+pub(super) mod abi;
 mod cdef_dist;
 mod sse;
 
