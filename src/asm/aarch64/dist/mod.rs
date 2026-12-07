@@ -191,7 +191,7 @@ pub fn get_sad<T: Pixel>(
   };
 
   #[cfg(feature = "check_asm")]
-  assert_eq!(dist, ref_dist);
+  assert_eq!(dist, ref_dist, "{w}x{h} bit depth {bit_depth}");
 
   dist
 }
@@ -242,7 +242,7 @@ pub fn get_satd<T: Pixel>(
   };
 
   #[cfg(feature = "check_asm")]
-  assert_eq!(dist, ref_dist);
+  assert_eq!(dist, ref_dist, "{w}x{h} bit depth {bit_depth}");
 
   dist
 }
@@ -626,4 +626,96 @@ mod test {
     neon,
     "neon"
   );
+
+  const SIZES: [(usize, usize); 22] = [
+    (4, 4),
+    (4, 8),
+    (4, 16),
+    (8, 4),
+    (8, 8),
+    (8, 16),
+    (8, 32),
+    (16, 4),
+    (16, 8),
+    (16, 16),
+    (16, 32),
+    (16, 64),
+    (32, 8),
+    (32, 16),
+    (32, 32),
+    (32, 64),
+    (64, 16),
+    (64, 32),
+    (64, 64),
+    (64, 128),
+    (128, 64),
+    (128, 128),
+  ];
+
+  /// Full-range high bit depth input in a strided plane, with the second
+  /// block either independent or a small perturbation of the first, as in
+  /// motion search. The two planes have different strides.
+  fn hbd_full_range(bd: usize) {
+    const STRIDE: usize = 192;
+    const DST_STRIDE: usize = 136;
+    let max = (1u32 << bd) - 1;
+    let mut seed = 0x9e37_79b9_u32;
+    let mut next = || {
+      seed ^= seed << 13;
+      seed ^= seed >> 17;
+      seed ^= seed << 5;
+      seed
+    };
+    let mut failures = Vec::new();
+    for &(w, h) in SIZES.iter() {
+      for round in 0..8 {
+        let src_data: Vec<u16> =
+          (0..STRIDE * h).map(|_| (next() % (max + 1)) as u16).collect();
+        let dst_data: Vec<u16> = src_data
+          .iter()
+          .map(|&s| {
+            if round % 2 == 0 {
+              (next() % (max + 1)) as u16
+            } else {
+              let d = (next() % 65) as i32 - 32;
+              (s as i32 + d).clamp(0, max as i32) as u16
+            }
+          })
+          .collect();
+        let dst_data: Vec<u16> = dst_data
+          .chunks(STRIDE)
+          .flat_map(|row| row[..DST_STRIDE].iter().copied())
+          .collect();
+        let src = Plane::from_slice(&src_data, STRIDE);
+        let dst = Plane::from_slice(&dst_data, DST_STRIDE);
+        let (s, d) = (src.as_region(), dst.as_region());
+        let run = |satd: bool, cpu| {
+          if satd {
+            get_satd(&s, &d, w, h, bd, cpu)
+          } else {
+            get_sad(&s, &d, w, h, bd, cpu)
+          }
+        };
+        for satd in [true, false] {
+          let asm = run(satd, CpuFeatureLevel::NEON);
+          let rust = run(satd, CpuFeatureLevel::RUST);
+          let name = if satd { "satd" } else { "sad" };
+          if asm != rust {
+            failures.push(format!("{name} {w}x{h} round {round}"));
+          }
+        }
+      }
+    }
+    assert!(failures.is_empty(), "bd {bd}: {failures:?}");
+  }
+
+  #[test]
+  fn sad_satd_hbd_full_range_10bit() {
+    hbd_full_range(10);
+  }
+
+  #[test]
+  fn sad_satd_hbd_full_range_12bit() {
+    hbd_full_range(12);
+  }
 }

@@ -11,32 +11,57 @@ use arg_enum_proc_macro::ArgEnum;
 use std::env;
 use std::str::FromStr;
 
+/// Each level implies every level below it. `NEON_DOTPROD` and `NEON_I8MM`
+/// add 8-bit kernels, `SVE2` adds high bit depth kernels.
+#[allow(non_camel_case_types)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, ArgEnum)]
 pub enum CpuFeatureLevel {
   RUST,
   NEON,
+  NEON_DOTPROD,
+  NEON_I8MM,
+  SVE2,
 }
 
 impl CpuFeatureLevel {
   #[cfg(test)]
   pub(crate) const fn all() -> &'static [Self] {
     use CpuFeatureLevel::*;
-    &[RUST, NEON]
+    &[RUST, NEON, NEON_DOTPROD, NEON_I8MM, SVE2]
   }
 
   pub const fn len() -> usize {
-    CpuFeatureLevel::NEON as usize + 1
+    CpuFeatureLevel::SVE2 as usize + 1
   }
 
   #[inline(always)]
   pub fn as_index(self) -> usize {
     self as usize
   }
+
+  /// The highest level this CPU supports, limited to the extensions the
+  /// assembler could build.
+  fn detected() -> CpuFeatureLevel {
+    use std::arch::is_aarch64_feature_detected;
+    let dotprod = cfg!(asm_dotprod) && is_aarch64_feature_detected!("dotprod");
+    let i8mm =
+      dotprod && cfg!(asm_i8mm) && is_aarch64_feature_detected!("i8mm");
+    let sve2 = i8mm && cfg!(asm_sve2) && is_aarch64_feature_detected!("sve2");
+    if sve2 {
+      CpuFeatureLevel::SVE2
+    } else if i8mm {
+      CpuFeatureLevel::NEON_I8MM
+    } else if dotprod {
+      CpuFeatureLevel::NEON_DOTPROD
+    } else {
+      CpuFeatureLevel::NEON
+    }
+  }
 }
 
 impl Default for CpuFeatureLevel {
   fn default() -> CpuFeatureLevel {
-    let detected = CpuFeatureLevel::NEON;
+    let detected = CpuFeatureLevel::detected();
     let manual: CpuFeatureLevel = match env::var("RAV1E_CPU_TARGET") {
       Ok(feature) => CpuFeatureLevel::from_str(&feature).unwrap_or(detected),
       Err(_e) => detected,
@@ -69,7 +94,9 @@ macro_rules! cpu_function_lookup_table {
         out[$key as usize] = $value;
         set[$key as usize] = true;
       )*
-      cpu_function_lookup_table!(waterfall_cpu_features(out, set, [NEON]));
+      cpu_function_lookup_table!(waterfall_cpu_features(
+        out, set, [NEON, NEON_DOTPROD, NEON_I8MM, SVE2]
+      ));
       out
     };
   };
