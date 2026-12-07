@@ -61,8 +61,10 @@ decl_angular_ipred_fn! {
   rav1e_ipred_smooth_8bpc_avx512icl,
   rav1e_ipred_z1_8bpc_ssse3,
   rav1e_ipred_z1_8bpc_avx2,
+  rav1e_ipred_z1_8bpc_avx512icl,
   rav1e_ipred_z3_8bpc_ssse3,
   rav1e_ipred_z3_8bpc_avx2,
+  rav1e_ipred_z3_8bpc_avx512icl,
   rav1e_ipred_paeth_8bpc_ssse3,
   rav1e_ipred_paeth_8bpc_avx2,
   rav1e_ipred_paeth_8bpc_avx512icl
@@ -107,9 +109,11 @@ decl_angular_ipred_hbd_fn! {
   rav1e_ipred_smooth_16bpc_avx512icl,
   rav1e_ipred_z1_16bpc_ssse3,
   rav1e_ipred_z1_16bpc_avx2,
+  rav1e_ipred_z1_16bpc_avx512icl,
   rav1e_ipred_z2_16bpc_ssse3,
   rav1e_ipred_z3_16bpc_ssse3,
   rav1e_ipred_z3_16bpc_avx2,
+  rav1e_ipred_z3_16bpc_avx512icl,
   rav1e_ipred_paeth_16bpc_ssse3,
   rav1e_ipred_paeth_16bpc_avx2,
   rav1e_ipred_paeth_16bpc_avx512icl
@@ -132,7 +136,19 @@ extern {
     dx: libc::c_int, dy: libc::c_int,
   );
 
+  fn rav1e_ipred_z2_8bpc_avx512icl(
+    dst: *mut u8, stride: libc::ptrdiff_t, topleft: *const u8,
+    width: libc::c_int, height: libc::c_int, angle: libc::c_int,
+    dx: libc::c_int, dy: libc::c_int,
+  );
+
   fn rav1e_ipred_z2_16bpc_avx2(
+    dst: *mut u16, stride: libc::ptrdiff_t, topleft: *const u16,
+    width: libc::c_int, height: libc::c_int, angle: libc::c_int,
+    dx: libc::c_int, dy: libc::c_int, bit_depth_max: libc::c_int,
+  );
+
+  fn rav1e_ipred_z2_16bpc_avx512icl(
     dst: *mut u16, stride: libc::ptrdiff_t, topleft: *const u16,
     width: libc::c_int, height: libc::c_int, angle: libc::c_int,
     dx: libc::c_int, dy: libc::c_int, bit_depth_max: libc::c_int,
@@ -314,15 +330,15 @@ pub fn dispatch_predict_intra<T: Pixel>(
               );
 
               if angle <= 90 {
-                rav1e_ipred_z1_8bpc_avx2(
+                rav1e_ipred_z1_8bpc_avx512icl(
                   dst_ptr, stride, edge_ptr, w, h, angle_arg,
                 );
               } else if angle < 180 {
-                rav1e_ipred_z2_8bpc_avx2(
+                rav1e_ipred_z2_8bpc_avx512icl(
                   dst_ptr, stride, edge_ptr, w, h, angle_arg, dx, dy,
                 );
               } else {
-                rav1e_ipred_z3_8bpc_avx2(
+                rav1e_ipred_z3_8bpc_avx512icl(
                   dst_ptr, stride, edge_ptr, w, h, angle_arg,
                 );
               }
@@ -610,15 +626,15 @@ pub fn dispatch_predict_intra<T: Pixel>(
               );
 
               if angle <= 90 {
-                rav1e_ipred_z1_16bpc_avx2(
+                rav1e_ipred_z1_16bpc_avx512icl(
                   dst_ptr, stride, edge_ptr, w, h, angle_arg, 0, 0, bd_max,
                 );
               } else if angle < 180 {
-                rav1e_ipred_z2_16bpc_avx2(
+                rav1e_ipred_z2_16bpc_avx512icl(
                   dst_ptr, stride, edge_ptr, w, h, angle_arg, dx, dy, bd_max,
                 );
               } else {
-                rav1e_ipred_z3_16bpc_avx2(
+                rav1e_ipred_z3_16bpc_avx512icl(
                   dst_ptr, stride, edge_ptr, w, h, angle_arg, 0, 0, bd_max,
                 );
               }

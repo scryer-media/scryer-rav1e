@@ -123,6 +123,7 @@ fn build_nasm_files() {
     "src/x86/mc16_avx512.asm",
     "src/x86/mc16_sse.asm",
     "src/x86/me.asm",
+    "src/x86/pal.asm",
     "src/x86/sad_avx.asm",
     "src/x86/sad_sse2.asm",
     "src/x86/satd.asm",
@@ -193,6 +194,80 @@ fn strip_command() -> Option<String> {
   Some("strip".into())
 }
 
+/// Whether the target assembler accepts `body` (an assembly source file).
+#[cfg(feature = "asm")]
+fn assembles(out_dir: &str, name: &str, body: &str) -> bool {
+  let path = Path::new(out_dir).join(format!("probe_{name}.S"));
+  std::fs::write(&path, body).expect("can write assembler probe");
+  cc::Build::new()
+    .file(&path)
+    .cargo_metadata(false)
+    .warnings(false)
+    .cargo_warnings(false)
+    .try_compile(&format!("probe_{name}"))
+    .is_ok()
+}
+
+/// Assembler capabilities that dav1d's `asm.S` expects in `config.h`,
+/// probed the same way as dav1d's meson build.
+#[cfg(feature = "asm")]
+fn aarch64_assembler_config(out_dir: &str) -> String {
+  let mut config = String::new();
+  let have_func = assembles(out_dir, "func", ".func probe\n.endfunc\n");
+  config += &format!("#define HAVE_AS_FUNC {}\n", have_func as u8);
+
+  let have_arch = assembles(out_dir, "arch", ".arch armv8-a\n");
+  config += &format!("#define HAVE_AS_ARCH_DIRECTIVE {}\n", have_arch as u8);
+  let mut arch_prefix = String::new();
+  if have_arch {
+    let mut level = "armv8-a".to_owned();
+    for arch in ["armv8.2-a", "armv8.4-a", "armv8.6-a"] {
+      if assembles(
+        out_dir,
+        &arch.replace('.', "_"),
+        &format!(".arch {arch}\n"),
+      ) {
+        level = arch.to_owned();
+      }
+    }
+    if assembles(out_dir, "arch_crc", &format!(".arch {level}+crc\n")) {
+      level += "+crc";
+    }
+    config += &format!("#define AS_ARCH_LEVEL {level}\n");
+    arch_prefix = format!(".arch {level}\n");
+  }
+
+  for (name, instr) in [
+    ("dotprod", "udot v0.4s, v0.16b, v0.16b"),
+    ("i8mm", "usdot v0.4s, v0.16b, v0.16b"),
+    ("sve", "whilelt p0.s, x0, x1"),
+    ("sve2", "sqrdmulh z0.s, z0.s, z0.s"),
+  ] {
+    let ext = format!(".arch_extension {name}\n");
+    let have_ext = assembles(
+      out_dir,
+      &format!("ext_{name}"),
+      &format!("{arch_prefix}{ext}"),
+    );
+    let enable = if have_ext { ext.as_str() } else { "" };
+    let have_instr = assembles(
+      out_dir,
+      &format!("instr_{name}"),
+      &format!("{arch_prefix}{enable}{instr}\n"),
+    );
+    let upper = name.to_uppercase();
+    config += &format!(
+      "#define HAVE_AS_ARCHEXT_{upper}_DIRECTIVE {}\n#define HAVE_{upper} {}\n",
+      have_ext as u8, have_instr as u8
+    );
+    println!("cargo:rustc-check-cfg=cfg(asm_{name})");
+    if have_instr {
+      println!("cargo:rustc-cfg=asm_{name}");
+    }
+  }
+  config
+}
+
 #[cfg(feature = "asm")]
 fn build_asm_files() {
   let mut config = "
@@ -208,6 +283,7 @@ fn build_asm_files() {
     config += "#define PREFIX 1\n";
   }
   let out_dir = env::var("OUT_DIR").unwrap();
+  config += &aarch64_assembler_config(&out_dir);
   let dest_path = Path::new(&out_dir).join("config.h");
   std::fs::write(&dest_path, config).expect("can write config.h");
 
@@ -217,6 +293,8 @@ fn build_asm_files() {
     "src/arm/64/cdef_dist.S",
     "src/arm/64/mc.S",
     "src/arm/64/mc16.S",
+    "src/arm/64/mc_dotprod.S",
+    "src/arm/64/mc16_sve.S",
     "src/arm/64/itx.S",
     "src/arm/64/itx16.S",
     "src/arm/64/ipred.S",

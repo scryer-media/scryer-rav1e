@@ -337,10 +337,71 @@ decl_mc_fns!(
   (BILINEAR, BILINEAR, rav1e_put_bilin_8bpc_neon)
 );
 
+/// Declares the 8-tap functions of one extension tier and a table that is
+/// the base tier's table with them in place. Bilinear stays with the base.
+/// Without assembler support for the extension the table equals the base.
+macro_rules! decl_8tap_tier {
+  (
+    $cfg:meta, $base:ident, $table:ident, $fn_ty:ty, $args:tt,
+    [$(($mode_x:expr, $mode_y:expr, $func_name:ident)),+]
+  ) => {
+    #[cfg($cfg)]
+    extern {
+      $( fn $func_name $args; )*
+    }
+
+    #[cfg($cfg)]
+    static $table: [Option<$fn_ty>; 16] = {
+      let mut out: [Option<$fn_ty>; 16] = $base;
+      $(
+        out[get_2d_mode_idx($mode_x, $mode_y)] = Some($func_name);
+      )*
+      out
+    };
+
+    #[cfg(not($cfg))]
+    static $table: [Option<$fn_ty>; 16] = $base;
+  };
+}
+
+decl_8tap_tier!(
+  asm_dotprod, PUT_FNS_NEON, PUT_FNS_NEON_DOTPROD, PutFn,
+  (dst: *mut u8, dst_stride: isize, src: *const u8, src_stride: isize,
+   w: i32, h: i32, mx: i32, my: i32),
+  [
+    (REGULAR, REGULAR, rav1e_put_8tap_regular_8bpc_neon_dotprod),
+    (REGULAR, SMOOTH, rav1e_put_8tap_regular_smooth_8bpc_neon_dotprod),
+    (REGULAR, SHARP, rav1e_put_8tap_regular_sharp_8bpc_neon_dotprod),
+    (SMOOTH, REGULAR, rav1e_put_8tap_smooth_regular_8bpc_neon_dotprod),
+    (SMOOTH, SMOOTH, rav1e_put_8tap_smooth_8bpc_neon_dotprod),
+    (SMOOTH, SHARP, rav1e_put_8tap_smooth_sharp_8bpc_neon_dotprod),
+    (SHARP, REGULAR, rav1e_put_8tap_sharp_regular_8bpc_neon_dotprod),
+    (SHARP, SMOOTH, rav1e_put_8tap_sharp_smooth_8bpc_neon_dotprod),
+    (SHARP, SHARP, rav1e_put_8tap_sharp_8bpc_neon_dotprod)
+  ]
+);
+
+decl_8tap_tier!(
+  all(asm_dotprod, asm_i8mm), PUT_FNS_NEON, PUT_FNS_NEON_I8MM, PutFn,
+  (dst: *mut u8, dst_stride: isize, src: *const u8, src_stride: isize,
+   w: i32, h: i32, mx: i32, my: i32),
+  [
+    (REGULAR, REGULAR, rav1e_put_8tap_regular_8bpc_neon_i8mm),
+    (REGULAR, SMOOTH, rav1e_put_8tap_regular_smooth_8bpc_neon_i8mm),
+    (REGULAR, SHARP, rav1e_put_8tap_regular_sharp_8bpc_neon_i8mm),
+    (SMOOTH, REGULAR, rav1e_put_8tap_smooth_regular_8bpc_neon_i8mm),
+    (SMOOTH, SMOOTH, rav1e_put_8tap_smooth_8bpc_neon_i8mm),
+    (SMOOTH, SHARP, rav1e_put_8tap_smooth_sharp_8bpc_neon_i8mm),
+    (SHARP, REGULAR, rav1e_put_8tap_sharp_regular_8bpc_neon_i8mm),
+    (SHARP, SMOOTH, rav1e_put_8tap_sharp_smooth_8bpc_neon_i8mm),
+    (SHARP, SHARP, rav1e_put_8tap_sharp_8bpc_neon_i8mm)
+  ]
+);
+
 cpu_function_lookup_table!(
   PUT_FNS: [[Option<PutFn>; 16]],
   default: [None; 16],
-  [NEON]
+  [NEON, NEON_DOTPROD, NEON_I8MM]
 );
 
 macro_rules! decl_mc_hbd_fns {
@@ -377,10 +438,27 @@ decl_mc_hbd_fns!(
   (BILINEAR, BILINEAR, rav1e_put_bilin_16bpc_neon)
 );
 
+decl_8tap_tier!(
+  asm_sve2, PUT_HBD_FNS_NEON, PUT_HBD_FNS_SVE2, PutHBDFn,
+  (dst: *mut u16, dst_stride: isize, src: *const u16, src_stride: isize,
+   w: i32, h: i32, mx: i32, my: i32, bitdepth_max: i32),
+  [
+    (REGULAR, REGULAR, rav1e_put_8tap_regular_16bpc_sve2),
+    (REGULAR, SMOOTH, rav1e_put_8tap_regular_smooth_16bpc_sve2),
+    (REGULAR, SHARP, rav1e_put_8tap_regular_sharp_16bpc_sve2),
+    (SMOOTH, REGULAR, rav1e_put_8tap_smooth_regular_16bpc_sve2),
+    (SMOOTH, SMOOTH, rav1e_put_8tap_smooth_16bpc_sve2),
+    (SMOOTH, SHARP, rav1e_put_8tap_smooth_sharp_16bpc_sve2),
+    (SHARP, REGULAR, rav1e_put_8tap_sharp_regular_16bpc_sve2),
+    (SHARP, SMOOTH, rav1e_put_8tap_sharp_smooth_16bpc_sve2),
+    (SHARP, SHARP, rav1e_put_8tap_sharp_16bpc_sve2)
+  ]
+);
+
 cpu_function_lookup_table!(
   PUT_HBD_FNS: [[Option<PutHBDFn>; 16]],
   default: [None; 16],
-  [NEON]
+  [NEON, SVE2]
 );
 
 macro_rules! decl_mct_fns {
@@ -417,10 +495,44 @@ decl_mct_fns!(
   (BILINEAR, BILINEAR, rav1e_prep_bilin_8bpc_neon)
 );
 
+decl_8tap_tier!(
+  asm_dotprod, PREP_FNS_NEON, PREP_FNS_NEON_DOTPROD, PrepFn,
+  (tmp: *mut i16, src: *const u8, src_stride: isize, w: i32, h: i32,
+   mx: i32, my: i32),
+  [
+    (REGULAR, REGULAR, rav1e_prep_8tap_regular_8bpc_neon_dotprod),
+    (REGULAR, SMOOTH, rav1e_prep_8tap_regular_smooth_8bpc_neon_dotprod),
+    (REGULAR, SHARP, rav1e_prep_8tap_regular_sharp_8bpc_neon_dotprod),
+    (SMOOTH, REGULAR, rav1e_prep_8tap_smooth_regular_8bpc_neon_dotprod),
+    (SMOOTH, SMOOTH, rav1e_prep_8tap_smooth_8bpc_neon_dotprod),
+    (SMOOTH, SHARP, rav1e_prep_8tap_smooth_sharp_8bpc_neon_dotprod),
+    (SHARP, REGULAR, rav1e_prep_8tap_sharp_regular_8bpc_neon_dotprod),
+    (SHARP, SMOOTH, rav1e_prep_8tap_sharp_smooth_8bpc_neon_dotprod),
+    (SHARP, SHARP, rav1e_prep_8tap_sharp_8bpc_neon_dotprod)
+  ]
+);
+
+decl_8tap_tier!(
+  all(asm_dotprod, asm_i8mm), PREP_FNS_NEON, PREP_FNS_NEON_I8MM, PrepFn,
+  (tmp: *mut i16, src: *const u8, src_stride: isize, w: i32, h: i32,
+   mx: i32, my: i32),
+  [
+    (REGULAR, REGULAR, rav1e_prep_8tap_regular_8bpc_neon_i8mm),
+    (REGULAR, SMOOTH, rav1e_prep_8tap_regular_smooth_8bpc_neon_i8mm),
+    (REGULAR, SHARP, rav1e_prep_8tap_regular_sharp_8bpc_neon_i8mm),
+    (SMOOTH, REGULAR, rav1e_prep_8tap_smooth_regular_8bpc_neon_i8mm),
+    (SMOOTH, SMOOTH, rav1e_prep_8tap_smooth_8bpc_neon_i8mm),
+    (SMOOTH, SHARP, rav1e_prep_8tap_smooth_sharp_8bpc_neon_i8mm),
+    (SHARP, REGULAR, rav1e_prep_8tap_sharp_regular_8bpc_neon_i8mm),
+    (SHARP, SMOOTH, rav1e_prep_8tap_sharp_smooth_8bpc_neon_i8mm),
+    (SHARP, SHARP, rav1e_prep_8tap_sharp_8bpc_neon_i8mm)
+  ]
+);
+
 cpu_function_lookup_table!(
   PREP_FNS: [[Option<PrepFn>; 16]],
   default: [None; 16],
-  [NEON]
+  [NEON, NEON_DOTPROD, NEON_I8MM]
 );
 
 macro_rules! decl_mct_hbd_fns {
@@ -457,10 +569,27 @@ decl_mct_hbd_fns!(
   (BILINEAR, BILINEAR, rav1e_prep_bilin_16bpc_neon)
 );
 
+decl_8tap_tier!(
+  asm_sve2, PREP_HBD_FNS_NEON, PREP_HBD_FNS_SVE2, PrepHBDFn,
+  (tmp: *mut i16, src: *const u16, src_stride: isize, w: i32, h: i32,
+   mx: i32, my: i32, bitdepth_max: i32),
+  [
+    (REGULAR, REGULAR, rav1e_prep_8tap_regular_16bpc_sve2),
+    (REGULAR, SMOOTH, rav1e_prep_8tap_regular_smooth_16bpc_sve2),
+    (REGULAR, SHARP, rav1e_prep_8tap_regular_sharp_16bpc_sve2),
+    (SMOOTH, REGULAR, rav1e_prep_8tap_smooth_regular_16bpc_sve2),
+    (SMOOTH, SMOOTH, rav1e_prep_8tap_smooth_16bpc_sve2),
+    (SMOOTH, SHARP, rav1e_prep_8tap_smooth_sharp_16bpc_sve2),
+    (SHARP, REGULAR, rav1e_prep_8tap_sharp_regular_16bpc_sve2),
+    (SHARP, SMOOTH, rav1e_prep_8tap_sharp_smooth_16bpc_sve2),
+    (SHARP, SHARP, rav1e_prep_8tap_sharp_16bpc_sve2)
+  ]
+);
+
 cpu_function_lookup_table!(
   PREP_HBD_FNS: [[Option<PrepHBDFn>; 16]],
   default: [None; 16],
-  [NEON]
+  [NEON, SVE2]
 );
 
 extern {
