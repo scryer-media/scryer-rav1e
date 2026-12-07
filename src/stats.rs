@@ -34,6 +34,12 @@ pub struct EncoderStats {
   #[cfg(test)]
   #[serde(skip)]
   pub(crate) filter_intra_blocks: [usize; 5],
+  #[cfg(test)]
+  #[serde(skip)]
+  pub(crate) filter_intra_split_blocks: usize,
+  #[cfg(test)]
+  #[serde(skip)]
+  pub(crate) filter_intra_cfl_blocks: usize,
 }
 
 impl Default for EncoderStats {
@@ -48,6 +54,10 @@ impl Default for EncoderStats {
       chroma_pred_mode_counts,
       #[cfg(test)]
       filter_intra_blocks: [0; 5],
+      #[cfg(test)]
+      filter_intra_split_blocks: 0,
+      #[cfg(test)]
+      filter_intra_cfl_blocks: 0,
     }
   }
 }
@@ -88,6 +98,11 @@ impl AddAssign<&Self> for EncoderStats {
       *s += v;
     }
     self.skip_block_count += rhs.skip_block_count;
+    #[cfg(test)]
+    {
+      self.filter_intra_split_blocks += rhs.filter_intra_split_blocks;
+      self.filter_intra_cfl_blocks += rhs.filter_intra_cfl_blocks;
+    }
     #[cfg(test)]
     for (count, extra) in
       self.filter_intra_blocks.iter_mut().zip(rhs.filter_intra_blocks)

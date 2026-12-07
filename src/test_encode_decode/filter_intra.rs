@@ -20,6 +20,13 @@ fn texture(
 }
 
 fn encode<T: Pixel>(enc: EncoderConfig, frames: usize) -> Vec<Packet<T>> {
+  encode_with(enc, frames, texture)
+}
+
+fn encode_with<T: Pixel>(
+  enc: EncoderConfig, frames: usize,
+  sample: impl Fn(usize, usize, usize, usize, usize) -> u16,
+) -> Vec<Packet<T>> {
   let depth = enc.bit_depth;
   let mut ctx = Config::new()
     .with_encoder_config(enc)
@@ -35,7 +42,7 @@ fn encode<T: Pixel>(enc: EncoderConfig, frames: usize) -> Vec<Packet<T>> {
         plane.data_origin_mut().chunks_mut(stride).take(h).enumerate()
       {
         for (x, pixel) in row[..w].iter_mut().enumerate() {
-          *pixel = T::cast_from(texture(x, y, pli, i, depth));
+          *pixel = T::cast_from(sample(x, y, pli, i, depth));
         }
       }
     }
@@ -176,10 +183,49 @@ fn filter_intra_psnr_422(decoder: &str) {
   let exact = encode::<u16>(cfg.clone(), 5);
   cfg.speed_settings.transform.tx_domain_rate = true;
   let estimated = encode::<u16>(cfg, 5);
-  for (a, b) in exact.iter().zip(&estimated) {
-    assert_eq!(a.data, b.data);
-  }
+  verify_packets(decoder, &estimated, w, h, sampling, 10);
   verify_packets(decoder, &exact, w, h, sampling, 10);
+}
+
+#[cfg_attr(feature = "decode_test", interpolate_test(aom, "aom"))]
+#[cfg_attr(feature = "decode_test_dav1d", interpolate_test(dav1d, "dav1d"))]
+fn filter_intra_10bit_444_modes(decoder: &str) {
+  let (w, h) = (97, 73);
+  let sampling = ChromaSampling::Cs444;
+  for tune in [crate::encoder::Tune::Psychovisual, crate::encoder::Tune::Psnr]
+  {
+    let mut enc = settings(2, 128, 10, sampling, w, h);
+    enc.tune = tune;
+    enc.speed_settings.transform.tx_domain_distortion = true;
+    enc.filter_intra = true;
+    enc.speed_settings.transform.rdo_tx_decision = true;
+    let packets = encode_with::<u16>(enc, 5, |x, y, p, t, depth| {
+      let luma = texture(x, y, 0, t, depth);
+      match p {
+        0 => luma,
+        1 => 96 + luma * 3 / 4,
+        _ => 850 - luma / 2,
+      }
+    });
+    verify_packets(decoder, &packets, w, h, sampling, 10);
+    let mut counts = [0; 5];
+    let mut cfl = 0;
+    let mut split = 0;
+    for packet in packets {
+      cfl += packet.enc_stats.filter_intra_cfl_blocks;
+      split += packet.enc_stats.filter_intra_split_blocks;
+      for (total, count) in
+        counts.iter_mut().zip(packet.enc_stats.filter_intra_blocks)
+      {
+        *total += count;
+      }
+    }
+    eprintln!(
+    "10-bit 4:4:4 {tune:?} filtered modes {counts:?}, CfL {cfl}, split {split}"
+  );
+    assert!(cfl > 0, "expected a filtered block with nonzero CfL alpha");
+    assert!(split > 0, "expected a split-transform filtered block");
+  }
 }
 
 #[cfg_attr(feature = "decode_test", interpolate_test(aom, "aom"))]
@@ -202,6 +248,6 @@ fn filter_intra_size_and_psnr(decoder: &str) {
   eprintln!("filter_intra off {off_size} bytes {off_psnr:.5} dB {off_time:?}, on {on_size} bytes {on_psnr:.5} dB {on_time:?}");
   let modes = on[0].enc_stats.filter_intra_blocks;
   eprintln!("final filter-intra blocks by mode {modes:?}");
-  assert!(modes.iter().filter(|&&n| n > 0).count() >= 3);
+  assert!(modes.iter().all(|&n| n > 0), "expected all five modes: {modes:?}");
   assert!(on_size <= off_size && on_psnr >= off_psnr - 0.05);
 }

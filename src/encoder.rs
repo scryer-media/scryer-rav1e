@@ -1659,7 +1659,7 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
   let tx_dist =
     if rdo_type.needs_tx_dist() && visible_tx_w != 0 && visible_tx_h != 0 {
       let scale_bits = 2 * (3 - get_log_tx_scale(tx_size));
-      let raw_tx_dist = if fi.config.filter_intra {
+      let raw_tx_dist = if matches!(pred_intra_param, IntraParam::Filter(_)) {
         tx_coefficient_distortion::<_, true>(coeffs, rcoeffs, scale_bits)
       } else {
         tx_coefficient_distortion::<_, false>(coeffs, rcoeffs, scale_bits)
@@ -2111,7 +2111,9 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
     if luma_mode.is_directional() && bsize >= BlockSize::BLOCK_8X8 {
       cw.write_angle_delta(w, angle_delta.y, luma_mode);
     }
-    if has_chroma(tile_bo, bsize, xdec, ydec, fi.sequence.chroma_sampling) {
+    if !rdo_type.luma_only()
+      && has_chroma(tile_bo, bsize, xdec, ydec, fi.sequence.chroma_sampling)
+    {
       cw.write_intra_uv_mode(w, chroma_mode, luma_mode, bsize);
       if chroma_mode.is_cfl() {
         assert!(bsize.cfl_allowed());
@@ -2136,7 +2138,11 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
         chroma_mode,
         xdec,
         ydec,
-        fi.sequence.chroma_sampling,
+        if rdo_type.luma_only() {
+          ChromaSampling::Cs400
+        } else {
+          fi.sequence.chroma_sampling
+        },
       );
     }
 
@@ -2251,7 +2257,7 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
       tx_type,
       skip,
       cfl,
-      false,
+      rdo_type.luma_only(),
       rdo_type,
       need_recon_pixel,
     )
@@ -2945,7 +2951,12 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
   }
   #[cfg(test)]
   if bsize == BlockSize::BLOCK_64X64 && fi.sequence.enable_filter_intra {
-    count_filter_intra_blocks(&cw.bc.blocks.as_const(), tile_bo, enc_stats);
+    count_filter_intra_blocks(
+      &cw.bc.blocks.as_const(),
+      &ts.coded_block_info,
+      tile_bo,
+      enc_stats,
+    );
   }
   rdo_output
 }
@@ -3266,14 +3277,20 @@ fn encode_partition_topdown<T: Pixel, W: Writer>(
   }
   #[cfg(test)]
   if bsize == BlockSize::BLOCK_64X64 && fi.sequence.enable_filter_intra {
-    count_filter_intra_blocks(&cw.bc.blocks.as_const(), tile_bo, enc_stats);
+    count_filter_intra_blocks(
+      &cw.bc.blocks.as_const(),
+      &ts.coded_block_info,
+      tile_bo,
+      enc_stats,
+    );
   }
 }
 
 // Inspect each final block origin once, after all partition trials and recodes.
 #[cfg(test)]
 fn count_filter_intra_blocks(
-  blocks: &TileBlocks<'_>, bo: TileBlockOffset, stats: &mut EncoderStats,
+  blocks: &TileBlocks<'_>, info: &MiTileState, bo: TileBlockOffset,
+  stats: &mut EncoderStats,
 ) {
   for y in bo.0.y..(bo.0.y + MIB_SIZE).min(blocks.rows()) {
     for x in bo.0.x..(bo.0.x + MIB_SIZE).min(blocks.cols()) {
@@ -3281,6 +3298,10 @@ fn count_filter_intra_blocks(
       if x % block.bsize.width_mi() == 0 && y % block.bsize.height_mi() == 0 {
         if let Some(mode) = block.filter_intra {
           stats.filter_intra_blocks[mode as usize] += 1;
+          stats.filter_intra_split_blocks +=
+            usize::from(block.txsize.block_size() != block.bsize);
+          stats.filter_intra_cfl_blocks +=
+            usize::from(info[y][x].chroma_mode.is_cfl());
         }
       }
     }

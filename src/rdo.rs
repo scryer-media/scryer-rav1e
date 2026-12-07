@@ -55,16 +55,30 @@ pub enum RDOType {
   PixelDistRealRate,
   TxDistRealRate,
   TxDistEstRate,
+  LumaPixelDistRealRate,
+  LumaTxDistRealRate,
 }
 
 impl RDOType {
+  pub(crate) const fn luma_only(self) -> bool {
+    matches!(self, Self::LumaPixelDistRealRate | Self::LumaTxDistRealRate)
+  }
+
+  const fn real_rate(self) -> Self {
+    if self.needs_tx_dist() {
+      Self::TxDistRealRate
+    } else {
+      Self::PixelDistRealRate
+    }
+  }
+
   #[inline]
   pub const fn needs_tx_dist(self) -> bool {
     match self {
       // Pixel-domain distortion and exact ec rate
-      RDOType::PixelDistRealRate => false,
+      RDOType::PixelDistRealRate | RDOType::LumaPixelDistRealRate => false,
       // Tx-domain distortion and exact ec rate
-      RDOType::TxDistRealRate => true,
+      RDOType::TxDistRealRate | RDOType::LumaTxDistRealRate => true,
       // Tx-domain distortion and txdist-based rate
       RDOType::TxDistEstRate => true,
     }
@@ -72,8 +86,8 @@ impl RDOType {
   #[inline]
   pub const fn needs_coeff_rate(self) -> bool {
     match self {
-      RDOType::PixelDistRealRate => true,
-      RDOType::TxDistRealRate => true,
+      RDOType::PixelDistRealRate | RDOType::LumaPixelDistRealRate => true,
+      RDOType::TxDistRealRate | RDOType::LumaTxDistRealRate => true,
       RDOType::TxDistEstRate => false,
     }
   }
@@ -908,9 +922,8 @@ fn luma_chroma_mode_rdo<T: Pixel>(
         }
 
         // TODO(yushin): luma and chroma would have different decision based on chroma format
-        let need_recon_pixel = (fi.use_tx_domain_distortion
-          && !rdo_type.needs_tx_dist())
-          || (luma_mode_is_intra && tx_size.block_size() != bsize);
+        let need_recon_pixel =
+          luma_mode_is_intra && tx_size.block_size() != bsize;
 
         encode_block_pre_cdef(&fi.sequence, ts, cw, wr, bsize, tile_bo, skip);
         let (has_coeff, tx_dist) = encode_block_post_cdef(
@@ -947,10 +960,17 @@ fn luma_chroma_mode_rdo<T: Pixel>(
             tile_bo,
             tx_dist,
             skip,
-            false,
+            rdo_type.luma_only(),
           )
         } else {
-          compute_distortion(fi, ts, bsize, is_chroma_block, tile_bo, false)
+          compute_distortion(
+            fi,
+            ts,
+            bsize,
+            is_chroma_block,
+            tile_bo,
+            rdo_type.luma_only(),
+          )
         };
         let is_zero_dist = distortion.0 == 0;
         let rd = compute_rd_cost(fi, rate, distortion);
@@ -1002,13 +1022,7 @@ pub fn rdo_mode_decision<T: Pixel>(
   let PlaneConfig { xdec, ydec, .. } = ts.input.planes[1].cfg;
   let cw_checkpoint = cw.checkpoint(&tile_bo, fi.sequence.chroma_sampling);
 
-  let search_filter_intra =
-    fi.sequence.enable_filter_intra && FilterIntraMode::allowed(bsize);
-  // Split intra transforms and CfL need reconstructed pixels. Compare all
-  // their competitors using the same visible samples and actual syntax rate.
-  let rdo_type = if search_filter_intra {
-    RDOType::PixelDistRealRate
-  } else if fi.use_tx_domain_rate {
+  let rdo_type = if fi.use_tx_domain_rate {
     RDOType::TxDistEstRate
   } else if fi.use_tx_domain_distortion {
     RDOType::TxDistRealRate
@@ -1036,7 +1050,7 @@ pub fn rdo_mode_decision<T: Pixel>(
   let is_chroma_block =
     has_chroma(tile_bo, bsize, xdec, ydec, fi.sequence.chroma_sampling);
 
-  if !best.skip || search_filter_intra {
+  if !best.skip {
     best = intra_frame_rdo_mode_decision(
       fi,
       ts,
@@ -1051,6 +1065,11 @@ pub fn rdo_mode_decision<T: Pixel>(
   }
 
   if best.pred_mode_luma.is_intra() && is_chroma_block && bsize.cfl_allowed() {
+    let rdo_type = if best.filter_intra.is_some() {
+      rdo_type.real_rate()
+    } else {
+      rdo_type
+    };
     cw.bc.blocks.set_segmentation_idx(tile_bo, bsize, best.sidx);
 
     let chroma_mode = PredictionMode::UV_CFL_PRED;
@@ -1083,19 +1102,6 @@ pub fn rdo_mode_decision<T: Pixel>(
         let mut wr = WriterCounter::new();
         let tell = wr.tell_frac();
 
-        // Compare CfL against the searched luma modes from the same range
-        // state, including the partition symbol counted in their trials.
-        if search_filter_intra
-          && bsize.is_sqr()
-          && bsize >= BlockSize::BLOCK_8X8
-        {
-          cw.write_partition(
-            &mut wr,
-            tile_bo,
-            PartitionType::PARTITION_NONE,
-            bsize,
-          );
-        }
         encode_block_pre_cdef(
           &fi.sequence,
           ts,
@@ -1596,6 +1602,21 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
     );
   });
 
+  if fi.sequence.enable_filter_intra && FilterIntraMode::allowed(bsize) {
+    search_filter_luma_and_chroma(
+      fi,
+      ts,
+      cw,
+      bsize,
+      tile_bo,
+      cw_checkpoint,
+      rdo_type,
+      &modes[..num_modes_rdo],
+      is_chroma_block,
+      &mut best,
+    );
+  }
+
   if fi.config.speed_settings.prediction.fine_directional_intra
     && bsize >= BlockSize::BLOCK_8X8
   {
@@ -1610,14 +1631,23 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
     let mut best_angle_delta = best.angle_delta;
     let mut angle_delta_rdo = |y, uv| -> AngleDelta {
       if best.angle_delta.y != y || best.angle_delta.uv != uv {
+        let candidate = best.filter_intra.map_or(
+          LumaCandidate::Mode(best.pred_mode_luma),
+          LumaCandidate::Filter,
+        );
+        let trial_type = if best.filter_intra.is_some() {
+          rdo_type.real_rate()
+        } else {
+          rdo_type
+        };
         luma_chroma_mode_rdo(
-          best.pred_mode_luma,
+          candidate,
           fi,
           bsize,
           tile_bo,
           ts,
           cw,
-          rdo_type,
+          trial_type,
           cw_checkpoint,
           &mut best,
           mvs,
@@ -1644,30 +1674,145 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
     }
   }
 
-  if fi.sequence.enable_filter_intra && FilterIntraMode::allowed(bsize) {
-    for filter in FilterIntraMode::ALL {
-      luma_chroma_mode_rdo(
-        LumaCandidate::Filter(filter),
-        fi,
-        bsize,
-        tile_bo,
-        ts,
-        cw,
-        rdo_type,
-        cw_checkpoint,
-        &mut best,
-        [MotionVector::default(); 2],
-        [INTRA_FRAME, NONE_FRAME],
-        &[PredictionMode::DC_PRED],
-        true,
-        0,
-        &ArrayVec::new(),
-        AngleDelta::default(),
-      );
-    }
-  }
-
   best
+}
+
+fn search_filter_luma_and_chroma<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
+  cw: &mut ContextWriter, bsize: BlockSize, bo: TileBlockOffset,
+  checkpoint: &ContextWriterCheckpoint, rdo_type: RDOType,
+  ordinary_modes: &[PredictionMode], chroma: bool,
+  best: &mut PartitionParameters,
+) {
+  let mvs = [MotionVector::default(); 2];
+  let refs = [INTRA_FRAME, NONE_FRAME];
+  let stack = ArrayVec::new();
+  let luma_trial = if fi.use_tx_domain_distortion {
+    RDOType::LumaTxDistRealRate
+  } else {
+    RDOType::LumaPixelDistRealRate
+  };
+  let mut luma = PartitionParameters::default();
+  for filter in FilterIntraMode::ALL {
+    luma_chroma_mode_rdo(
+      LumaCandidate::Filter(filter),
+      fi,
+      bsize,
+      bo,
+      ts,
+      cw,
+      luma_trial,
+      checkpoint,
+      &mut luma,
+      mvs,
+      refs,
+      &[PredictionMode::DC_PRED],
+      true,
+      0,
+      &stack,
+      AngleDelta::default(),
+    );
+  }
+  let filter =
+    luma.filter_intra.expect("all five filter-intra modes were evaluated");
+  // These are the UV predictors tested by the regular intra search. CfL is
+  // evaluated using the winning luma reconstruction in rdo_mode_decision.
+  let mut uv_modes = ArrayVec::<_, INTRA_MODES>::new();
+  uv_modes.push(PredictionMode::DC_PRED);
+  if chroma {
+    uv_modes.extend(
+      ordinary_modes.iter().copied().filter(|&m| m != PredictionMode::DC_PRED),
+    );
+  }
+  let real_rate = rdo_type.real_rate();
+  let mut filtered = PartitionParameters::default();
+  luma_chroma_mode_rdo(
+    LumaCandidate::Filter(filter),
+    fi,
+    bsize,
+    bo,
+    ts,
+    cw,
+    real_rate,
+    checkpoint,
+    &mut filtered,
+    mvs,
+    refs,
+    &uv_modes,
+    true,
+    0,
+    &stack,
+    AngleDelta::default(),
+  );
+  let incumbent_cost = if rdo_type == RDOType::TxDistEstRate {
+    measure_incumbent(
+      fi, ts, cw, bsize, bo, checkpoint, best, chroma, real_rate,
+    )
+  } else {
+    best.rd_cost
+  };
+  if filtered.rd_cost < incumbent_cost {
+    *best = filtered;
+  }
+}
+
+// Only the direct competitor needs an exact remeasurement when the normal
+// search used estimated coefficient rates. Keep its decisions fixed.
+fn measure_incumbent<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
+  cw: &mut ContextWriter, bsize: BlockSize, bo: TileBlockOffset,
+  checkpoint: &ContextWriterCheckpoint, p: &PartitionParameters, chroma: bool,
+  rdo_type: RDOType,
+) -> f64 {
+  let mut stack = ArrayVec::new();
+  let mode_context = cw.find_mvrefs(
+    bo,
+    p.ref_frames,
+    &mut stack,
+    bsize,
+    fi,
+    p.ref_frames[1] != NONE_FRAME,
+  );
+  let mut w = WriterCounter::new();
+  let start = w.tell_frac();
+  cw.bc.blocks.set_segmentation_idx(bo, bsize, p.sidx);
+  if bsize >= BlockSize::BLOCK_8X8 && bsize.is_sqr() {
+    cw.write_partition(&mut w, bo, PartitionType::PARTITION_NONE, bsize);
+  }
+  let need_recon =
+    p.pred_mode_luma.is_intra() && p.tx_size.block_size() != bsize;
+  encode_block_pre_cdef(&fi.sequence, ts, cw, &mut w, bsize, bo, p.skip);
+  let (_, tx_dist) = encode_block_post_cdef(
+    fi,
+    ts,
+    cw,
+    &mut w,
+    p.pred_mode_luma,
+    p.pred_mode_chroma,
+    p.angle_delta,
+    p.filter_intra,
+    p.ref_frames,
+    p.mvs,
+    bsize,
+    bo,
+    p.skip,
+    p.pred_cfl_params,
+    p.tx_size,
+    p.tx_type,
+    mode_context,
+    &stack,
+    rdo_type,
+    need_recon,
+    None,
+  );
+  let dist = if fi.use_tx_domain_distortion && !need_recon {
+    compute_tx_distortion(fi, ts, bsize, chroma, bo, tx_dist, p.skip, false)
+  } else {
+    compute_distortion(fi, ts, bsize, chroma, bo, false)
+  };
+  let rd = compute_rd_cost(fi, w.tell_frac() - start, dist);
+  cw.rollback(checkpoint);
+  rd
 }
 
 /// # Panics

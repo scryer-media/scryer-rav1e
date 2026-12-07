@@ -63,7 +63,6 @@ fn read_frame_batch<T: Pixel>(
 
 pub(crate) enum DecodeResult {
   Done,
-  NotDone,
   Corrupted(usize),
 }
 
@@ -143,7 +142,6 @@ pub(crate) trait TestDecoder<T: Pixel> {
             DecodeResult::Done => {
               break;
             }
-            DecodeResult::NotDone => {}
             DecodeResult::Corrupted(corrupted) => {
               corrupted_count += corrupted;
             }
