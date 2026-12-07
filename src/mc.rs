@@ -241,7 +241,8 @@ pub(crate) mod rust {
     let filter_idx = if mode == FilterMode::BILINEAR || length > 4 {
       mode as usize
     } else {
-      (mode as usize).min(1) + 4
+      // Regular and sharp share the four-tap kernel on a short axis.
+      4 + (mode == FilterMode::SMOOTH) as usize
     };
     SUBPEL_FILTERS[filter_idx][frac as usize]
   }
@@ -474,6 +475,60 @@ pub(crate) mod rust {
           )
           .clamp(0, max_sample_val),
         );
+      }
+    }
+  }
+}
+
+#[test]
+fn scalar_interp_short_axis_taps() {
+  use FilterMode::{SHARP, SMOOTH};
+
+  let mut input = Plane::<u8>::new(16, 16, 0, 0, 0, 0);
+  input.data.fill(0);
+  let stride = input.cfg.stride;
+  input.data_origin_mut()[4 * stride + 4] = 128;
+  let src = input.slice(PlaneOffset { x: 4, y: 4 });
+  let mut output = Plane::<u8>::new(8, 8, 0, 0, 0, 0);
+  let mut dst = output.as_region_mut();
+  let mut tmp = [0i16; 64];
+
+  // A 128-valued impulse exposes the center tap directly in the first
+  // output pixel. Compound prediction retains four fractional bits.
+  for short in [2, 4] {
+    for (phase, sharp, smooth) in [(1, 126, 62), (8, 76, 52), (15, 8, 34)] {
+      for (w, h, mx, my, fx, fy, expected) in [
+        (short, 8, phase, 0, SHARP, SMOOTH, sharp),
+        (short, 8, phase, 0, SMOOTH, SHARP, smooth),
+        (8, short, 0, phase, SMOOTH, SHARP, sharp),
+        (8, short, 0, phase, SHARP, SMOOTH, smooth),
+      ] {
+        rust::put_8tap(
+          &mut dst,
+          src,
+          w,
+          h,
+          mx,
+          my,
+          fx,
+          fy,
+          8,
+          CpuFeatureLevel::RUST,
+        );
+        rust::prep_8tap(
+          &mut tmp,
+          src,
+          w,
+          h,
+          mx,
+          my,
+          fx,
+          fy,
+          8,
+          CpuFeatureLevel::RUST,
+        );
+        assert_eq!(dst[0][0], expected);
+        assert_eq!(tmp[0], i16::from(expected) << 4);
       }
     }
   }

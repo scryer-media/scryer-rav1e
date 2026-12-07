@@ -355,7 +355,6 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
       assert!(!seq.enable_interintra_compound);
       assert!(!seq.enable_masked_compound);
       assert!(!seq.enable_warped_motion);
-      assert!(!seq.enable_dual_filter);
       assert!(!seq.enable_order_hint);
       assert!(!seq.enable_jnt_comp);
       assert!(!seq.enable_ref_frame_mvs);

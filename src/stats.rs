@@ -19,6 +19,12 @@ use std::ops::{Add, AddAssign};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncoderStats {
+  #[cfg(test)]
+  #[serde(skip)]
+  pub(crate) interp_filter_masks: [u16; 2],
+  #[cfg(test)]
+  #[serde(skip)]
+  pub(crate) inferred_global_modes: u8,
   /// Stores count of pixels belonging to each block size in this frame
   pub block_size_counts: [usize; BlockSize::BLOCK_SIZES_ALL],
   /// Stores count of pixels belonging to skip blocks in this frame
@@ -38,6 +44,10 @@ impl Default for EncoderStats {
     let luma_pred_mode_counts = [0; PREDICTION_MODES];
     let chroma_pred_mode_counts = [0; PREDICTION_MODES];
     EncoderStats {
+      #[cfg(test)]
+      interp_filter_masks: [0; 2],
+      #[cfg(test)]
+      inferred_global_modes: 0,
       block_size_counts: [0; BlockSize::BLOCK_SIZES_ALL],
       skip_block_count: 0,
       tx_type_counts: [0; TX_TYPES],
@@ -83,5 +93,14 @@ impl AddAssign<&Self> for EncoderStats {
       *s += v;
     }
     self.skip_block_count += rhs.skip_block_count;
+    #[cfg(test)]
+    {
+      self.inferred_global_modes |= rhs.inferred_global_modes;
+      for (mask, other) in
+        self.interp_filter_masks.iter_mut().zip(rhs.interp_filter_masks)
+      {
+        *mask |= other;
+      }
+    }
   }
 }

@@ -19,7 +19,6 @@ use std::{mem::MaybeUninit, ptr, slice};
 
 pub(crate) struct AomDecoder<T: Pixel> {
   dec: aom_codec_ctx,
-  iter: aom_codec_iter_t,
   pixel: PhantomData<T>,
 }
 
@@ -48,7 +47,7 @@ impl<T: Pixel> TestDecoder<T> for AomDecoder<T> {
 
       // Was initialized by aom_codec_dec_init_ver().
       let dec = dec.assume_init();
-      AomDecoder { dec, iter: ptr::null_mut(), pixel: PhantomData }
+      AomDecoder { dec, pixel: PhantomData }
     }
   }
 
@@ -60,7 +59,7 @@ impl<T: Pixel> TestDecoder<T> for AomDecoder<T> {
     unsafe {
       let ret = aom_codec_decode(
         &mut self.dec,
-        packet.as_ptr(),
+        if packet.is_empty() { ptr::null() } else { packet.as_ptr() },
         packet.len(),
         ptr::null_mut(),
       );
@@ -80,15 +79,14 @@ impl<T: Pixel> TestDecoder<T> for AomDecoder<T> {
         }
 
         corrupted_count += 1;
-      }
-
-      if ret == 0 {
+      } else {
+        let mut iter = ptr::null();
         loop {
           debug!("Retrieving frame");
-          let img = aom_codec_get_frame(&mut self.dec, &mut self.iter);
+          let img = aom_codec_get_frame(&mut self.dec, &mut iter);
           debug!("Retrieved.");
           if img.is_null() {
-            return DecodeResult::Done;
+            break;
           }
           let mut corrupted = 0;
           let ret = aom_codec_control(
@@ -115,7 +113,7 @@ impl<T: Pixel> TestDecoder<T> for AomDecoder<T> {
     if corrupted_count > 0 {
       DecodeResult::Corrupted(corrupted_count)
     } else {
-      DecodeResult::NotDone
+      DecodeResult::Done
     }
   }
 }

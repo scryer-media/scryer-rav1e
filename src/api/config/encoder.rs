@@ -83,6 +83,9 @@ pub struct EncoderConfig {
   pub low_latency: bool,
   /// The base quantizer to use.
   pub quantizer: usize,
+  /// Search and signal separate vertical and horizontal interpolation filters.
+  #[cfg_attr(feature = "serialize", serde(default))]
+  pub switchable_filters: bool,
   /// The minimum allowed base quantizer to use in bitrate mode.
   pub min_quantizer: u8,
   /// The target bitrate for the bitrate mode.
@@ -164,6 +167,7 @@ impl EncoderConfig {
       reservoir_frame_delay: None,
       low_latency: false,
       quantizer: 100,
+      switchable_filters: false,
       bitrate: 0,
       tune: Tune::default(),
       film_grain_params: None,

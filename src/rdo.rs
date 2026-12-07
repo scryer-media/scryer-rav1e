@@ -28,7 +28,7 @@ use crate::encoder::{FrameInvariants, IMPORTANCE_BLOCK_SIZE};
 use crate::frame::*;
 use crate::header::ReferenceMode;
 use crate::lrf::*;
-use crate::mc::MotionVector;
+use crate::mc::{FilterMode, MotionVector};
 use crate::me::estimate_motion;
 use crate::me::MVSamplingMode;
 use crate::me::MotionSearchResult;
@@ -96,6 +96,7 @@ pub struct PartitionParameters {
   pub angle_delta: AngleDelta,
   pub ref_frames: [RefType; 2],
   pub mvs: [MotionVector; 2],
+  pub interp_filters: [FilterMode; 2],
   pub skip: bool,
   pub has_coeff: bool,
   pub tx_size: TxSize,
@@ -115,6 +116,7 @@ impl Default for PartitionParameters {
       angle_delta: AngleDelta::default(),
       ref_frames: [RefType::INTRA_FRAME, RefType::NONE_FRAME],
       mvs: [MotionVector::default(); 2],
+      interp_filters: [FilterMode::REGULAR; 2],
       skip: false,
       has_coeff: true,
       tx_size: TxSize::TX_4X4,
@@ -726,7 +728,7 @@ pub fn rdo_tx_size_type<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, bsize: BlockSize, tile_bo: TileBlockOffset,
   luma_mode: PredictionMode, ref_frames: [RefType; 2], mvs: [MotionVector; 2],
-  skip: bool,
+  filters: [FilterMode; 2], skip: bool,
 ) -> (TxSize, TxType) {
   let is_inter = !luma_mode.is_intra();
   let mut tx_size = max_txsize_rect_lookup[bsize as usize];
@@ -769,6 +771,7 @@ pub fn rdo_tx_size_type<T: Pixel>(
       luma_mode,
       ref_frames,
       mvs,
+      filters,
       bsize,
       tile_bo,
       tx_size,
@@ -818,7 +821,7 @@ fn luma_chroma_mode_rdo<T: Pixel>(
   tile_bo: TileBlockOffset, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, rdo_type: RDOType,
   cw_checkpoint: &ContextWriterCheckpoint, best: &mut PartitionParameters,
-  mvs: [MotionVector; 2], ref_frames: [RefType; 2],
+  mvs: [MotionVector; 2], ref_frames: [RefType; 2], filters: [FilterMode; 2],
   mode_set_chroma: &[PredictionMode], luma_mode_is_intra: bool,
   mode_context: usize, mv_stack: &ArrayVec<CandidateMV, 9>,
   angle_delta: AngleDelta,
@@ -861,7 +864,7 @@ fn luma_chroma_mode_rdo<T: Pixel>(
       cw.bc.blocks.set_segmentation_idx(tile_bo, bsize, sidx);
 
       let (tx_size, tx_type) = rdo_tx_size_type(
-        fi, ts, cw, bsize, tile_bo, luma_mode, ref_frames, mvs, skip,
+        fi, ts, cw, bsize, tile_bo, luma_mode, ref_frames, mvs, filters, skip,
       );
       for &chroma_mode in mode_set_chroma.iter() {
         let wr = &mut WriterCounter::new();
@@ -891,6 +894,7 @@ fn luma_chroma_mode_rdo<T: Pixel>(
           angle_delta,
           ref_frames,
           mvs,
+          filters,
           bsize,
           tile_bo,
           skip,
@@ -929,6 +933,7 @@ fn luma_chroma_mode_rdo<T: Pixel>(
           best.angle_delta = angle_delta;
           best.ref_frames = ref_frames;
           best.mvs = mvs;
+          best.interp_filters = filters;
           best.skip = skip;
           best.has_coeff = has_coeff;
           best.tx_size = tx_size;
@@ -1061,6 +1066,7 @@ pub fn rdo_mode_decision<T: Pixel>(
           angle_delta,
           best.ref_frames,
           best.mvs,
+          best.interp_filters,
           bsize,
           tile_bo,
           best.skip,
@@ -1096,6 +1102,7 @@ pub fn rdo_mode_decision<T: Pixel>(
   cw.bc.blocks.set_mode(tile_bo, bsize, best.pred_mode_luma);
   cw.bc.blocks.set_ref_frames(tile_bo, bsize, best.ref_frames);
   cw.bc.blocks.set_motion_vectors(tile_bo, bsize, best.mvs);
+  cw.bc.blocks.set_interp_filters(tile_bo, bsize, best.interp_filters);
 
   assert!(best.rd_cost >= 0_f64);
 
@@ -1108,6 +1115,7 @@ pub fn rdo_mode_decision<T: Pixel>(
     angle_delta: best.angle_delta,
     ref_frames: best.ref_frames,
     mvs: best.mvs,
+    interp_filters: best.interp_filters,
     rd_cost: best.rd_cost,
     skip: best.skip,
     has_coeff: best.has_coeff,
@@ -1115,6 +1123,78 @@ pub fn rdo_mode_decision<T: Pixel>(
     tx_type: best.tx_type,
     sidx: best.sidx,
   }
+}
+
+/// Rank distinct luma predictions. Filters on an integer axis give the same
+/// prediction, so retain only the least expensive spelling of each pair.
+fn rank_interp_filters<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>, cw: &ContextWriter,
+  bsize: BlockSize, tile_bo: TileBlockOffset, mode: PredictionMode,
+  ref_frames: [RefType; 2], mvs: [MotionVector; 2], scratch: &mut Plane<T>,
+) -> ArrayVec<[FilterMode; 2], 4> {
+  if !mode.needs_interp_filter(
+    bsize,
+    ref_frames,
+    &fi.globalmv_transformation_type,
+  ) {
+    return std::iter::once([FilterMode::REGULAR; 2]).collect();
+  }
+  let refs = if mode.is_compound() { 2 } else { 1 };
+  let vertical = mvs[..refs].iter().any(|mv| mv.row & 7 != 0);
+  let horizontal = mvs[..refs].iter().any(|mv| mv.col & 7 != 0);
+  let modes = [FilterMode::REGULAR, FilterMode::SMOOTH, FilterMode::SHARP];
+  let mut choices = [[None; 3]; 3];
+  for (y, &v) in modes.iter().enumerate() {
+    for (x, &h) in modes.iter().enumerate() {
+      let pair = [v, h];
+      let rate = cw.interp_filter_rate(tile_bo, ref_frames, pair);
+      let choice = &mut choices[if vertical { y } else { 0 }]
+        [if horizontal { x } else { 0 }];
+      if choice.map_or(true, |(_, best_rate)| rate < best_rate) {
+        *choice = Some((pair, rate));
+      }
+    }
+  }
+
+  let tile_rect = ts.tile_rect();
+  let po = tile_bo.plane_offset(ts.rec.planes[0].plane_cfg);
+  let source =
+    ts.input_tile.planes[0].subregion(Area::BlockStartingAt { bo: tile_bo.0 });
+  let mut prediction = scratch.as_region_mut();
+  let mut scores = ArrayVec::<_, 9>::new();
+  for (pair, rate) in choices.into_iter().flatten().flatten() {
+    if !vertical && !horizontal {
+      return std::iter::once(pair).collect();
+    }
+    mode.predict_inter(
+      fi,
+      tile_rect,
+      0,
+      po,
+      &mut prediction,
+      bsize.width(),
+      bsize.height(),
+      ref_frames,
+      mvs,
+      pair,
+      &mut ts.inter_compound_buffers,
+    );
+    let satd = get_satd(
+      &source,
+      &prediction.as_const(),
+      bsize.width(),
+      bsize.height(),
+      fi.sequence.bit_depth,
+      fi.cpu_feature_level,
+    );
+    // Use raw luma SATD and the subpel motion search's linear-domain
+    // multiplier. The entropy coder reports the rate in fractional bits.
+    let bits = f64::from(rate) / f64::from(1 << OD_BITRES);
+    let cost = f64::from(satd) + 0.5 * fi.me_lambda * bits;
+    scores.push((pair, cost));
+  }
+  scores.sort_by(|a, b| a.1.total_cmp(&b.1));
+  scores.into_iter().take(4).map(|(pair, _)| pair).collect()
 }
 
 #[profiling::function]
@@ -1335,6 +1415,7 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
         bsize.height(),
         ref_frames_set[i],
         mvs,
+        [fi.default_filter; 2],
         &mut ts.inter_compound_buffers,
       );
 
@@ -1362,30 +1443,64 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
     sorted.sort_by_key(|((_mode, _i), _mvs, satd)| *satd);
   }
 
-  sorted.iter().take(num_modes_rdo).for_each(
-    |&((luma_mode, i), mvs, _satd)| {
-      let mode_set_chroma = ArrayVec::from([luma_mode]);
+  let mut evaluate = |ts: &mut TileStateMut<'_, T>,
+                      cw: &mut ContextWriter,
+                      luma_mode,
+                      i: usize,
+                      mvs,
+                      filters| {
+    let previous_best = best.rd_cost;
+    luma_chroma_mode_rdo(
+      luma_mode,
+      fi,
+      bsize,
+      tile_bo,
+      ts,
+      cw,
+      rdo_type,
+      cw_checkpoint,
+      &mut best,
+      mvs,
+      ref_frames_set[i],
+      filters,
+      &[luma_mode],
+      false,
+      mode_contexts[i],
+      &mv_stacks[i],
+      AngleDelta::default(),
+    );
+    best.rd_cost < previous_best
+  };
 
-      luma_chroma_mode_rdo(
-        luma_mode,
+  let mut scratch = fi
+    .is_filter_switchable
+    .then(|| Plane::new(bsize.width(), bsize.height(), 0, 0, 0, 0));
+  let mut refine = None;
+  for &((mode, i), mvs, _) in sorted.iter().take(num_modes_rdo) {
+    if let Some(scratch) = &mut scratch {
+      let ranked = rank_interp_filters(
         fi,
-        bsize,
-        tile_bo,
         ts,
         cw,
-        rdo_type,
-        cw_checkpoint,
-        &mut best,
-        mvs,
+        bsize,
+        tile_bo,
+        mode,
         ref_frames_set[i],
-        &mode_set_chroma,
-        false,
-        mode_contexts[i],
-        &mv_stacks[i],
-        AngleDelta::default(),
+        mvs,
+        scratch,
       );
-    },
-  );
+      if evaluate(ts, cw, mode, i, mvs, ranked[0]) {
+        refine = Some((mode, i, mvs, ranked));
+      }
+    } else {
+      evaluate(ts, cw, mode, i, mvs, [fi.default_filter; 2]);
+    }
+  }
+  if let Some((mode, i, mvs, ranked)) = refine {
+    for &pair in &ranked[1..] {
+      evaluate(ts, cw, mode, i, mvs, pair);
+    }
+  }
 
   best
 }
@@ -1527,6 +1642,7 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
       &mut best,
       mvs,
       ref_frames,
+      [fi.default_filter; 2],
       &mode_set_chroma,
       true,
       0,
@@ -1561,6 +1677,7 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
           &mut best,
           mvs,
           ref_frames,
+          [fi.default_filter; 2],
           &mode_set_chroma,
           true,
           0,
@@ -1702,8 +1819,8 @@ pub fn rdo_tx_type_decision<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, cw_checkpoint: &mut Option<ContextWriterCheckpoint>,
   mode: PredictionMode, ref_frames: [RefType; 2], mvs: [MotionVector; 2],
-  bsize: BlockSize, tile_bo: TileBlockOffset, tx_size: TxSize, tx_set: TxSet,
-  tx_types: &[TxType], cur_best_rd: f64,
+  filters: [FilterMode; 2], bsize: BlockSize, tile_bo: TileBlockOffset,
+  tx_size: TxSize, tx_set: TxSet, tx_types: &[TxType], cur_best_rd: f64,
 ) -> (TxType, f64) {
   let mut best_type = TxType::DCT_DCT;
   let mut best_rd = f64::MAX;
@@ -1737,7 +1854,7 @@ pub fn rdo_tx_type_decision<T: Pixel>(
 
     if is_inter {
       motion_compensate(
-        fi, ts, cw, mode, ref_frames, mvs, bsize, tile_bo, true,
+        fi, ts, cw, mode, ref_frames, mvs, filters, bsize, tile_bo, true,
       );
     }
 
