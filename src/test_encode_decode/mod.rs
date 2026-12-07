@@ -23,6 +23,9 @@ use rand::{Rng, SeedableRng};
 use rand_chacha::ChaChaRng;
 use std::collections::VecDeque;
 
+#[cfg(test)]
+mod interp;
+
 #[cfg(feature = "decode_test")]
 mod aom;
 #[cfg(test)]

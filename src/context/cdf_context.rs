@@ -49,6 +49,8 @@ pub struct CDFContext {
   pub coeff_base_eob_cdf:
     [[[[u16; 3]; SIG_COEF_CONTEXTS_EOB]; PLANE_TYPES]; TxSize::TX_SIZES],
   pub lrf_switchable_cdf: [u16; 3],
+  pub switchable_interp_cdf:
+    [[u16; SWITCHABLE_FILTERS]; SWITCHABLE_FILTER_CONTEXTS],
   pub tx_size_cdf: [[[u16; MAX_TX_DEPTH + 1]; TX_SIZE_CONTEXTS]; BIG_TX_CATS],
 
   pub coeff_base_cdf:
@@ -141,6 +143,7 @@ impl CDFContext {
       comp_bwd_ref_cdf: default_comp_bwdref_cdf,
       single_ref_cdfs: default_single_ref_cdf,
       drl_cdfs: default_drl_cdf,
+      switchable_interp_cdf: default_switchable_interp_cdf,
       compound_mode_cdf: default_compound_mode_cdf,
       nmv_context: default_nmv_context,
       deblock_delta_multi_cdf: default_delta_lf_multi_cdf,
@@ -237,6 +240,7 @@ impl CDFContext {
     reset_3d!(self.comp_bwd_ref_cdf);
     reset_3d!(self.single_ref_cdfs);
     reset_2d!(self.drl_cdfs);
+    reset_2d!(self.switchable_interp_cdf);
     reset_2d!(self.compound_mode_cdf);
     reset_2d!(self.deblock_delta_multi_cdf);
     reset_1d!(self.deblock_delta_cdf);
@@ -393,6 +397,8 @@ impl CDFContext {
       single_ref_cdfs_start + size_of_val(&self.single_ref_cdfs);
     let drl_cdfs_start = self.drl_cdfs.first().unwrap().as_ptr() as usize;
     let drl_cdfs_end = drl_cdfs_start + size_of_val(&self.drl_cdfs);
+    let interp_start = self.switchable_interp_cdf.as_ptr() as usize;
+    let interp_end = interp_start + size_of_val(&self.switchable_interp_cdf);
     let compound_mode_cdf_start =
       self.compound_mode_cdf.first().unwrap().as_ptr() as usize;
     let compound_mode_cdf_end =
@@ -513,6 +519,7 @@ impl CDFContext {
       ("comp_bwd_ref_cdf", comp_bwd_ref_cdf_start, comp_bwd_ref_cdf_end),
       ("single_ref_cdfs", single_ref_cdfs_start, single_ref_cdfs_end),
       ("drl_cdfs", drl_cdfs_start, drl_cdfs_end),
+      ("switchable_interp_cdf", interp_start, interp_end),
       ("compound_mode_cdf", compound_mode_cdf_start, compound_mode_cdf_end),
       ("nmv_context", nmv_context_start, nmv_context_end),
       (

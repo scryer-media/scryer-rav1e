@@ -14,6 +14,116 @@ use std::sync::Arc;
 
 use interpolate_name::interpolate_test;
 
+#[cfg(any(feature = "decode_test", feature = "decode_test_dav1d"))]
+#[cfg_attr(feature = "decode_test", interpolate_test(aom, "aom"))]
+#[cfg_attr(feature = "decode_test_dav1d", interpolate_test(dav1d, "dav1d"))]
+fn fixed_interp_filters_reconstruct(decoder: &str) {
+  use crate::mc::FilterMode;
+  use crate::test_encode_decode::{get_decoder, DecodeResult};
+  use std::collections::VecDeque;
+
+  // Exercise both fixed nonregular filters through subpixel prediction and
+  // header coding without depending on which filter wins a particular clip.
+  let (w, h) = (64usize, 48usize);
+  let mut enc = EncoderConfig::with_speed_preset(6);
+  enc.width = w;
+  enc.height = h;
+  enc.quantizer = 60;
+  enc.min_key_frame_interval = 64;
+  enc.max_key_frame_interval = 64;
+  enc.switchable_filters = true;
+  enc.low_latency = true;
+  let mut ctx = Config::new()
+    .with_encoder_config(enc)
+    .with_threads(1)
+    .new_context::<u8>()
+    .unwrap();
+  let mut decoder = get_decoder::<u8>(decoder, w, h);
+  let mut fifo = VecDeque::new();
+  for t in 0..13usize {
+    let mut frame = ctx.new_frame();
+    for p in &mut frame.planes {
+      let (width, height, stride) =
+        (w >> p.cfg.xdec, h >> p.cfg.ydec, p.cfg.stride);
+      for (y, row) in
+        p.data_origin_mut().chunks_mut(stride).take(height).enumerate()
+      {
+        for (x, pix) in row[..width].iter_mut().enumerate() {
+          let f =
+            |x: usize| (x * 13 + y * 7 + 43 * ((x / 3 ^ y / 5) & 1)) & 255;
+          let phase = if t <= 6 { t } else { 6 + 4 * (t - 6) };
+          let i = x + phase / 2;
+          *pix = ((f(i) + f(i + phase % 2)) / 2) as u8;
+        }
+      }
+    }
+    ctx.send_frame(frame).unwrap();
+  }
+  ctx.flush();
+  let mut modes = [0usize; 4];
+  let mut packets = 0;
+  loop {
+    for data in ctx.inner.frame_data.values_mut().flatten() {
+      if data.fi.frame_type.has_inter() && data.fi.input_frameno <= 7 {
+        data.fi.is_filter_switchable = false;
+        data.fi.default_filter = if data.fi.input_frameno == 7 {
+          FilterMode::REGULAR
+        } else if data.fi.input_frameno % 2 == 0 {
+          FilterMode::SMOOTH
+        } else {
+          FilterMode::SHARP
+        };
+      }
+    }
+    let packet = match ctx.receive_packet() {
+      Ok(packet) => packet,
+      Err(EncoderStatus::Encoded) => continue,
+      Err(EncoderStatus::LimitReached) => break,
+      Err(e) => panic!("unexpected encode result {e:?}"),
+    };
+    packets += 1;
+    for (count, n) in
+      modes.iter_mut().zip(packet.enc_stats.interp_frame_counts)
+    {
+      *count += n;
+    }
+    fifo.push_back((*packet.rec.unwrap()).clone());
+    assert!(matches!(
+      decoder.decode_packet(
+        &packet.data,
+        &mut fifo,
+        w,
+        h,
+        ChromaSampling::Cs420,
+        8,
+        true
+      ),
+      DecodeResult::Done
+    ));
+  }
+  if !fifo.is_empty() {
+    assert!(matches!(
+      decoder.decode_packet(
+        &[],
+        &mut fifo,
+        w,
+        h,
+        ChromaSampling::Cs420,
+        8,
+        true
+      ),
+      DecodeResult::Done
+    ));
+  }
+  assert!(fifo.is_empty());
+  assert_eq!(packets, 13);
+  assert!(modes[1] >= 3 && modes[2] >= 3, "{modes:?}");
+  assert!(
+    modes[0] > 0,
+    "forced fixed regular frame was not recorded: {modes:?}"
+  );
+}
+
 fn setup_config(
   w: usize, h: usize, speed: u8, quantizer: usize, bit_depth: usize,
   chroma_sampling: ChromaSampling, min_keyint: u64, max_keyint: u64,
@@ -2124,6 +2234,7 @@ fn log_q_exp_overflow() {
     low_latency: false,
     quantizer: 100,
     cdef_search: false,
+    switchable_filters: false,
     min_quantizer: 64,
     bitrate: 1,
     tune: Tune::Psychovisual,
@@ -2202,6 +2313,7 @@ fn guess_frame_subtypes_assert() {
     low_latency: false,
     quantizer: 100,
     cdef_search: false,
+    switchable_filters: false,
     min_quantizer: 0,
     bitrate: 16384,
     tune: Tune::Psychovisual,
