@@ -2,55 +2,71 @@
   "clips": [
     {
       "bitdepth": 8,
-      "blake3": "5d4d776079dd90a0817cb916ef18e3282b352a7239d251baaa1de541814c0013",
+      "blake3": "95422527fd052f0c645c3664a5c4e6b5b4bee82fbddd01022136a241e214dc4a",
       "category": "film grain, 35 mm, SDR",
-      "frames": 48,
+      "frames": 129,
       "hdr": false,
       "name": "grain-01"
     },
     {
       "bitdepth": 8,
-      "blake3": "e81fd0fede69a91e74cd50410410169df389f3d05ee459c5e2adb916a887e836",
+      "blake3": "24698c741fa3bee98be76e158c7cc19a943a3f9e4c05f47e30734d2950b53005",
       "category": "dark scene, SDR",
-      "frames": 48,
+      "frames": 129,
       "hdr": false,
       "name": "dark-01"
     },
     {
       "bitdepth": 10,
-      "blake3": "2a0620b254a9a2acc4c40bb8df3aea48d6f78c48790a77361b3d15ce5a2d31e1",
+      "blake3": "57331ae5ce0fb4e2ac7257807d1a4856997312439107a265e8025fb683b39821",
       "category": "2D animation, SDR",
-      "frames": 48,
+      "frames": 129,
       "hdr": false,
       "name": "anim-01"
     },
     {
       "bitdepth": 10,
-      "blake3": "cde0158053c1e4fff97bae07fa71452db53e12148e6651d20f2f74f9587ab3d0",
+      "blake3": "52ba33d2a72c530422d3c3f225115c3415b35044bedc3046a13df336833ac139",
       "category": "high motion, HDR10 PQ",
-      "frames": 48,
+      "frames": 129,
       "hdr": true,
       "name": "motion-01"
     },
     {
       "bitdepth": 10,
-      "blake3": "a7da36e3c2638eabce4820d65995c9cb4ea5a3c46ecb80a98fad184dc1b956f5",
+      "blake3": "82e021ff7001fbeecebba58f45e0a44de286aecc5805f693297595bd4cfeaf11",
       "category": "HDR10 PQ, low key",
-      "frames": 48,
+      "frames": 129,
       "hdr": true,
       "name": "hdr-01"
     },
     {
       "bitdepth": 10,
-      "blake3": "c8566efd960939ba9f005afbe66bd87e8ff960c916a69aec124c40ea981b957d",
+      "blake3": "76e3d0433a2a0ca8ca14dc27b32ef03729efd6e114232dcc4ce74e1e75f68a33",
       "category": "synthetic pattern with temporal noise",
-      "frames": 48,
+      "frames": 129,
       "hdr": false,
       "name": "synth-01",
       "source": {
         "lavfi": "testsrc2=size=960x540:rate=24000/1001",
         "vf": "format=yuv420p10le,noise=alls=6:allf=t:all_seed=1234"
       }
+    },
+    {
+      "bitdepth": 8,
+      "blake3": "b7c71fc8ea26a7096919ae44d1971bf5c648aabf45c3bf3bea9f573046ef4958",
+      "category": "hard scene cut near frame 64, film, SDR",
+      "frames": 129,
+      "hdr": false,
+      "name": "cut-01"
+    },
+    {
+      "bitdepth": 8,
+      "blake3": "aa601af7daf3512e5dac627895e46dd8b75cc495c06d434614d2c8c7a62c29f2",
+      "category": "slow continuous movement, no cut, film, SDR",
+      "frames": 129,
+      "hdr": false,
+      "name": "pan-01"
     }
   ]
 }

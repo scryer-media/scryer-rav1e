@@ -170,11 +170,13 @@ def cmd_setup(args):
         run(["ninja", "aomenc", "aomdec"], cwd=out)
         write_json(out / "source.json", git_describe(args.libaom_src))
     if args.svt_src:
-        out = build / "svt-av1-psy"
+        out = build / "svt-av1-hdr"
         out.mkdir(parents=True, exist_ok=True)
-        log(f"building SVT-AV1-PSY from {args.svt_src}")
-        run(["cmake", "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_DEC=OFF",
-             "-DBUILD_TESTING=OFF", f"-DCMAKE_RUNTIME_OUTPUT_DIRECTORY={out / 'bin'}",
+        log(f"building SVT-AV1-HDR from {args.svt_src}")
+        # CMAKE_OUTPUT_DIRECTORY would otherwise default to Bin/ inside the
+        # source tree; everything stays under work/build.
+        run(["cmake", "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_TESTING=OFF",
+             "-DBUILD_SHARED_LIBS=OFF", f"-DCMAKE_OUTPUT_DIRECTORY={out / 'bin'}",
              str(Path(args.svt_src).resolve())], cwd=out)
         run(["ninja", "SvtAv1EncApp"], cwd=out)
         write_json(out / "source.json", git_describe(args.svt_src))
@@ -261,29 +263,35 @@ def build_fork(fork_dir):
     return str(binary), info
 
 
-def encoder_binaries(args):
-    bins, info = {}, {}
-    if "fork" in args.encoders:
-        bins["fork"], info["fork"] = build_fork(args.fork_dir)
-    if "libaom" in args.encoders:
-        aomenc = os.environ.get("RIG_AOMENC") or str(WORK / "build/libaom/aomenc")
-        if not Path(aomenc).exists():
-            raise RigError("aomenc not built; run setup --libaom-src")
-        help_text = run([aomenc, "--help"], check=False).stdout
-        line = next((l.strip() for l in help_text.splitlines() if "AV1 Encoder" in l), "")
-        src = WORK / "build/libaom/source.json"
-        info["libaom"] = {"version": line, **(load_json(src) if src.exists() else {}),
+def encoder_binaries(args, matrix):
+    """Resolve each requested encoder's binary; several matrix entries may share one."""
+    bins, info, fork = {}, {}, None
+    for name in args.encoders:
+        kind = matrix["encoders"][name]["binary"]
+        if kind == "fork":
+            fork = fork or build_fork(args.fork_dir)
+            bins[name], info[name] = fork
+        elif kind == "aomenc":
+            aomenc = os.environ.get("RIG_AOMENC") or str(WORK / "build/libaom/aomenc")
+            if not Path(aomenc).exists():
+                raise RigError("aomenc not built; run setup --libaom-src")
+            help_text = run([aomenc, "--help"], check=False).stdout
+            line = next((l.strip() for l in help_text.splitlines() if "AV1 Encoder" in l), "")
+            src = WORK / "build/libaom/source.json"
+            info[name] = {"version": line, **(load_json(src) if src.exists() else {}),
                           "binary_blake3": b3(aomenc)}
-        bins["libaom"] = aomenc
-    if "svt-av1-psy" in args.encoders:
-        svt = os.environ.get("RIG_SVT_AV1_PSY") or str(WORK / "build/svt-av1-psy/bin/SvtAv1EncApp")
-        if not Path(svt).exists():
-            raise RigError("SVT-AV1-PSY not built; run setup --svt-src or set RIG_SVT_AV1_PSY")
-        version = run([svt, "--version"], check=False).stdout.strip()
-        src = WORK / "build/svt-av1-psy/source.json"
-        info["svt-av1-psy"] = {"version": version, **(load_json(src) if src.exists() else {}),
-                               "binary_blake3": b3(svt)}
-        bins["svt-av1-psy"] = svt
+            bins[name] = aomenc
+        elif kind == "svt-av1-hdr":
+            svt = os.environ.get("RIG_SVT_AV1_HDR") or str(WORK / "build/svt-av1-hdr/bin/SvtAv1EncApp")
+            if not Path(svt).exists():
+                raise RigError("SVT-AV1-HDR not built; run setup --svt-src or set RIG_SVT_AV1_HDR")
+            version = run([svt, "--version"], check=False).stdout.strip()
+            src = WORK / "build/svt-av1-hdr/source.json"
+            info[name] = {"version": version, **(load_json(src) if src.exists() else {}),
+                          "binary_blake3": b3(svt)}
+            bins[name] = svt
+        else:
+            raise RigError(f"{name}: unknown binary kind {kind}")
     return bins, info
 
 
@@ -478,7 +486,7 @@ def cmd_run(args):
     if unknown:
         raise RigError(f"unknown encoders: {unknown}")
     (WORK / "tmp").mkdir(parents=True, exist_ok=True)
-    bins, versions = encoder_binaries(args)
+    bins, versions = encoder_binaries(args, matrix)
     threads = args.threads or matrix["threads"]
     tools = {"ffmpeg": tool("ffmpeg", "RIG_FFMPEG"), "dav1d": tool("dav1d", "RIG_DAV1D"),
              "jobs": args.jobs, "keep": args.keep}
@@ -487,24 +495,43 @@ def cmd_run(args):
     results = {
         "label": label, "started": datetime.datetime.now().astimezone().isoformat(),
         "environment": environment(), "encoders": versions, "threads": threads,
+        "parallel_tasks": args.parallel,
         "corpus": clips, "matrix": {k: matrix["encoders"][k] for k in args.encoders},
         "encodes": [], "gate_failures": [],
     }
+    # One task is every point of one encoder and speed on one clip, run in
+    # order. With --parallel > 1 several tasks share the machine, so the
+    # timing and memory columns are taken under load.
+    tasks = []
     for clip in clips:
         for enc_name in args.encoders:
             enc = matrix["encoders"][enc_name]
             speeds = args.fork_speeds if (enc_name == "fork" and args.fork_speeds) else enc["speeds"]
             for speed in speeds:
-                for q in enc["points"]:
-                    log(f"{clip['name']} {enc_name} s{speed} {enc['point_name']}={q}")
-                    e = encode_point(enc_name, enc, bins[enc_name], clip, speed, q, threads,
-                                     run_dir, tools)
-                    results["encodes"].append(e)
-                    g = e.get("gate")
-                    if g and not (g["dav1d_matches_recon"] and g["aomdec_matches_recon"]):
-                        results["gate_failures"].append(
-                            {"clip": clip["name"], "speed": speed, "q": q, **g})
-                        log(f"GATE FAILURE: {g}")
+                tasks.append((clip, enc_name, enc, speed))
+    # Longest tasks first: the fork's slow speeds dominate.
+    tasks.sort(key=lambda t: (t[2]["binary"] != "fork", t[3]))
+
+    def run_task(task):
+        clip, enc_name, enc, speed = task
+        out = []
+        for q in enc["points"]:
+            log(f"{clip['name']} {enc_name} s{speed} {enc['point_name']}={q}")
+            out.append(encode_point(enc_name, enc, bins[enc_name], clip, speed, q, threads,
+                                    run_dir, tools))
+        return out
+
+    with concurrent.futures.ThreadPoolExecutor(max(1, args.parallel)) as pool:
+        done = list(pool.map(run_task, tasks))
+    order = {(c["name"], e): (i, j) for i, c in enumerate(clips) for j, e in enumerate(args.encoders)}
+    for e in sorted((e for es in done for e in es),
+                    key=lambda e: (order[(e["clip"], e["encoder"])], e["speed"], e["point"])):
+        e["parallel_tasks"] = args.parallel
+        results["encodes"].append(e)
+        g = e.get("gate")
+        if g and not (g["dav1d_matches_recon"] and g["aomdec_matches_recon"]):
+            results["gate_failures"].append({"clip": e["clip"], "speed": e["speed"], "q": e["point"], **g})
+            log(f"GATE FAILURE: {e['clip']} q{e['point']}: {g}")
     results["finished"] = datetime.datetime.now().astimezone().isoformat()
     results["summary"] = summarize(results, args.anchor)
     out = WORK / "results" / f"{label}.json"
@@ -527,6 +554,8 @@ def print_table(results):
         print("no anchor in this result; BD-rate not computed")
         return
     print(f"\nBD-rate % against {s['anchor']} (negative = fewer bits than the anchor)\n")
+    if (results.get("parallel_tasks") or 1) > 1:
+        print(f"Timing and memory taken under load: {results['parallel_tasks']} tasks ran in parallel.\n")
     print("| encoder | clip | " + " | ".join(METRICS) + " | encode s | peak MiB |")
     print("|---|---|" + "---|" * len(METRICS) + "---|---|")
     for label, rows in s["bd_rate_percent"].items():
@@ -562,6 +591,11 @@ def cmd_diff(args):
     key = lambda e: (e["encoder"], e["speed"], e["clip"], e["point"])  # noqa: E731
     ea = {key(e): e for e in a["encodes"]}
     eb = {key(e): e for e in b["encodes"]}
+    # Only encoders present in both runs are compared; a run of the fork
+    # alone can be checked against a full baseline.
+    shared = {k[0] for k in ea} & {k[0] for k in eb}
+    ea = {k: v for k, v in ea.items() if k[0] in shared}
+    eb = {k: v for k, v in eb.items() if k[0] in shared}
     common = sorted(set(ea) & set(eb))
     only = sorted(set(ea) ^ set(eb))
     identical = [k for k in common if ea[k]["stream_blake3"] == eb[k]["stream_blake3"]]
@@ -605,7 +639,7 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("setup")
     p.add_argument("--libaom-src", help="libaom source checkout to build aomenc/aomdec from")
-    p.add_argument("--svt-src", help="SVT-AV1-PSY source checkout to build SvtAv1EncApp from")
+    p.add_argument("--svt-src", help="SVT-AV1-HDR source checkout to build SvtAv1EncApp from")
     p.set_defaults(fn=cmd_setup)
     p = sub.add_parser("corpus")
     p.add_argument("--force", action="store_true", help="re-extract existing clips")
@@ -614,8 +648,11 @@ def main():
     p = sub.add_parser("run")
     p.add_argument("--label", help="result name (default: timestamp)")
     p.add_argument("--fork-dir", default=str(REPO), help="rav1e checkout to build (default: this one)")
-    p.add_argument("--encoders", nargs="+", default=["fork", "svt-av1-psy", "libaom"])
-    p.add_argument("--anchor", default="svt-av1-psy", help="encoder the BD-rates are computed against")
+    p.add_argument("--encoders", nargs="+",
+                   default=["svt-av1-hdr", "libaom", "svt-av1-hdr-grain", "fork"])
+    p.add_argument("--anchor", default="svt-av1-hdr", help="encoder the BD-rates are computed against")
+    p.add_argument("--parallel", type=int, default=1,
+                   help="clip/encoder tasks to run at once; above 1, timings are taken under load")
     p.add_argument("--clips", nargs="*", help="subset of clip names")
     p.add_argument("--fork-speeds", nargs="*", type=int, help="override the fork's speed list")
     p.add_argument("--threads", type=int, help="encoder threads (default from matrix.json)")

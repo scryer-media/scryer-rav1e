@@ -13,14 +13,14 @@ standard library only.
 ## Run
 
 ```sh
-# once: build aomenc/aomdec (and SvtAv1EncApp, if a source tree is given)
-python3 rig.py setup --libaom-src <libaom checkout> [--svt-src <SVT-AV1-PSY checkout>]
+# once: build aomenc/aomdec and SVT-AV1-HDR's SvtAv1EncApp, out of tree under work/build
+python3 rig.py setup --libaom-src <libaom checkout> --svt-src <SVT-AV1-HDR checkout>
 
 # once: extract the clips and check them against corpus.json
 python3 rig.py corpus
 
 # the whole matrix; builds the fork from --fork-dir (default: this checkout)
-python3 rig.py run --label before
+python3 rig.py run --label before --parallel 4 --jobs 2
 
 # after a change
 python3 rig.py run --label after --fork-dir <other checkout>
@@ -35,13 +35,23 @@ against the first, and time and memory ratios; `--require-identical` fails
 unless every stream is unchanged. `table` prints a result's BD-rates and
 per-point numbers; `--anchor` recomputes them against another encoder.
 
-Useful `run` options: `--encoders`, `--anchor` (default `svt-av1-psy`),
-`--clips`, `--fork-speeds`, `--threads`, `--keep`.
+The reference is SVT-AV1-HDR (`svt-av1-hdr`, the default anchor), run as
+it ships at preset 2 and its default tune; `svt-av1-hdr-grain` is the same
+encoder with its film-grain tune. libaom is the second reference. `diff`
+compares only the encoders present in both result files, so a fork-only
+run can be checked against a full baseline.
+
+Useful `run` options: `--encoders`, `--anchor` (default `svt-av1-hdr`),
+`--clips`, `--fork-speeds`, `--threads`, `--parallel`, `--jobs`, `--keep`.
+`--parallel N` runs N clip/encoder tasks at once; the points of one task
+stay in order. With N above 1 the time and memory columns are taken under
+load, and the result file and tables say so.
 
 ## Corpus
 
-`corpus.json` lists the clips: 48 frames each at 960x540, with their
-BLAKE3 checksums. Clips cut from local files are described in
+`corpus.json` lists the clips: 129 frames each at 960x540, with their
+BLAKE3 checksums. One clip has a hard scene cut near frame 64 and one has
+slow continuous movement and no cut. Clips cut from local files are described in
 `work/corpus-sources.json`, which is not committed:
 
 ```json

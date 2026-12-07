@@ -2,41 +2,169 @@
   "frames_per_second": "24000/1001",
   "threads": 8,
   "encoders": {
-    "fork": {
-      "description": "This fork's rav1e CLI, built from --fork-dir with cargo build --locked --release",
-      "binary": "fork",
-      "points": [40, 70, 100, 130],
-      "point_name": "quantizer",
-      "speeds": [1],
-      "argv": ["{bin}", "{input}", "-o", "{output}", "-r", "{recon}", "-y",
-               "--speed", "{speed}", "--quantizer", "{q}", "--threads", "{threads}",
-               "--tiles", "1", "--keyint", "240"],
-      "hdr_argv": ["--primaries", "BT2020", "--transfer", "SMPTE2084", "--matrix", "BT2020NCL", "--range", "Limited"],
-      "reconstruction": true
-    },
-    "svt-av1-psy": {
-      "description": "SVT-AV1-PSY SvtAv1EncApp at preset 2 (primary reference)",
-      "binary": "svt-av1-psy",
-      "points": [10, 18, 25, 32],
+    "svt-av1-hdr": {
+      "description": "SVT-AV1-HDR SvtAv1EncApp at preset 2, CRF, its default tune (1, PSNR) and defaults as shipped (primary reference and anchor). HDR clips carry BT.2020/PQ signalling, which also selects SVT-AV1-HDR's PQ variance-boost curve.",
+      "binary": "svt-av1-hdr",
+      "points": [
+        5,
+        18,
+        31,
+        44,
+        57
+      ],
       "point_name": "crf",
-      "speeds": [2],
-      "argv": ["{bin}", "-i", "{input}", "-b", "{output}", "--preset", "{speed}", "--crf", "{q}",
-               "--lp", "{threads}", "--keyint", "240", "--input-depth", "{bitdepth}"],
-      "hdr_argv": ["--color-primaries", "9", "--transfer-characteristics", "16", "--matrix-coefficients", "9"],
+      "speeds": [
+        2
+      ],
+      "argv": [
+        "{bin}",
+        "-i",
+        "{input}",
+        "-b",
+        "{output}",
+        "--preset",
+        "{speed}",
+        "--crf",
+        "{q}",
+        "--lp",
+        "{threads}",
+        "--keyint",
+        "240"
+      ],
+      "hdr_argv": [
+        "--color-primaries",
+        "9",
+        "--transfer-characteristics",
+        "16",
+        "--matrix-coefficients",
+        "9"
+      ],
       "reconstruction": false
     },
     "libaom": {
       "description": "libaom aomenc, good quality, two pass, constant quality (secondary reference)",
       "binary": "aomenc",
-      "points": [10, 18, 25, 32],
+      "points": [
+        8,
+        18,
+        28,
+        38,
+        48
+      ],
       "point_name": "cq-level",
-      "speeds": [2],
-      "argv": ["{bin}", "--good", "--cpu-used={speed}", "--passes=2", "--end-usage=q", "--cq-level={q}",
-               "--lag-in-frames=48", "--threads={threads}", "--tile-columns=0", "--tile-rows=0",
-               "--kf-max-dist=240", "--bit-depth={bitdepth}", "--input-bit-depth={bitdepth}",
-               "-o", "{output}", "{input}"],
-      "hdr_argv": ["--color-primaries=bt2020", "--transfer-characteristics=smpte2084", "--matrix-coefficients=bt2020ncl"],
+      "speeds": [
+        2
+      ],
+      "argv": [
+        "{bin}",
+        "--good",
+        "--cpu-used={speed}",
+        "--passes=2",
+        "--end-usage=q",
+        "--cq-level={q}",
+        "--lag-in-frames=48",
+        "--threads={threads}",
+        "--tile-columns=0",
+        "--tile-rows=0",
+        "--kf-max-dist=240",
+        "--bit-depth={bitdepth}",
+        "--input-bit-depth={bitdepth}",
+        "-o",
+        "{output}",
+        "{input}"
+      ],
+      "hdr_argv": [
+        "--color-primaries=bt2020",
+        "--transfer-characteristics=smpte2084",
+        "--matrix-coefficients=bt2020ncl"
+      ],
       "reconstruction": false
+    },
+    "svt-av1-hdr-grain": {
+      "description": "SVT-AV1-HDR as svt-av1-hdr, with its film-grain tune (--tune 6), otherwise identical",
+      "binary": "svt-av1-hdr",
+      "points": [
+        5,
+        18,
+        31,
+        44,
+        57
+      ],
+      "point_name": "crf",
+      "speeds": [
+        2
+      ],
+      "argv": [
+        "{bin}",
+        "-i",
+        "{input}",
+        "-b",
+        "{output}",
+        "--preset",
+        "{speed}",
+        "--crf",
+        "{q}",
+        "--lp",
+        "{threads}",
+        "--keyint",
+        "240",
+        "--tune",
+        "6"
+      ],
+      "hdr_argv": [
+        "--color-primaries",
+        "9",
+        "--transfer-characteristics",
+        "16",
+        "--matrix-coefficients",
+        "9"
+      ],
+      "reconstruction": false
+    },
+    "fork": {
+      "description": "This fork's rav1e CLI, built from --fork-dir with cargo build --locked --release",
+      "binary": "fork",
+      "points": [
+        30,
+        70,
+        110,
+        150,
+        190
+      ],
+      "point_name": "quantizer",
+      "speeds": [
+        1
+      ],
+      "argv": [
+        "{bin}",
+        "{input}",
+        "-o",
+        "{output}",
+        "-r",
+        "{recon}",
+        "-y",
+        "--speed",
+        "{speed}",
+        "--quantizer",
+        "{q}",
+        "--threads",
+        "{threads}",
+        "--tiles",
+        "1",
+        "--keyint",
+        "240"
+      ],
+      "hdr_argv": [
+        "--primaries",
+        "BT2020",
+        "--transfer",
+        "SMPTE2084",
+        "--matrix",
+        "BT2020NCL",
+        "--range",
+        "Limited"
+      ],
+      "reconstruction": true
     }
   }
 }
