@@ -46,6 +46,8 @@ pub trait Writer {
     &mut self, s: u32, cdf: CDFOffset<CDF_LEN>, log: &mut CDFContextLog,
     fc: &mut CDFContext,
   );
+  /// Start an independent bit counter at the current arithmetic range.
+  fn fork_counter(&self) -> WriterBase<WriterCounter>;
   /// Write a bool using passed in probability
   fn bool(&mut self, val: bool, f: u16);
   /// Write a single bit with flat probability
@@ -479,6 +481,12 @@ impl<S> Writer for WriterBase<S>
 where
   WriterBase<S>: StorageBackend,
 {
+  fn fork_counter(&self) -> WriterBase<WriterCounter> {
+    let mut counter = WriterCounter::new();
+    counter.rng = self.rng;
+    counter
+  }
+
   /// Encode a single binary value.
   /// `val`: The value to encode (0 or 1).
   /// `f`: The probability that the val is one, scaled by 32768.

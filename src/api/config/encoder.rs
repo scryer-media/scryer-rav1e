@@ -86,6 +86,9 @@ pub struct EncoderConfig {
   /// Development switch for AV1 quantization matrices. Disabled by default.
   #[cfg_attr(feature = "serialize", serde(default))]
   pub quant_matrices: bool,
+  /// Optimize quantized transform coefficients against their coded rate.
+  #[cfg_attr(feature = "serialize", serde(default))]
+  pub coeff_opt: bool,
   /// The minimum allowed base quantizer to use in bitrate mode.
   pub min_quantizer: u8,
   /// The target bitrate for the bitrate mode.
@@ -168,6 +171,7 @@ impl EncoderConfig {
       low_latency: false,
       quantizer: 100,
       quant_matrices: false,
+      coeff_opt: false,
       bitrate: 0,
       tune: Tune::default(),
       film_grain_params: None,

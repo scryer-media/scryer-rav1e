@@ -116,6 +116,9 @@ pub struct CliOptions {
   /// Enable AV1 quantization matrices (development switch)
   #[clap(long, help_heading = "ENCODE SETTINGS")]
   pub quant_matrices: bool,
+  /// Optimize transform coefficients for rate and distortion
+  #[clap(long, help_heading = "ENCODE SETTINGS")]
+  pub coeff_opt: bool,
   /// Minimum quantizer (0-255) to use in bitrate mode [default: 0]
   #[clap(long, value_parser, help_heading = "ENCODE SETTINGS")]
   pub min_quantizer: Option<u8>,
@@ -469,6 +472,7 @@ pub fn parse_cli() -> Result<ParsedCliOptions, CliError> {
 
   let mut enc = enc.map_or_else(|| parse_config(&matches), Ok)?;
   enc.quant_matrices |= matches.quant_matrices;
+  enc.coeff_opt |= matches.coeff_opt;
 
   let verbose = if matches.quiet {
     Verboseness::Quiet

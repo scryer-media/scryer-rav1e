@@ -1415,6 +1415,59 @@ fn get_qidx<T: Pixel>(
   qidx
 }
 
+// Average the temporal scale over the visible samples of this transform.
+fn mean_tx_temporal_scale(
+  frame_bo: PlaneBlockOffset, xdec: usize, ydec: usize, width: usize,
+  height: usize, scale_at: impl Fn(PlaneBlockOffset) -> f64,
+) -> f64 {
+  if width == 0 || height == 0 {
+    return 1.0;
+  }
+  let x0 = (frame_bo.0.x << MI_SIZE_LOG2) >> xdec;
+  let y0 = (frame_bo.0.y << MI_SIZE_LOG2) >> ydec;
+  let (x1, y1) = (x0 + width, y0 + height);
+  let cell_w = IMPORTANCE_BLOCK_SIZE >> xdec;
+  let cell_h = IMPORTANCE_BLOCK_SIZE >> ydec;
+  let mut total = 0.0;
+  for y in y0 / cell_h..y1.div_ceil(cell_h) {
+    let rows = y1.min((y + 1) * cell_h) - y0.max(y * cell_h);
+    for x in x0 / cell_w..x1.div_ceil(cell_w) {
+      let cols = x1.min((x + 1) * cell_w) - x0.max(x * cell_w);
+      let bo = PlaneBlockOffset(BlockOffset {
+        x: x << IMPORTANCE_BLOCK_TO_BLOCK_SHIFT,
+        y: y << IMPORTANCE_BLOCK_TO_BLOCK_SHIFT,
+      });
+      total += (rows * cols) as f64 * scale_at(bo);
+    }
+  }
+  total / (width * height) as f64
+}
+
+fn tx_coefficient_distortion<T: Coefficient, const WIDE: bool>(
+  coeffs: &[T], reconstructed: &[T], scale_bits: usize,
+) -> u64 {
+  let square_error = |a: i32, b: i32| {
+    if WIDE {
+      u64::from(a.abs_diff(b)).pow(2)
+    } else {
+      // Preserve the signed 32-bit products used in existing bitstreams.
+      let difference = a.wrapping_sub(b);
+      difference.wrapping_mul(difference) as u64
+    }
+  };
+  let coded = coeffs
+    .iter()
+    .zip(reconstructed)
+    .map(|(&a, &b)| square_error(i32::cast_from(a), i32::cast_from(b)));
+  // The transform packs the coded rectangle first. Any remaining original
+  // coefficients lie outside the coded extent and reconstruct as zero.
+  let tail = coeffs[reconstructed.len()..]
+    .iter()
+    .map(|&a| square_error(i32::cast_from(a), 0));
+  let rounding = 1 << (scale_bits - 1);
+  coded.chain(tail).fold(rounding, u64::wrapping_add) >> scale_bits
+}
+
 /// For a transform block,
 /// predict, transform, quantize, write coefficients to a bitstream,
 /// dequantize, inverse-transform.
@@ -1580,22 +1633,71 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
   } else {
     None
   };
-  let eob = if let Some(matrix) = matrix {
+  let frame_clipped_txw = (((fi.w_in_b - frame_bo.0.x) << MI_SIZE_LOG2)
+    >> xdec)
+    .min(tx_size.width());
+  let frame_clipped_txh = (((fi.h_in_b - frame_bo.0.y) << MI_SIZE_LOG2)
+    >> ydec)
+    .min(tx_size.height());
+  let optimize =
+    fi.config.coeff_opt && qidx != 0 && tx_type != TxType::WHT_WHT;
+  let eob = if optimize {
+    let mut rate = cw.coeff_rate_model(
+      w,
+      p,
+      tx_bo,
+      mode,
+      tx_size,
+      tx_type,
+      plane_bsize,
+      xdec,
+      ydec,
+      fi.use_reduced_tx_set,
+      frame_clipped_txw,
+      frame_clipped_txh,
+    );
+    // SVT's full-search plane multipliers with neutral sharpness, normalized
+    // to inter luma. The frame lambda already accounts for bit depth.
+    let multiplier = [[17.0, 13.0], [16.0, 10.0]]
+      [usize::from(!mode.is_intra())][usize::from(p != 0)]
+      / 16.0;
+    // Spatial RDO weights each 8x8 separately. Transform coefficients span
+    // the full block, so use its mean temporal weight for the scalar lambda.
+    let bias = if fi.config.temporal_rdo() {
+      mean_tx_temporal_scale(
+        frame_bo,
+        xdec,
+        ydec,
+        visible_tx_w,
+        visible_tx_h,
+        |bo| f64::from(distortion_scale(fi, bo, BlockSize::BLOCK_8X8)),
+      )
+    } else {
+      1.0
+    };
+    let lambda = fi.lambda * multiplier / (bias * f64::from(fi.dist_scale[p]));
+    ts.qc.quantize_optimized(
+      coeffs,
+      qcoeffs,
+      tx_size,
+      tx_type,
+      matrix,
+      fi.sequence.bit_depth,
+      lambda,
+      &mut rate,
+    )
+  } else if let Some(matrix) = matrix {
     ts.qc.quantize_with_matrix(coeffs, qcoeffs, tx_size, tx_type, Some(matrix))
   } else {
     ts.qc.quantize(coeffs, qcoeffs, tx_size, tx_type)
   };
 
-  let has_coeff = if need_recon_pixel || rdo_type.needs_coeff_rate() {
+  let has_coeff = if optimize
+    || need_recon_pixel
+    || rdo_type.needs_coeff_rate()
+  {
     debug_assert!((((fi.w_in_b - frame_bo.0.x) << MI_SIZE_LOG2) >> xdec) >= 4);
     debug_assert!((((fi.h_in_b - frame_bo.0.y) << MI_SIZE_LOG2) >> ydec) >= 4);
-    let frame_clipped_txw: usize =
-      (((fi.w_in_b - frame_bo.0.x) << MI_SIZE_LOG2) >> xdec)
-        .min(tx_size.width());
-    let frame_clipped_txh: usize =
-      (((fi.h_in_b - frame_bo.0.y) << MI_SIZE_LOG2) >> ydec)
-        .min(tx_size.height());
-
     cw.write_coeffs_lv_map(
       w,
       p,
@@ -1611,13 +1713,21 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
       fi.use_reduced_tx_set,
       frame_clipped_txw,
       frame_clipped_txh,
+      optimize,
     )
   } else {
     true
   };
 
   // Reconstruct
-  if let Some(matrix) = matrix {
+  if optimize {
+    ts.qc.dequantize_optimized(
+      qcoeffs,
+      rcoeffs,
+      matrix,
+      fi.sequence.bit_depth,
+    );
+  } else if let Some(matrix) = matrix {
     crate::quantize::rust::dequantize_with_matrix(
       qidx,
       qcoeffs,
@@ -1662,35 +1772,14 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
 
   let tx_dist =
     if rdo_type.needs_tx_dist() && visible_tx_w != 0 && visible_tx_h != 0 {
-      // Store tx-domain distortion of this block
-      // rcoeffs above 32 rows/cols aren't held in the array, because they are
-      // always 0. The first 32x32 is stored first in coeffs so we can iterate
-      // over coeffs and rcoeffs for the first 32 rows/cols. For the
-      // coefficients above 32 rows/cols, we iterate over the rest of coeffs
-      // with the assumption that rcoeff coefficients are zero.
-      let mut raw_tx_dist = coeffs
-        .iter()
-        .zip(rcoeffs.iter())
-        .map(|(&a, &b)| {
-          let c = i32::cast_from(a) - i32::cast_from(b);
-          (c * c) as u64
-        })
-        .sum::<u64>()
-        + coeffs[rcoeffs.len()..]
-          .iter()
-          .map(|&a| {
-            let c = i32::cast_from(a);
-            (c * c) as u64
-          })
-          .sum::<u64>();
+      let scale_bits = 2 * (3 - get_log_tx_scale(tx_size));
+      let raw_tx_dist = if fi.config.coeff_opt {
+        tx_coefficient_distortion::<_, true>(coeffs, rcoeffs, scale_bits)
+      } else {
+        tx_coefficient_distortion::<_, false>(coeffs, rcoeffs, scale_bits)
+      };
 
-      let tx_dist_scale_bits = 2 * (3 - get_log_tx_scale(tx_size));
-      let tx_dist_scale_rounding_offset = 1 << (tx_dist_scale_bits - 1);
-
-      raw_tx_dist =
-        (raw_tx_dist + tx_dist_scale_rounding_offset) >> tx_dist_scale_bits;
-
-      if rdo_type == RDOType::TxDistEstRate {
+      if rdo_type == RDOType::TxDistEstRate && !optimize {
         // look up rate and distortion in table
         let estimated_rate =
           estimate_rate(fi.base_q_idx, tx_size, raw_tx_dist);
@@ -3899,6 +3988,67 @@ pub fn update_rec_buffer<T: Pixel>(
 #[cfg(test)]
 mod test {
   use super::*;
+
+  #[test]
+  fn coeff_opt_mean_temporal_scale_weights_visible_samples() {
+    // The last 4:2:2 importance cell holds just one of 13 visible chroma
+    // samples, while each preceding cell holds four.
+    let origin = PlaneBlockOffset(BlockOffset { x: 0, y: 0 });
+    let weight = mean_tx_temporal_scale(origin, 1, 0, 13, 8, |bo| {
+      if bo.0.x == 6 {
+        14.0
+      } else {
+        1.0
+      }
+    });
+    assert_eq!(weight, 2.0);
+
+    // Independent per-sample lookup with a non-cell-aligned luma origin
+    // and partial cells in both dimensions.
+    let offset = PlaneBlockOffset(BlockOffset { x: 3, y: 1 });
+    for (xdec, ydec) in [(0, 0), (1, 0), (1, 1)] {
+      let (w, h) = (13usize, 9usize);
+      let mut sum = 0;
+      for y in 0..h {
+        for x in 0..w {
+          let cell_x = (12 + (x << xdec)) / 8;
+          let cell_y = (4 + (y << ydec)) / 8;
+          sum += 3 * cell_x + 7 * cell_y + 1;
+        }
+      }
+      let value = mean_tx_temporal_scale(offset, xdec, ydec, w, h, |bo| {
+        (3 * (bo.0.x / 2) + 7 * (bo.0.y / 2) + 1) as f64
+      });
+      assert_eq!(value, sum as f64 / (w * h) as f64);
+    }
+    assert_eq!(mean_tx_temporal_scale(origin, 1, 0, 0, 4, |_| panic!()), 1.0);
+  }
+
+  #[test]
+  fn tx_distortion_12bit_large_coefficients() {
+    let coeffs = [-42_000i32, 65_536, -60_000];
+    let reconstructed = [8_000, 0];
+    let legacy = tx_coefficient_distortion::<i32, false>;
+    let wide = tx_coefficient_distortion::<i32, true>;
+    // The coded errors are -50_000 and 65_536. The implicit tail is -60_000.
+    assert_eq!(legacy(&coeffs, &reconstructed, 2), 4_611_686_017_804_904_256);
+    assert_eq!(wide(&coeffs, &reconstructed, 2), 2_598_741_824);
+    // The signed 32-bit products sum to -1. Rounding wraps before the shift.
+    let near_wrap = [65_535, 256, 255, 22, 5];
+    assert_eq!(legacy(&near_wrap, &[0], 2), 0);
+    assert_eq!(wide(&near_wrap, &[0], 2), 1_073_741_824);
+
+    // Verify the legacy score survives both consumers of transform distortion.
+    let score = legacy(&coeffs, &reconstructed, 6);
+    assert_eq!(
+      DistortionScale::default().mul_u64(score),
+      1_125_899_867_937_396
+    );
+    assert_eq!(
+      estimate_rate(0, TxSize::TX_4X4, score),
+      15_762_600_643_825_255
+    );
+  }
 
   #[test]
   fn check_partition_types_order() {

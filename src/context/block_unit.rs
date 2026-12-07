@@ -1785,7 +1785,7 @@ impl ContextWriter<'_> {
     eob: u16, pred_mode: PredictionMode, tx_size: TxSize, tx_type: TxType,
     plane_bsize: BlockSize, xdec: usize, ydec: usize,
     use_reduced_tx_set: bool, frame_clipped_txw: usize,
-    frame_clipped_txh: usize,
+    frame_clipped_txh: usize, use_coded_eob: bool,
   ) -> bool {
     debug_assert!(frame_clipped_txw != 0);
     debug_assert!(frame_clipped_txh != 0);
@@ -1848,7 +1848,14 @@ impl ContextWriter<'_> {
       );
     }
 
-    self.encode_eob(eob, tx_size, tx_class, txs_ctx, plane_type, w);
+    self.encode_eob(
+      eob,
+      eob_multi_size(tx_size, use_coded_eob),
+      tx_class,
+      txs_ctx,
+      plane_type,
+      w,
+    );
     self.encode_coeffs(
       coeffs, levels, scan, eob, tx_size, tx_class, txs_ctx, plane_type, w,
     );
@@ -1859,11 +1866,10 @@ impl ContextWriter<'_> {
   }
 
   fn encode_eob<W: Writer>(
-    &mut self, eob: u16, tx_size: TxSize, tx_class: TxClass, txs_ctx: usize,
-    plane_type: usize, w: &mut W,
+    &mut self, eob: u16, eob_multi_size: usize, tx_class: TxClass,
+    txs_ctx: usize, plane_type: usize, w: &mut W,
   ) {
     let (eob_pt, eob_extra) = Self::get_eob_pos_token(eob);
-    let eob_multi_size: usize = tx_size.area_log2() - 4;
     let eob_multi_ctx: usize = usize::from(tx_class != TX_CLASS_2D);
 
     match eob_multi_size {

@@ -228,6 +228,7 @@ impl Arbitrary<'_> for ArbitraryEncoder {
       low_latency: Arbitrary::arbitrary(u)?,
       quantizer: Arbitrary::arbitrary(u)?,
       quant_matrices: false,
+      coeff_opt: false,
       min_quantizer: Arbitrary::arbitrary(u)?,
       bitrate: Arbitrary::arbitrary(u)?,
       tile_cols: u.int_in_range(0..=2)?,

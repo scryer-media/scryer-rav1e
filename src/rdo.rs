@@ -135,7 +135,8 @@ pub fn estimate_rate(qindex: u8, ts: TxSize, fast_distortion: u64) -> u64 {
   let y0 = RDO_RATE_TABLE[q_bin_idx][bs_index][bin_idx_down as usize] as i64;
   let y1 = RDO_RATE_TABLE[q_bin_idx][bs_index][bin_idx_up as usize] as i64;
   let slope = ((y1 - y0) << 8) / (x1 - x0);
-  (y0 + (((fast_distortion as i64 - x0) * slope) >> 8)).max(0) as u64
+  let delta = (fast_distortion as i64 - x0).wrapping_mul(slope);
+  (y0 + (delta >> 8)).max(0) as u64
 }
 
 #[allow(unused)]
@@ -611,7 +612,9 @@ impl DistortionScale {
   /// Internal implementation, so don't use multiply trait.
   #[inline]
   pub const fn mul_u64(self, dist: u64) -> u64 {
-    (self.0 as u64 * dist + (1 << Self::SHIFT >> 1)) >> Self::SHIFT
+    // Legacy 12-bit transform scores can exceed the fixed-point product range.
+    (self.0 as u64).wrapping_mul(dist).wrapping_add(1 << (Self::SHIFT - 1))
+      >> Self::SHIFT
   }
 }
 

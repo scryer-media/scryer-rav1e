@@ -882,7 +882,7 @@ impl ContextWriter<'_> {
       }
   }
 
-  fn get_nz_map_ctx(
+  pub(super) fn get_nz_map_ctx(
     levels: &[u8], coeff_idx: usize, bhl: usize, area: usize, scan_idx: usize,
     is_eob: bool, tx_size: TxSize, tx_class: TxClass,
   ) -> usize {

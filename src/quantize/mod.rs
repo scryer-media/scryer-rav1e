@@ -11,6 +11,7 @@
 
 mod levels;
 mod matrices;
+mod optimize;
 mod tables;
 
 cfg_if::cfg_if! {
@@ -102,6 +103,15 @@ pub fn select_ac_qi(quantizer: i64, bit_depth: usize) -> u8 {
 
 fn matrix_step(quant: NonZeroU16, weight: u8) -> u32 {
   (u32::from(quant.get()) * u32::from(weight) + 16) >> 5
+}
+
+fn reconstruct_level(
+  level: i32, step: u32, log_scale: usize, limit: i32,
+) -> i32 {
+  // AV1 scales the low 24 bits of the magnitude, then clips the signed
+  // coefficient before the inverse transform.
+  let magnitude = level.unsigned_abs().wrapping_mul(step) & 0xff_ffff;
+  copysign(magnitude >> log_scale, level).clamp(-limit, limit - 1)
 }
 
 // Offsets are fractions of the coefficient's step, in units of 1/256.
@@ -703,11 +713,7 @@ pub mod rust {
       let c = i32::cast_from(c);
       let quant = if i == 0 { dc_quant } else { ac_quant };
       let step = matrix_step(quant, matrix[i]);
-      // AV1 scales the low 24 bits of the magnitude, then clips the
-      // signed coefficient before the inverse transform.
-      let magnitude = c.unsigned_abs().wrapping_mul(step) & 0xff_ffff;
-      let value = copysign(magnitude >> log_tx_scale, c);
-      r.write(T::cast_from(value.clamp(-limit, limit - 1)));
+      r.write(T::cast_from(reconstruct_level(c, step, log_tx_scale, limit)));
     }
   }
 
