@@ -542,6 +542,7 @@ impl FilterIntraMode {
     bsize.width() <= 32 && bsize.height() <= 32
   }
 
+  // libaom: fimode_to_intradir supplies the transform context for each filter.
   pub const fn intra_direction(self) -> PredictionMode {
     match self {
       Self::FILTER_DC_PRED | Self::FILTER_PAETH_PRED => {
@@ -553,6 +554,15 @@ impl FilterIntraMode {
     }
   }
 
+  // SAH: inject_filter_intra_candidates indexes its UV choices with fimode_to_intramode.
+  pub(crate) const fn chroma_direction(self) -> PredictionMode {
+    match self {
+      Self::FILTER_PAETH_PRED => PredictionMode::PAETH_PRED,
+      other => other.intra_direction(),
+    }
+  }
+
+  // SAH: svt_aom_highbd_filter_intra_predictor_c recursively predicts each 4x2 patch.
   // AV1 7.11.2.3. Each 4x2 patch samples the completed row above and
   // two pixels immediately to its left, before any patch outputs are written.
   fn predict<T: Pixel>(
@@ -1637,6 +1647,19 @@ mod test {
   use super::*;
   use crate::predict::rust::*;
   use num_traits::*;
+
+  #[test]
+  fn filter_intra_direction_mappings() {
+    use PredictionMode::*;
+    assert_eq!(
+      FilterIntraMode::ALL.map(FilterIntraMode::chroma_direction),
+      [DC_PRED, V_PRED, H_PRED, D157_PRED, PAETH_PRED]
+    );
+    assert_eq!(
+      FilterIntraMode::ALL.map(FilterIntraMode::intra_direction),
+      [DC_PRED, V_PRED, H_PRED, D157_PRED, DC_PRED]
+    );
+  }
 
   #[test]
   fn filter_intra_matches_reference() {

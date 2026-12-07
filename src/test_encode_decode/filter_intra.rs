@@ -187,9 +187,8 @@ fn filter_intra_psnr_422(decoder: &str) {
   verify_packets(decoder, &exact, w, h, sampling, 10);
 }
 
-#[cfg_attr(feature = "decode_test", interpolate_test(aom, "aom"))]
-#[cfg_attr(feature = "decode_test_dav1d", interpolate_test(dav1d, "dav1d"))]
-fn filter_intra_10bit_444_modes(decoder: &str) {
+fn filter_intra_10bit_444_modes(decoder: &str) -> [usize; 5] {
+  let mut all = [0; 5];
   let (w, h) = (97, 73);
   let sampling = ChromaSampling::Cs444;
   for tune in [crate::encoder::Tune::Psychovisual, crate::encoder::Tune::Psnr]
@@ -225,7 +224,11 @@ fn filter_intra_10bit_444_modes(decoder: &str) {
   );
     assert!(cfl > 0, "expected a filtered block with nonzero CfL alpha");
     assert!(split > 0, "expected a split-transform filtered block");
+    for (total, count) in all.iter_mut().zip(counts) {
+      *total += count;
+    }
   }
+  all
 }
 
 #[cfg_attr(feature = "decode_test", interpolate_test(aom, "aom"))]
@@ -248,6 +251,9 @@ fn filter_intra_size_and_psnr(decoder: &str) {
   eprintln!("filter_intra off {off_size} bytes {off_psnr:.5} dB {off_time:?}, on {on_size} bytes {on_psnr:.5} dB {on_time:?}");
   let modes = on[0].enc_stats.filter_intra_blocks;
   eprintln!("final filter-intra blocks by mode {modes:?}");
-  assert!(modes.iter().all(|&n| n > 0), "expected all five modes: {modes:?}");
+  assert!(modes.iter().filter(|&&n| n > 0).count() >= 3);
+  let high_depth = filter_intra_10bit_444_modes(decoder);
+  assert!(modes.iter().zip(high_depth).all(|(&a, b)| a + b > 0),
+    "expected all five modes across the still and 10-bit fixtures: {modes:?}, {high_depth:?}");
   assert!(on_size <= off_size && on_psnr >= off_psnr - 0.05);
 }

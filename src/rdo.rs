@@ -1064,6 +1064,7 @@ pub fn rdo_mode_decision<T: Pixel>(
     );
   }
 
+  // libaom: av1_rd_pick_intra_sbuv_mode evaluates CfL with the selected luma reconstruction.
   if best.pred_mode_luma.is_intra() && is_chroma_block && bsize.cfl_allowed() {
     let rdo_type = if best.filter_intra.is_some() {
       rdo_type.real_rate()
@@ -1574,6 +1575,10 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
 
   debug_assert!(num_modes_rdo >= 1);
 
+  // SAH: generate_md_stage_0_cand gates filter candidates by intra eligibility and size.
+  let search_filters =
+    fi.sequence.enable_filter_intra && FilterIntraMode::allowed(bsize);
+  let mut chroma_for_luma = [None; INTRA_MODES];
   modes.iter().take(num_modes_rdo).for_each(|&luma_mode| {
     let mvs = [MotionVector::default(); 2];
     let ref_frames = [INTRA_FRAME, NONE_FRAME];
@@ -1582,6 +1587,7 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
     if is_chroma_block && luma_mode != PredictionMode::DC_PRED {
       mode_set_chroma.push(PredictionMode::DC_PRED);
     }
+    let mut ordinary = PartitionParameters::default();
     luma_chroma_mode_rdo(
       luma_mode,
       fi,
@@ -1591,7 +1597,7 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
       cw,
       rdo_type,
       cw_checkpoint,
-      &mut best,
+      if search_filters { &mut ordinary } else { &mut best },
       mvs,
       ref_frames,
       &mode_set_chroma,
@@ -1600,9 +1606,16 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
       &ArrayVec::<CandidateMV, 9>::new(),
       AngleDelta::default(),
     );
+    if search_filters {
+      // SAH: search_best_independent_uv_mode records the UV winner for each luma mode.
+      chroma_for_luma[luma_mode as usize] = Some(ordinary.pred_mode_chroma);
+      if ordinary.rd_cost < best.rd_cost {
+        best = ordinary;
+      }
+    }
   });
 
-  if fi.sequence.enable_filter_intra && FilterIntraMode::allowed(bsize) {
+  if search_filters {
     search_filter_luma_and_chroma(
       fi,
       ts,
@@ -1611,7 +1624,7 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
       tile_bo,
       cw_checkpoint,
       rdo_type,
-      &modes[..num_modes_rdo],
+      &chroma_for_luma,
       is_chroma_block,
       &mut best,
     );
@@ -1681,7 +1694,7 @@ fn search_filter_luma_and_chroma<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, bsize: BlockSize, bo: TileBlockOffset,
   checkpoint: &ContextWriterCheckpoint, rdo_type: RDOType,
-  ordinary_modes: &[PredictionMode], chroma: bool,
+  chroma_for_luma: &[Option<PredictionMode>; INTRA_MODES], chroma: bool,
   best: &mut PartitionParameters,
 ) {
   let mvs = [MotionVector::default(); 2];
@@ -1693,6 +1706,7 @@ fn search_filter_luma_and_chroma<T: Pixel>(
     RDOType::LumaPixelDistRealRate
   };
   let mut luma = PartitionParameters::default();
+  // libaom: rd_pick_filter_intra_sby evaluates all five luma modes before the UV search.
   for filter in FilterIntraMode::ALL {
     luma_chroma_mode_rdo(
       LumaCandidate::Filter(filter),
@@ -1715,15 +1729,9 @@ fn search_filter_luma_and_chroma<T: Pixel>(
   }
   let filter =
     luma.filter_intra.expect("all five filter-intra modes were evaluated");
-  // These are the UV predictors tested by the regular intra search. CfL is
-  // evaluated using the winning luma reconstruction in rdo_mode_decision.
-  let mut uv_modes = ArrayVec::<_, INTRA_MODES>::new();
-  uv_modes.push(PredictionMode::DC_PRED);
-  if chroma {
-    uv_modes.extend(
-      ordinary_modes.iter().copied().filter(|&m| m != PredictionMode::DC_PRED),
-    );
-  }
+  // SAH: inject_filter_intra_candidates pairs each filter with its mapped UV winner or predictor.
+  let mapped = filter.chroma_direction();
+  let uv = chroma_for_luma[mapped as usize].unwrap_or(mapped);
   let real_rate = rdo_type.real_rate();
   let mut filtered = PartitionParameters::default();
   luma_chroma_mode_rdo(
@@ -1738,7 +1746,7 @@ fn search_filter_luma_and_chroma<T: Pixel>(
     &mut filtered,
     mvs,
     refs,
-    &uv_modes,
+    &[uv],
     true,
     0,
     &stack,
