@@ -751,7 +751,17 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
         self.write_delta_q(fi.ac_delta_q[2])?;
       }
     }
-    self.write_bit(false)?; // no qm
+    let [qm_y, qm_u, qm_v] = fi.qm_levels;
+    let using_qmatrix = fi.qm_levels != [15; 3];
+    self.write_bit(using_qmatrix)?;
+    if using_qmatrix {
+      self.write::<4, _>(qm_y)?;
+      self.write::<4, _>(qm_u)?;
+      // Monochrome sequences infer separate_uv_delta_q = 0 and qm_v = qm_u.
+      if fi.sequence.chroma_sampling != ChromaSampling::Cs400 {
+        self.write::<4, _>(qm_v)?;
+      }
+    }
 
     // segmentation
     self.write_segment_data(fi, &fs.segmentation)?;

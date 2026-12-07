@@ -113,6 +113,9 @@ pub struct CliOptions {
   /// Quantizer (0-255), smaller values are higher quality [default: 100]
   #[clap(long, value_parser, help_heading = "ENCODE SETTINGS")]
   pub quantizer: Option<u8>,
+  /// Enable AV1 quantization matrices (development switch)
+  #[clap(long, help_heading = "ENCODE SETTINGS")]
+  pub quant_matrices: bool,
   /// Minimum quantizer (0-255) to use in bitrate mode [default: 0]
   #[clap(long, value_parser, help_heading = "ENCODE SETTINGS")]
   pub min_quantizer: Option<u8>,
@@ -322,7 +325,7 @@ pub enum Commands {
     #[clap(long, short, value_parser)]
     save_config: Option<PathBuf>,
     /// Load the encoder configuration from a toml file
-    #[clap(long, short, value_parser, conflicts_with = "save-config")]
+    #[clap(long, short, value_parser, conflicts_with = "save_config")]
     load_config: Option<PathBuf>,
   },
 }
@@ -464,7 +467,8 @@ pub fn parse_cli() -> Result<ParsedCliOptions, CliError> {
     rec,
   };
 
-  let enc = enc.map_or_else(|| parse_config(&matches), Ok)?;
+  let mut enc = enc.map_or_else(|| parse_config(&matches), Ok)?;
+  enc.quant_matrices |= matches.quant_matrices;
 
   let verbose = if matches.quiet {
     Verboseness::Quiet

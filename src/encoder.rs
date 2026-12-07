@@ -666,6 +666,7 @@ pub struct FrameInvariants<T: Pixel> {
   pub ref_frame_sign_bias: [bool; INTER_REFS_PER_FRAME],
   pub rec_buffer: ReferenceFramesSet<T>,
   pub base_q_idx: u8,
+  pub(crate) qm_levels: [u8; 3],
   pub dc_delta_q: [i8; 3],
   pub ac_delta_q: [i8; 3],
   pub lambda: f64,
@@ -933,6 +934,10 @@ impl<T: Pixel> FrameInvariants<T> {
       ref_frame_sign_bias: [false; INTER_REFS_PER_FRAME],
       rec_buffer: ReferenceFramesSet::new(),
       base_q_idx: config.quantizer as u8,
+      qm_levels: quant_matrix_levels(
+        config.quantizer as u8,
+        config.quant_matrices,
+      ),
       dc_delta_q: [0; 3],
       ac_delta_q: [0; 3],
       lambda: 0.0,
@@ -1188,6 +1193,7 @@ impl<T: Pixel> FrameInvariants<T> {
       ref_frame_sign_bias: self.ref_frame_sign_bias,
       rec_buffer: self.rec_buffer.clone(),
       base_q_idx: self.base_q_idx,
+      qm_levels: self.qm_levels,
       dc_delta_q: self.dc_delta_q,
       ac_delta_q: self.ac_delta_q,
       lambda: self.lambda,
@@ -1257,6 +1263,8 @@ impl<T: Pixel> FrameInvariants<T> {
 
   pub fn set_quantizers(&mut self, qps: &QuantizerParameters) {
     self.base_q_idx = qps.ac_qi[0];
+    self.qm_levels =
+      quant_matrix_levels(self.base_q_idx, self.config.quant_matrices);
     let base_q_idx = self.base_q_idx as i32;
     for pi in 0..3 {
       self.dc_delta_q[pi] = (qps.dc_qi[pi] as i32 - base_q_idx) as i8;
@@ -1567,7 +1575,16 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
   // SAFETY: forward_transform initialized coeffs
   let coeffs = unsafe { slice_assume_init_mut(coeffs) };
 
-  let eob = ts.qc.quantize(coeffs, qcoeffs, tx_size, tx_type);
+  let matrix = if fi.qm_levels[p] < 15 && tx_type < TxType::IDTX {
+    quant_matrix(fi.qm_levels[p], p != 0, tx_size)
+  } else {
+    None
+  };
+  let eob = if let Some(matrix) = matrix {
+    ts.qc.quantize_with_matrix(coeffs, qcoeffs, tx_size, tx_type, Some(matrix))
+  } else {
+    ts.qc.quantize(coeffs, qcoeffs, tx_size, tx_type)
+  };
 
   let has_coeff = if need_recon_pixel || rdo_type.needs_coeff_rate() {
     debug_assert!((((fi.w_in_b - frame_bo.0.x) << MI_SIZE_LOG2) >> xdec) >= 4);
@@ -1600,17 +1617,32 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
   };
 
   // Reconstruct
-  dequantize(
-    qidx,
-    qcoeffs,
-    eob,
-    rcoeffs,
-    tx_size,
-    fi.sequence.bit_depth,
-    fi.dc_delta_q[p],
-    fi.ac_delta_q[p],
-    fi.cpu_feature_level,
-  );
+  if let Some(matrix) = matrix {
+    crate::quantize::rust::dequantize_with_matrix(
+      qidx,
+      qcoeffs,
+      eob,
+      rcoeffs,
+      tx_size,
+      fi.sequence.bit_depth,
+      fi.dc_delta_q[p],
+      fi.ac_delta_q[p],
+      fi.cpu_feature_level,
+      Some(matrix),
+    );
+  } else {
+    dequantize(
+      qidx,
+      qcoeffs,
+      eob,
+      rcoeffs,
+      tx_size,
+      fi.sequence.bit_depth,
+      fi.dc_delta_q[p],
+      fi.ac_delta_q[p],
+      fi.cpu_feature_level,
+    );
+  }
   // SAFETY: dequantize initialized rcoeffs
   let rcoeffs = unsafe { slice_assume_init_mut(rcoeffs) };
 

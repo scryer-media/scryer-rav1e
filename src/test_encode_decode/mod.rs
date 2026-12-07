@@ -81,7 +81,7 @@ pub(crate) trait TestDecoder<T: Pixel> {
     let mut ctx: Context<T> = setup_encoder(
       w,
       h,
-      speed,
+      EncoderConfig::with_speed_preset(speed),
       quantizer,
       bit_depth,
       chroma_sampling,
@@ -176,14 +176,14 @@ pub fn compare_plane<T: Ord + std::fmt::Debug>(
 }
 
 fn setup_encoder<T: Pixel>(
-  w: usize, h: usize, speed: u8, quantizer: usize, bit_depth: usize,
-  chroma_sampling: ChromaSampling, min_keyint: u64, max_keyint: u64,
-  switch_frame_interval: u64, low_latency: bool, error_resilient: bool,
-  bitrate: i32, tile_cols_log2: usize, tile_rows_log2: usize,
-  still_picture: bool, grain_table: Option<Vec<GrainTableSegment>>,
+  w: usize, h: usize, mut enc: EncoderConfig, quantizer: usize,
+  bit_depth: usize, chroma_sampling: ChromaSampling, min_keyint: u64,
+  max_keyint: u64, switch_frame_interval: u64, low_latency: bool,
+  error_resilient: bool, bitrate: i32, tile_cols_log2: usize,
+  tile_rows_log2: usize, still_picture: bool,
+  grain_table: Option<Vec<GrainTableSegment>>,
 ) -> Context<T> {
   assert!(bit_depth == 8 || std::mem::size_of::<T>() > 1);
-  let mut enc = EncoderConfig::with_speed_preset(speed);
   enc.quantizer = quantizer;
   enc.min_key_frame_interval = min_keyint;
   enc.max_key_frame_interval = max_keyint;
@@ -383,6 +383,153 @@ macro_rules! test_quantizer {
 }
 
 test_quantizer! {60, 80, 100, 120}
+
+fn quant_matrices<T: Pixel>(
+  decoder: &str, q: usize, bit_depth: usize, sampling: ChromaSampling,
+) {
+  use crate::api::PartitionRange;
+  use crate::partition::BlockSize::*;
+
+  for (w, h, bsize) in [(64, 64, BLOCK_64X64), (32, 16, BLOCK_32X16)] {
+    // Speed 8 uses the largest luma transform for each intra block.
+    let mut enc = EncoderConfig::with_speed_preset(8);
+    enc.quant_matrices = true;
+    enc.speed_settings.partition.partition_range =
+      PartitionRange::new(BLOCK_64X64, BLOCK_64X64);
+    let mut ctx = setup_encoder::<T>(
+      w, h, enc, q, bit_depth, sampling, 1, 1, 0, true, false, 0, 0, 0, true,
+      None,
+    );
+
+    // Distinct horizontal and vertical frequencies expose transposed weights.
+    let mut frame = ctx.new_frame();
+    let planes = if sampling == ChromaSampling::Cs400 { 1 } else { 3 };
+    for (pli, plane) in frame.planes[..planes].iter_mut().enumerate() {
+      let cfg = &plane.cfg;
+      let (width, height, stride) = (cfg.width, cfg.height, cfg.stride);
+      let pi = std::f64::consts::PI;
+      for (y, row) in
+        plane.data_origin_mut().chunks_mut(stride).take(height).enumerate()
+      {
+        for (x, pixel) in row[..width].iter_mut().enumerate() {
+          let horizontal =
+            (pi * (x as f64 + 0.5) * (5 + pli) as f64 / width as f64).cos();
+          let vertical = (pi * (y as f64 + 0.5) * 3.0 / height as f64).cos();
+          let value = 0.5 + 0.35 * horizontal * vertical + 0.12 * vertical;
+          *pixel = T::cast_from(
+            (value * ((1 << bit_depth) - 1) as f64).round() as u16,
+          );
+        }
+      }
+    }
+    ctx.send_frame(frame).unwrap();
+    ctx.flush();
+    let pkt = ctx.receive_packet().unwrap();
+    let counts = &pkt.enc_stats.block_size_counts;
+    let pixels = counts[bsize as usize];
+    assert!(pixels >= w * h);
+    if bsize == BLOCK_32X16 {
+      // At this edge the only alternative is two 16x16s. Bottom-up RDO
+      // counts trial blocks too, then recodes the rectangle if it won.
+      assert!(
+        counts[BLOCK_16X16 as usize] == 0 || pixels > w * h,
+        "expected a 32x16 transform at Q{q}, {bit_depth}-bit {sampling:?}"
+      );
+    }
+
+    verify_quant_packets(decoder, &[pkt], w, h, sampling, bit_depth);
+  }
+}
+
+fn verify_quant_packets<T: Pixel>(
+  decoder: &str, packets: &[Packet<T>], w: usize, h: usize,
+  sampling: ChromaSampling, bit_depth: usize,
+) {
+  let mut dec = get_decoder::<T>(decoder, w, h);
+  let mut rec = VecDeque::new();
+  for pkt in packets {
+    rec.push_back(pkt.rec.as_deref().unwrap().clone());
+    assert!(matches!(
+      dec.decode_packet(&pkt.data, &mut rec, w, h, sampling, bit_depth, true),
+      DecodeResult::Done,
+    ));
+  }
+  // A frame-threaded decoder may buffer pictures until drained.
+  if !rec.is_empty() {
+    assert!(matches!(
+      dec.decode_packet(&[], &mut rec, w, h, sampling, bit_depth, true),
+      DecodeResult::Done,
+    ));
+  }
+  assert!(rec.is_empty(), "decoder did not return all reconstructed frames");
+}
+
+#[cfg_attr(feature = "decode_test", interpolate_test(aom, "aom"))]
+#[cfg_attr(feature = "decode_test_dav1d", interpolate_test(dav1d, "dav1d"))]
+fn quant_matrix_reconstruction(decoder: &str) {
+  for q in [32, 128, 224] {
+    for sampling in [ChromaSampling::Cs420, ChromaSampling::Cs444] {
+      quant_matrices::<u8>(decoder, q, 8, sampling);
+      quant_matrices::<u16>(decoder, q, 10, sampling);
+    }
+  }
+  quant_matrices::<u8>(decoder, 128, 8, ChromaSampling::Cs400);
+}
+
+#[cfg_attr(feature = "decode_test", interpolate_test(aom, "aom"))]
+#[cfg_attr(feature = "decode_test_dav1d", interpolate_test(dav1d, "dav1d"))]
+fn quant_matrix_switch(decoder: &str) {
+  let (w, h) = (32, 32);
+  let sampling = ChromaSampling::Cs420;
+  for (q, frame_count) in [(128, 2), (255, 1)] {
+    let encode = |enabled| {
+      let mut enc = EncoderConfig::with_speed_preset(8);
+      enc.tune = Tune::Psnr;
+      enc.quant_matrices = enabled;
+      let mut ctx = setup_encoder::<u8>(
+        w, h, enc, q, 8, sampling, 15, 15, 0, true, false, 0, 0, 0, false,
+        None,
+      );
+      let mut frame = ctx.new_frame();
+      fill_frame(&mut ChaChaRng::from_seed([0; 32]), &mut frame);
+      ctx.send_frame(frame.clone()).unwrap();
+      if frame_count == 2 {
+        // A local change leaves the rest of the texture available to predict.
+        for row in frame.planes[0].rows_iter_mut().take(16) {
+          for pixel in &mut row[..16] {
+            *pixel ^= 63;
+          }
+        }
+        ctx.send_frame(frame).unwrap();
+      }
+      ctx.flush();
+      (0..frame_count)
+        .map(|_| ctx.receive_packet().unwrap())
+        .collect::<Vec<_>>()
+    };
+
+    let disabled = encode(false);
+    let enabled = encode(true);
+    if q == 128 {
+      assert_eq!(enabled[1].frame_type, crate::api::FrameType::INTER);
+      for (off, on) in disabled.iter().zip(&enabled) {
+        let off_luma = &off.rec.as_ref().unwrap().planes[0];
+        let on_luma = &on.rec.as_ref().unwrap().planes[0];
+        assert!(
+          off_luma.iter().ne(on_luma.iter()),
+          "switch had no effect on frame {}",
+          on.input_frameno
+        );
+      }
+    } else {
+      // The keyframe boost can lower the requested Q. Check that the actual
+      // frame index is still in the range where all three planes are flat.
+      assert!(enabled[0].qp >= 231);
+      assert_eq!(enabled[0].data, disabled[0].data);
+    }
+    verify_quant_packets(decoder, &enabled, w, h, sampling, 8);
+  }
+}
 
 #[cfg_attr(feature = "decode_test", interpolate_test(aom, "aom"))]
 #[cfg_attr(feature = "decode_test_dav1d", interpolate_test(dav1d, "dav1d"))]
