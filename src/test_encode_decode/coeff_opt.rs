@@ -164,3 +164,30 @@ fn coeff_opt_size_and_psnr(decoder: &str) {
       || (on_size <= off_size && on_psnr > off_psnr)
   );
 }
+
+#[test]
+fn coeff_opt_reordered_rate_at_equal_psnr() {
+  let (w, h) = (96, 72);
+  let mut enc = settings(6, 128, 8, ChromaSampling::Cs420, w, h);
+  let (off_size, target) = metrics(&encode::<u8>(enc.clone(), 9), w, h);
+  enc.coeff_opt = true;
+  let (mut lo, mut hi) = (0, 255);
+  let mut best = None;
+  while lo <= hi {
+    let q = (lo + hi) / 2;
+    enc.quantizer = q;
+    let (bytes, psnr) = metrics(&encode::<u8>(enc.clone(), 9), w, h);
+    if psnr >= target {
+      best = Some((bytes, psnr));
+      lo = q + 1;
+    } else {
+      if q == 0 {
+        break;
+      }
+      hi = q - 1;
+    }
+  }
+  let (on_size, on_psnr) = best.unwrap();
+  eprintln!("Reordered: off {off_size} bytes at {target:.5} dB, on {on_size} bytes at {on_psnr:.5} dB");
+  assert!(on_size < off_size && on_psnr >= target);
+}

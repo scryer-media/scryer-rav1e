@@ -356,7 +356,11 @@ impl<S> WriterBase<S> {
   /// Return: The number of bits scaled by `2**OD_BITRES`.
   ///         This will always be slightly larger than the exact value (e.g., all
   ///         rounding error is in the positive direction).
-  fn frac_compute(nbits_total: u32, mut rng: u32) -> u32 {
+  fn frac_compute(nbits_total: u32, rng: u32) -> u32 {
+    (nbits_total << OD_BITRES) - Self::log_range::<OD_BITRES>(rng)
+  }
+
+  fn log_range<const PRECISION: u8>(mut rng: u32) -> u32 {
     // To handle the non-integral number of bits still left in the encoder/decoder
     //  state, we compute the worst-case number of bits of val that must be
     //  encoded to ensure that the value is inside the range for any possible
@@ -369,15 +373,14 @@ impl<S> WriterBase<S> {
     //  probability of 1/(1 << n) might sometimes appear to use more than n bits.
     // This may help explain the surprising result that a newly initialized
     //  encoder or decoder claims to have used 1 bit.
-    let nbits = nbits_total << OD_BITRES;
     let mut l = 0;
-    for _ in 0..OD_BITRES {
+    for _ in 0..PRECISION {
       rng = (rng * rng) >> 15;
       let b = rng >> 16;
       l = (l << 1) | b;
       rng >>= b;
     }
-    nbits - l
+    l
   }
 
   const fn recenter(r: u32, v: u32) -> u32 {
@@ -409,6 +412,15 @@ impl<S> WriterBase<S> {
         true
       }
     });
+  }
+}
+
+impl WriterBase<WriterCounter> {
+  /// Arithmetic position used for sub-bit differences within a block. The
+  /// constant fake-bit offset cancels between the two counter snapshots.
+  pub(crate) fn position<const PRECISION: u8>(&mut self) -> u64 {
+    (u64::from(self.tell()) << PRECISION)
+      - u64::from(Self::log_range::<PRECISION>(u32::from(self.rng)))
   }
 }
 

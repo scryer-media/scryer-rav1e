@@ -2,6 +2,9 @@ use super::*;
 use crate::ec::{update_cdf, StorageBackend, WriterBase, WriterCounter};
 use crate::predict::PredictionMode;
 
+/// Fractional bits used for coefficient decisions, as in AV1_PROB_COST_SHIFT.
+pub(crate) const COEFF_RATE_BITS: u8 = 9;
+
 type Counter = WriterBase<WriterCounter>;
 
 // Header CDFs are each visited at most once per block. Keep the interval for
@@ -25,9 +28,9 @@ impl HeaderSymbol {
   fn cost(&self, start: &Counter) -> u32 {
     *self.cost.get_or_init(|| {
       let mut counter = start.clone();
-      let before = counter.tell_frac();
+      let before = counter.position::<COEFF_RATE_BITS>();
       self.write(&mut counter);
-      counter.tell_frac() - before
+      (counter.position::<COEFF_RATE_BITS>() - before) as u32
     })
   }
 
@@ -85,9 +88,9 @@ impl MagnitudeCosts {
       cache.get_or_insert_with(|| {
         std::array::from_fn(|i| {
           let mut counter = w.clone();
-          let before = counter.tell_frac();
+          let before = counter.position::<COEFF_RATE_BITS>();
           counter.symbol(i as u32, cdf);
-          counter.tell_frac() - before
+          (counter.position::<COEFF_RATE_BITS>() - before) as u32
         })
       })[s]
     }
@@ -271,7 +274,7 @@ impl CoeffRateModel {
     self.header(eob, |event| {
       cost += match event {
         HeaderEvent::Symbol(s) => s.cost(&self.start),
-        HeaderEvent::Literal(n, _) => u32::from(n) << OD_BITRES,
+        HeaderEvent::Literal(n, _) => u32::from(n) << COEFF_RATE_BITS,
       }
     });
     cost
@@ -290,24 +293,24 @@ impl CoeffRateModel {
       cost += if si == 0 {
         self.dc_sign[usize::from(signed_level < 0)].cost(&self.start)
       } else {
-        1 << OD_BITRES
+        1 << COEFF_RATE_BITS
       };
       if let Some(golomb) =
         level.checked_sub(COEFF_BASE_RANGE + NUM_BASE_LEVELS + 1)
       {
-        cost += (2 * (golomb as u32 + 1).ilog2() + 1) << OD_BITRES;
+        cost += (2 * (golomb as u32 + 1).ilog2() + 1) << COEFF_RATE_BITS;
       }
     }
     cost
   }
 
-  /// Adaptive cost of a complete block in eighths of a bit. Repeated symbols
+  /// Adaptive cost of a complete block in 1/512-bit units. Repeated symbols
   /// share private CDF state and the same arithmetic range in syntax order.
   pub(crate) fn total_cost<T: Coefficient>(
     &self, qcoeffs: &[T], eob: u16,
   ) -> u32 {
     let mut w = self.start.clone();
-    let before = w.tell_frac();
+    let before = w.position::<COEFF_RATE_BITS>();
     self.header(eob, |event| match event {
       HeaderEvent::Symbol(s) => s.write(&mut w),
       HeaderEvent::Literal(n, value) => w.literal(n, value),
@@ -351,7 +354,7 @@ impl CoeffRateModel {
         }
       }
     }
-    w.tell_frac() - before
+    (w.position::<COEFF_RATE_BITS>() - before) as u32
   }
 }
 
@@ -420,7 +423,7 @@ mod test {
                     reduced, clipped.0, clipped.1,
                   );
                   let modeled = model.total_cost(&q, eob);
-                  let initial = writer.tell_frac();
+                  let initial = writer.position::<COEFF_RATE_BITS>();
                   cw.write_coeffs_lv_map(
                     &mut writer,
                     plane,
@@ -440,7 +443,7 @@ mod test {
                   );
                   assert_eq!(
                     modeled,
-                    writer.tell_frac() - initial,
+                    (writer.position::<COEFF_RATE_BITS>() - initial) as u32,
                     "depth={depth} plane={plane} {tx:?} {ty:?} eob={eob}"
                   );
                 }
@@ -455,9 +458,9 @@ mod test {
 
   fn symbol<const N: usize>(start: &Counter, cdf: &[u16; N], s: usize) -> u32 {
     let mut w = start.clone();
-    let initial = w.tell_frac();
+    let initial = w.position::<COEFF_RATE_BITS>();
     w.symbol(s as u32, cdf);
-    w.tell_frac() - initial
+    (w.position::<COEFF_RATE_BITS>() - initial) as u32
   }
 
   #[test]
@@ -480,7 +483,7 @@ mod test {
         let expected = symbol(&w, &fc.txb_skip_cdf[3][7], 0)
           + symbol(&w, &small, 9)
           + symbol(&w, &fc.eob_extra_cdf[3][1][7], 1)
-          + (7 << OD_BITRES);
+          + (7 << COEFF_RATE_BITS);
         assert_ne!(symbol(&w, &small, 9), symbol(&w, &large, 9));
         let mut cw =
           ContextWriter::new(&mut fc, BlockContext::new(&mut blocks));
@@ -568,11 +571,65 @@ mod test {
       expected += symbol(&w, &cw.fc.dc_sign_cdf[0][1], usize::from(val < 0));
       if mag >= 15 {
         let bits = (mag - 14).ilog2() * 2 + 1;
-        expected += bits << OD_BITRES;
+        expected += bits << COEFF_RATE_BITS;
       }
       assert_eq!(model.coeff_cost(0, 0, val, true, &levels), expected);
     }
     assert_eq!(model.header_cost(0), symbol(&w, &cw.fc.txb_skip_cdf[0][0], 1));
+  }
+
+  #[test]
+  fn coeff_opt_uncoded_eob() {
+    let mut frame = FrameBlocks::new(4, 4);
+    let mut blocks = frame.as_tile_blocks_mut();
+    let mut fc = CDFContext::new(117);
+    let mut cw = ContextWriter::new(&mut fc, BlockContext::new(&mut blocks));
+    let mut w = WriterCounter::new();
+    let bo = TileBlockOffset(BlockOffset { x: 0, y: 0 });
+    let tx = TX_8X8;
+    let mode = PredictionMode::NEARESTMV;
+    let ty = TxType::DCT_DCT;
+    let q = [0i16; 64];
+    for coded_extent in [false, true] {
+      let m = cw.coeff_rate_model(
+        &w,
+        0,
+        bo,
+        mode,
+        tx,
+        ty,
+        tx.block_size(),
+        0,
+        0,
+        false,
+        8,
+        8,
+      );
+      let before = w.position::<COEFF_RATE_BITS>();
+      let eob_cdfs = cw.fc.eob_flag_cdf64;
+      assert!(!cw.write_coeffs_lv_map(
+        &mut w,
+        0,
+        bo,
+        &q,
+        0,
+        mode,
+        tx,
+        ty,
+        tx.block_size(),
+        0,
+        0,
+        false,
+        8,
+        8,
+        coded_extent
+      ));
+      assert_eq!(cw.fc.eob_flag_cdf64, eob_cdfs);
+      assert_eq!(
+        u64::from(m.total_cost(&q, 0)),
+        w.position::<COEFF_RATE_BITS>() - before
+      );
+    }
   }
 
   #[test]
