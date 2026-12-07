@@ -35,6 +35,8 @@ type ec_window = u32;
 /// (using a new `WriterEncoder` as a `Writer`).  A `WriterRecorder`'s
 /// contents can be replayed into a `WriterEncoder`.
 pub trait Writer {
+  /// Identify the preceding symbol as a vertical or horizontal filter choice.
+  fn mark_interp_filter(&mut self, _filter: u8) {}
   /// Write a symbol `s`, using the passed in cdf reference; leaves `cdf` unchanged
   fn symbol<const CDF_LEN: usize>(&mut self, s: u32, cdf: &[u16; CDF_LEN]);
   /// return approximate number of fractional bits in `OD_BITRES`
@@ -102,6 +104,8 @@ pub trait Writer {
 /// private, but Rust is deprecating 'private trait in a public
 /// interface' support.
 pub trait StorageBackend {
+  /// Record which filter symbol was just stored, if the backend retains tokens.
+  fn tag_interp_filter(&mut self, _mask: u16) {}
   /// Store partially-computed range code into given storage backend
   fn store(&mut self, fl: u16, fh: u16, nms: u16);
   /// Return bit-length of encoded stream to date
@@ -234,6 +238,11 @@ impl StorageBackend for WriterBase<WriterRecorder> {
     self.s.bits += d;
     self.rng = r << d;
     self.s.storage.push((fl, fh, nms));
+  }
+  fn tag_interp_filter(&mut self, mask: u16) {
+    // AV1 alphabets fit in the low byte of nms. Retaining the tag on the
+    // token also makes it follow ordinary recorder rollback and replay.
+    self.s.storage.last_mut().unwrap().2 |= mask << 8;
   }
   #[inline]
   fn stream_bits(&mut self) -> usize {
@@ -412,12 +421,27 @@ impl<S> WriterBase<S> {
 
 /// Replay implementation specific to the Recorder
 impl WriterBase<WriterRecorder> {
+  pub(crate) fn interp_filter_mask(&self) -> u16 {
+    self.s.storage.iter().fold(0, |mask, token| mask | (token.2 >> 8))
+  }
   /// Replays the partially-computed range tokens out of the Recorder's
   /// storage and into the passed in Writer, which may be an Encoder
   /// or another Recorder.  Clears the Recorder after replay.
   pub fn replay(&mut self, dest: &mut dyn StorageBackend) {
+    self.replay_filters(dest, true);
+  }
+
+  pub(crate) fn replay_filters(
+    &mut self, dest: &mut dyn StorageBackend, write_filters: bool,
+  ) {
     for &(fl, fh, nms) in &self.s.storage {
-      dest.store(fl, fh, nms);
+      let mask = nms >> 8;
+      if mask == 0 {
+        dest.store(fl, fh, nms);
+      } else if write_filters {
+        dest.store(fl, fh, nms & 0xff);
+        dest.tag_interp_filter(mask);
+      }
     }
     self.rng = 0x8000;
     self.cnt = -9;
@@ -479,6 +503,9 @@ impl<S> Writer for WriterBase<S>
 where
   WriterBase<S>: StorageBackend,
 {
+  fn mark_interp_filter(&mut self, filter: u8) {
+    self.tag_interp_filter(1 << filter);
+  }
   /// Encode a single binary value.
   /// `val`: The value to encode (0 or 1).
   /// `f`: The probability that the val is one, scaled by 32768.
@@ -570,7 +597,6 @@ where
   ///   must be greater than 32704. There should be at most 16 values.
   ///   The lower 6 bits of the last value hold the count.
   fn symbol_bits(&self, s: u32, cdf: &[u16]) -> u32 {
-    let mut bits = 0;
     debug_assert!(cdf[cdf.len() - 1] < (1 << EC_PROB_SHIFT));
     debug_assert!(32768 <= self.rng);
     let rng = (self.rng >> 8) as u32;
@@ -586,22 +612,12 @@ where
         - nms1 * EC_MIN_PROB
     };
 
-    // The 9 here counteracts the offset of -9 baked into cnt.  Don't include a termination bit.
-    let pre = Self::frac_compute((self.cnt + 9) as u32, self.rng as u32);
+    // Output bytes and the current bit count cancel in this difference.
+    // Use a common positive offset so a recorder with a noninitial range
+    // can estimate a symbol before it has flushed any bytes.
+    let pre = Self::frac_compute(1, self.rng as u32);
     let d = r.leading_zeros() - 16;
-    let mut c = self.cnt;
-    let mut sh = c + (d as i16);
-    if sh >= 0 {
-      c += 16;
-      if sh >= 8 {
-        bits += 8;
-        c -= 8;
-      }
-      bits += 8;
-      sh = c + (d as i16) - 24;
-    }
-    // The 9 here counteracts the offset of -9 baked into cnt.  Don't include a termination bit.
-    Self::frac_compute((bits + sh + 9) as u32, r << d) - pre
+    Self::frac_compute(1 + d, r << d) - pre
   }
   /// Encode a golomb to the bitstream.
   ///
@@ -958,6 +974,37 @@ pub(crate) mod rust {
 #[cfg(test)]
 mod test {
   use super::*;
+
+  #[test]
+  fn interp_symbol_replay_matches_direct_coding() {
+    let cdf = [21900, 10700, 0];
+    for write_filters in [false, true] {
+      let mut block = WriterRecorder::new();
+      let mut tile = WriterRecorder::new();
+      let mut direct = WriterEncoder::new();
+      for i in 0..9 {
+        block.literal(3, i % 8);
+        direct.literal(3, i % 8);
+        let checkpoint = Writer::checkpoint(&mut block);
+        block.symbol(2, &cdf);
+        block.mark_interp_filter(2);
+        Writer::rollback(&mut block, &checkpoint);
+        let predicted = block.symbol_bits(1, &cdf);
+        let before = block.tell_frac();
+        block.symbol(1, &cdf);
+        assert_eq!(block.tell_frac() - before, predicted);
+        block.mark_interp_filter(1);
+        if write_filters {
+          direct.symbol(1, &cdf);
+        }
+        block.replay(&mut tile);
+      }
+      assert_eq!(tile.interp_filter_mask(), 2);
+      let mut replayed = WriterEncoder::new();
+      tile.replay_filters(&mut replayed, write_filters);
+      assert_eq!(replayed.done(), direct.done());
+    }
+  }
 
   const WINDOW_SIZE: i16 = 32;
   const LOTS_OF_BITS: i16 = 0x4000;

@@ -1196,7 +1196,8 @@ fn rank_interp_filters<T: Pixel>(
     fi,
     ts.to_frame_block_offset(tile_bo),
     bsize,
-  ));
+  ))
+  .sqrt();
   let shared_chroma = has_chroma(tile_bo, bsize, xdec, ydec, chroma_sampling);
   let mut prediction = scratch.as_region_mut();
   let mut scores = ArrayVec::<_, 9>::new();
@@ -1250,9 +1251,10 @@ fn rank_interp_filters<T: Pixel>(
         fi.sequence.bit_depth,
         fi.cpu_feature_level,
       );
-      weighted_satd += f64::from(satd) * f64::from(fi.dist_scale[p]);
+      weighted_satd += f64::from(satd) * f64::from(fi.dist_scale[p]).sqrt();
     }
-    // Use the block's mean temporal/activity importance and RDO plane weights.
+    // Plane and spatiotemporal scales multiply squared-error distortion in
+    // RDO. Their square roots weight the amplitude measured by SATD.
     // Full-resolution subpel ME uses half the linear-domain lambda per bit.
     let bits = f64::from(rate) / f64::from(1 << OD_BITRES);
     let cost = weighted_satd * block_scale + 0.5 * fi.me_lambda * bits;

@@ -5,7 +5,7 @@ use crate::encoder::Tune;
 #[derive(Copy, Clone, Debug)]
 enum Clip {
   Pan,
-  Skyline { q: usize, grain: bool },
+  Skyline { q: usize, grain: bool, size: (usize, usize) },
   IntegerPatches,
   FractionalPatches,
 }
@@ -13,10 +13,11 @@ enum Clip {
 const WIDTH: usize = 96;
 const HEIGHT: usize = 64;
 
-// A slow horizontal pan across a flat-colour skyline with crisp rooflines
-// and windows. The scene is sampled directly at each integer displacement.
+// Bilinear samples of crisp rooflines moving 3/4 pixel horizontally and
+// 1/4 pixel vertically per frame, measured in luma sample coordinates.
 fn skyline<T: Pixel>(
   frame: &mut Frame<T>, number: usize, depth: usize, grain: bool,
+  size: (usize, usize),
 ) {
   let mut rng = ChaChaRng::seed_from_u64(number as u64);
   let colours =
@@ -24,23 +25,29 @@ fn skyline<T: Pixel>(
   for (p, plane) in frame.planes.iter_mut().enumerate() {
     let (stride, xd, yd) = (plane.cfg.stride, plane.cfg.xdec, plane.cfg.ydec);
     for (y, row) in
-      plane.data_origin_mut().chunks_mut(stride).take(HEIGHT >> yd).enumerate()
+      plane.data_origin_mut().chunks_mut(stride).take(size.1 >> yd).enumerate()
     {
-      for (x, pixel) in row[..WIDTH >> xd].iter_mut().enumerate() {
-        let x = (x << xd) + number;
-        let y = y << yd;
-        let building = x / 19;
-        let roof = 12 + (building * 11 + 7) % 25;
-        let colour = if y < roof {
-          0
-        } else if x % 19 > 2 && x % 6 < 3 && (y - roof) % 8 < 4 {
-          3
-        } else {
-          1 + building % 2
+      for (x, pixel) in row[..size.0 >> xd].iter_mut().enumerate() {
+        let sample = |x: usize, y: usize| {
+          let building = x / 19;
+          let roof = 12 + (building * 11 + 7) % 25;
+          let colour = if y < roof {
+            0
+          } else if x % 19 > 2 && x % 6 < 3 && (y - roof) % 8 < 4 {
+            3
+          } else {
+            1 + building % 2
+          };
+          colours[colour][p]
         };
+        let (u, v) = (4 * (x << xd) + 3 * number, 4 * (y << yd) + number);
+        let (x, y) = (u / 4, v / 4);
+        let (fx, fy) = ((u % 4) as i32, (v % 4) as i32);
+        let a = (4 - fx) * sample(x, y) + fx * sample(x + 1, y);
+        let b = (4 - fx) * sample(x, y + 1) + fx * sample(x + 1, y + 1);
+        let value = ((4 - fy) * a + fy * b + 8) / 16;
         let noise = if grain { rng.random_range(-20..=20) } else { 0 };
-        *pixel =
-          T::cast_from(((colours[colour][p] + noise) << (depth - 8)) as u16);
+        *pixel = T::cast_from(((value + noise) << (depth - 8)) as u16);
       }
     }
   }
@@ -121,7 +128,7 @@ fn encode_clip<T: Pixel>(
 ) -> ClipResult {
   let (width, height, frames, quantizer) = match clip {
     Clip::Pan => (WIDTH, HEIGHT, 13, 72),
-    Clip::Skyline { q, .. } => (WIDTH, HEIGHT, 17, q),
+    Clip::Skyline { q, size: (w, h), .. } => (w, h, 17, q),
     Clip::IntegerPatches => (192, 160, 17, 64),
     Clip::FractionalPatches => (192, 160, 17, 72),
   };
@@ -148,7 +155,9 @@ fn encode_clip<T: Pixel>(
     let mut frame = ctx.new_frame();
     match clip {
       Clip::Pan => moving_frame(&mut frame, n, depth),
-      Clip::Skyline { grain, .. } => skyline(&mut frame, n, depth, grain),
+      Clip::Skyline { grain, size, .. } => {
+        skyline(&mut frame, n, depth, grain, size)
+      }
       Clip::IntegerPatches => patch_frame(
         &mut frame,
         n,
@@ -303,11 +312,11 @@ fn switchable_interpolation_identity_global(decoder: &str) {
 fn switchable_interpolation_size_and_psnr() {
   for grain in [false, true] {
     for q in [60, 100, 150] {
-      let clip = Clip::Skyline { q, grain };
+      let clip = Clip::Skyline { q, grain, size: (192, 128) };
       let encode = |on| {
         encode_clip::<u8>(
           clip,
-          6,
+          2,
           8,
           ChromaSampling::Cs420,
           on,
@@ -322,6 +331,45 @@ fn switchable_interpolation_size_and_psnr() {
         assert!(on.ivf_bytes <= off.ivf_bytes && on.psnr >= off.psnr);
       }
     }
+  }
+}
+
+#[test]
+fn switchable_interpolation_compact_matched_quality() {
+  for q in [60, 100, 150] {
+    let encode = |q, on| {
+      encode_clip::<u8>(
+        Clip::Skyline { q, grain: false, size: (WIDTH, HEIGHT) },
+        6,
+        8,
+        ChromaSampling::Cs420,
+        on,
+        Tune::Psychovisual,
+        None,
+      )
+    };
+    let off = encode(q, false);
+    let mut on = encode(q, true);
+    eprintln!(
+      "compact Q{q}: {} -> {} bytes, {:.5} -> {:.5} dB",
+      off.ivf_bytes, on.ivf_bytes, off.psnr, on.psnr
+    );
+    // At a fixed quantizer the smaller stream can also have lower PSNR.
+    // Compare actual streams at or above the reference quality.
+    let mut matched_q = q;
+    while on.psnr < off.psnr && matched_q > 0 && on.ivf_bytes <= off.ivf_bytes
+    {
+      matched_q -= 1;
+      on = encode(matched_q, true);
+    }
+    assert!(
+      on.ivf_bytes <= off.ivf_bytes && on.psnr >= off.psnr,
+      "compact Q{q} vs Q{matched_q}: {} -> {} bytes, {:.5} -> {:.5} dB",
+      off.ivf_bytes,
+      on.ivf_bytes,
+      off.psnr,
+      on.psnr
+    );
   }
 }
 

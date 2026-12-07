@@ -1749,6 +1749,7 @@ impl ContextWriter<'_> {
     for (filter, context) in filters.into_iter().zip(contexts) {
       let cdf = &self.fc.switchable_interp_cdf[context];
       symbol_with_update!(self, w, filter as u32, cdf);
+      w.mark_interp_filter(filter as u8);
     }
   }
 

@@ -3246,10 +3246,24 @@ fn get_initial_cdfcontext<T: Pixel>(fi: &FrameInvariants<T>) -> CDFContext {
   cdf.unwrap_or_else(|| CDFContext::new(fi.base_q_idx))
 }
 
+enum TileBitstream {
+  Encoded(Vec<u8>),
+  Recorded(WriterBase<WriterRecorder>),
+}
+
+fn unanimous_interp_filter(mask: u16) -> Option<FilterMode> {
+  match mask {
+    1 => Some(FilterMode::REGULAR),
+    2 => Some(FilterMode::SMOOTH),
+    4 => Some(FilterMode::SHARP),
+    _ => None,
+  }
+}
+
 #[profiling::function]
 fn encode_tile_group<T: Pixel>(
   fi: &FrameInvariants<T>, fs: &mut FrameState<T>, inter_cfg: &InterConfig,
-) -> Vec<u8> {
+) -> (Vec<u8>, Option<FilterMode>) {
   let planes =
     if fi.sequence.chroma_sampling == ChromaSampling::Cs400 { 1 } else { 3 };
   let mut blocks = FrameBlocks::new(fi.w_in_b, fi.h_in_b);
@@ -3259,13 +3273,34 @@ fn encode_tile_group<T: Pixel>(
   // dynamic allocation: once per frame
   let mut cdfs = vec![initial_cdf; ti.tile_count()];
 
-  let (raw_tiles, stats): (Vec<_>, Vec<_>) = ti
+  let defer_filters = fi.frame_type.has_inter() && fi.is_filter_switchable;
+  let (tiles, stats): (Vec<_>, Vec<_>) = ti
     .tile_iter_mut(fs, &mut blocks)
     .zip(cdfs.iter_mut())
     .collect::<Vec<_>>()
     .into_par_iter()
     .map(|(mut ctx, cdf)| {
-      encode_tile(fi, &mut ctx.ts, cdf, &mut ctx.tb, inter_cfg)
+      if defer_filters {
+        let (symbols, stats) = encode_tile(
+          fi,
+          &mut ctx.ts,
+          cdf,
+          &mut ctx.tb,
+          inter_cfg,
+          WriterRecorder::new(),
+        );
+        (TileBitstream::Recorded(symbols), stats)
+      } else {
+        let (mut writer, stats) = encode_tile(
+          fi,
+          &mut ctx.ts,
+          cdf,
+          &mut ctx.tb,
+          inter_cfg,
+          WriterEncoder::new(),
+        );
+        (TileBitstream::Encoded(writer.done()), stats)
+      }
     })
     .unzip();
 
@@ -3357,6 +3392,28 @@ fn encode_tile_group<T: Pixel>(
     }
   }
 
+  let fixed_filter = if defer_filters {
+    let mut mask = 0;
+    for tile in &tiles {
+      if let TileBitstream::Recorded(symbols) = tile {
+        mask |= symbols.interp_filter_mask();
+      }
+    }
+    unanimous_interp_filter(mask)
+  } else {
+    Some(fi.default_filter)
+  };
+  let raw_tiles: Vec<_> = tiles
+    .into_par_iter()
+    .map(|tile| match tile {
+      TileBitstream::Encoded(bytes) => bytes,
+      TileBitstream::Recorded(mut symbols) => {
+        let mut writer = WriterEncoder::new();
+        symbols.replay_filters(&mut writer, fixed_filter.is_none());
+        writer.done()
+      }
+    })
+    .collect();
   let (idx_max, max_len) = raw_tiles
     .iter()
     .map(Vec::len)
@@ -3368,6 +3425,10 @@ fn encode_tile_group<T: Pixel>(
     // use the biggest tile (in bytes) for CDF update
     fs.context_update_tile_id = idx_max;
     fs.cdfs = cdfs[idx_max];
+    if defer_filters && fixed_filter.is_some() {
+      // The decoder never adapts these CDFs on a fixed-filter frame.
+      fs.cdfs.switchable_interp_cdf = initial_cdf.switchable_interp_cdf;
+    }
     fs.cdfs.reset_counts();
   }
 
@@ -3375,7 +3436,7 @@ fn encode_tile_group<T: Pixel>(
   debug_assert!(max_tile_size_bytes > 0 && max_tile_size_bytes <= 4);
   fs.max_tile_size_bytes = max_tile_size_bytes;
 
-  build_raw_tile_group(ti, &raw_tiles, max_tile_size_bytes)
+  (build_raw_tile_group(ti, &raw_tiles, max_tile_size_bytes), fixed_filter)
 }
 
 fn build_raw_tile_group(
@@ -3409,12 +3470,11 @@ pub struct SBSQueueEntry {
 }
 
 #[profiling::function]
-fn check_lf_queue<T: Pixel>(
+fn check_lf_queue<T: Pixel, W: Writer + StorageBackend>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
-  cw: &mut ContextWriter, w: &mut WriterBase<WriterEncoder>,
-  sbs_q: &mut VecDeque<SBSQueueEntry>, last_lru_ready: &mut [i32; 3],
-  last_lru_rdoed: &mut [i32; 3], last_lru_coded: &mut [i32; 3],
-  deblock_p: bool,
+  cw: &mut ContextWriter, w: &mut W, sbs_q: &mut VecDeque<SBSQueueEntry>,
+  last_lru_ready: &mut [i32; 3], last_lru_rdoed: &mut [i32; 3],
+  last_lru_coded: &mut [i32; 3], deblock_p: bool,
 ) {
   let mut check_queue = true;
   let planes = if fi.sequence.chroma_sampling == ChromaSampling::Cs400 {
@@ -3501,17 +3561,16 @@ fn check_lf_queue<T: Pixel>(
 }
 
 #[profiling::function]
-fn encode_tile<'a, T: Pixel>(
+fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
   fi: &FrameInvariants<T>, ts: &'a mut TileStateMut<'_, T>,
   fc: &'a mut CDFContext, blocks: &'a mut TileBlocksMut<'a>,
-  inter_cfg: &InterConfig,
-) -> (Vec<u8>, EncoderStats) {
+  inter_cfg: &InterConfig, mut w: W,
+) -> (W, EncoderStats) {
   // The tile's working buffers live only while it encodes, so tiles that
   // wait for a thread hold none.
   ts.integral_buffer = IntegralImageBuffer::zeroed(SOLVE_IMAGE_SIZE);
   ts.inter_compound_buffers = InterCompoundBuffers::default();
   let mut enc_stats = EncoderStats::default();
-  let mut w = WriterEncoder::new();
   let planes =
     if fi.sequence.chroma_sampling == ChromaSampling::Cs400 { 1 } else { 3 };
 
@@ -3709,7 +3768,7 @@ fn encode_tile<'a, T: Pixel>(
   );
   ts.integral_buffer = IntegralImageBuffer::zeroed(0);
   ts.inter_compound_buffers = InterCompoundBuffers::empty();
-  (w.done(), enc_stats)
+  (w, enc_stats)
 }
 
 #[allow(unused)]
@@ -3756,7 +3815,7 @@ pub fn encode_show_existing_frame<T: Pixel>(
   let mut buf2 = Vec::new();
   {
     let mut bw2 = BitWriter::endian(&mut buf2, BigEndian);
-    bw2.write_frame_header_obu(fi, fs, inter_cfg).unwrap();
+    bw2.write_frame_header_obu(fi, fs, inter_cfg, None).unwrap();
   }
 
   {
@@ -3810,107 +3869,7 @@ fn get_initial_segmentation<T: Pixel>(
 pub fn encode_frame<T: Pixel>(
   fi: &FrameInvariants<T>, fs: &mut FrameState<T>, inter_cfg: &InterConfig,
 ) -> Vec<u8> {
-  if !fi.frame_type.has_inter() || !fi.is_filter_switchable {
-    return encode_frame_with_filter(fi, fs, inter_cfg);
-  }
-
-  // The tile writers have already coded the filter symbols by the time the
-  // final partition counts are known. Probe this coded frame, so reordered
-  // and hidden frames do not depend on a stale display-order measurement.
-  let mut switchable = fs.clone();
-  let initial_motion =
-    fs.frame_me_stats.read().expect("poisoned lock").clone();
-  switchable.frame_me_stats = Arc::new(std::sync::RwLock::new(initial_motion));
-  let switched_packet =
-    encode_frame_with_filter(fi, &mut switchable, inter_cfg);
-  if let Some(filter) = fixed_interp_filter_candidate(
-    switchable.enc_stats.interp_filter_counts,
-    switchable.enc_stats.interp_motion_counts,
-  ) {
-    let mut fixed = fi.clone();
-    fixed.is_filter_switchable = false;
-    fixed.default_filter = filter;
-    let fixed_packet = encode_frame_with_filter(&fixed, fs, inter_cfg);
-    // Adopt switchable only when it improves rate or visible reconstruction
-    // without regressing the other. The fixed frame wins an exact tie.
-    if switched_packet.len() > fixed_packet.len() {
-      return fixed_packet;
-    }
-    let fixed_error = frame_filter_error(fi, fs);
-    let switched_error = frame_filter_error(fi, &switchable);
-    if switched_error > fixed_error
-      || (switched_error == fixed_error
-        && switched_packet.len() == fixed_packet.len())
-    {
-      return fixed_packet;
-    }
-  }
-
-  // Lookahead and reference frames may share this Arc. Publish only the
-  // selected encode's motion statistics, preserving their common storage.
-  mem::swap(
-    &mut *fs.frame_me_stats.write().expect("poisoned lock"),
-    &mut *switchable.frame_me_stats.write().expect("poisoned lock"),
-  );
-  switchable.frame_me_stats = Arc::clone(&fs.frame_me_stats);
-  *fs = switchable;
-  switched_packet
-}
-
-fn fixed_interp_filter_candidate(
-  counts: [usize; 3], [integer, fractional]: [usize; 2],
-) -> Option<FilterMode> {
-  let total = counts.iter().sum::<usize>();
-  // libaom fixes a unanimous frame and treats a filter with <= 1/30 of
-  // LAST's selections as rare. Also try a fixed encode when the other two
-  // filters together meet that rarity limit on fractional axes.
-  [FilterMode::REGULAR, FilterMode::SMOOTH, FilterMode::SHARP]
-    .into_iter()
-    .find(|&filter| {
-      total != 0 && total - counts[filter as usize] <= total / 30
-    })
-    // When luma motion is mostly integral, few blocks benefit from changing
-    // its filter. Try the regular default, including on frames with no symbols.
-    .or((integer >= fractional).then_some(FilterMode::REGULAR))
-}
-
-fn frame_filter_error<T: Pixel>(
-  fi: &FrameInvariants<T>, fs: &FrameState<T>,
-) -> u64 {
-  let planes =
-    if fi.sequence.chroma_sampling == ChromaSampling::Cs400 { 1 } else { 3 };
-  let mut error = 0;
-  for p in 0..planes {
-    let src = &fs.input.planes[p];
-    let dst = &fs.rec.planes[p];
-    let w = fi.width.div_ceil(1 << src.cfg.xdec);
-    let h = fi.height.div_ceil(1 << src.cfg.ydec);
-    let mut sse = 0u64;
-    for (a, b) in src
-      .data_origin()
-      .chunks(src.cfg.stride)
-      .zip(dst.data_origin().chunks(dst.cfg.stride))
-      .take(h)
-    {
-      for (&input, &rec) in a[..w].iter().zip(&b[..w]) {
-        let d = i32::cast_from(input) - i32::cast_from(rec);
-        sse += (d * d) as u64;
-      }
-    }
-    error += sse;
-  }
-  error
-}
-
-fn encode_frame_with_filter<T: Pixel>(
-  fi: &FrameInvariants<T>, fs: &mut FrameState<T>, inter_cfg: &InterConfig,
-) -> Vec<u8> {
   debug_assert!(!fi.is_show_existing_frame());
-  if fi.frame_type.has_inter() {
-    let index =
-      if fi.is_filter_switchable { 3 } else { fi.default_filter as usize };
-    fs.enc_stats.interp_frame_counts[index] += 1;
-  }
   let obu_extension = 0;
 
   let mut packet = Vec::new();
@@ -3919,7 +3878,11 @@ fn encode_frame_with_filter<T: Pixel>(
     fs.segmentation = get_initial_segmentation(fi);
     segmentation_optimize(fi, fs);
   }
-  let tile_group = encode_tile_group(fi, fs, inter_cfg);
+  let (tile_group, fixed_filter) = encode_tile_group(fi, fs, inter_cfg);
+  if fi.frame_type.has_inter() {
+    fs.enc_stats.interp_frame_counts
+      [fixed_filter.map_or(3, |filter| filter as usize)] += 1;
+  }
 
   if fi.frame_type == FrameType::KEY {
     write_key_frame_obus(&mut packet, fi, obu_extension).unwrap();
@@ -3937,7 +3900,7 @@ fn encode_frame_with_filter<T: Pixel>(
   let mut buf2 = Vec::new();
   {
     let mut bw2 = BitWriter::endian(&mut buf2, BigEndian);
-    bw2.write_frame_header_obu(fi, fs, inter_cfg).unwrap();
+    bw2.write_frame_header_obu(fi, fs, inter_cfg, fixed_filter).unwrap();
   }
 
   {
@@ -3991,24 +3954,15 @@ mod test {
   use super::*;
 
   #[test]
-  fn interp_filter_dominance_counts_both_axes() {
+  fn interp_filter_requires_unanimous_symbols() {
     use FilterMode::*;
-    assert_eq!(fixed_interp_filter_candidate([0; 3], [0, 0]), Some(REGULAR));
-    assert_eq!(fixed_interp_filter_candidate([0, 6, 0], [6, 1]), Some(SMOOTH));
-    assert_eq!(
-      fixed_interp_filter_candidate([0, 3, 2], [6, 4]),
-      Some(REGULAR)
-    );
-    for (counts, expected) in
-      [([30, 0, 0], REGULAR), ([0, 5, 0], SMOOTH), ([1, 1, 58], SHARP)]
-    {
-      assert_eq!(
-        fixed_interp_filter_candidate(counts, [0, 30]),
-        Some(expected)
-      );
+    assert_eq!(unanimous_interp_filter(0), None);
+    assert_eq!(unanimous_interp_filter(1), Some(REGULAR));
+    assert_eq!(unanimous_interp_filter(2), Some(SMOOTH));
+    assert_eq!(unanimous_interp_filter(4), Some(SHARP));
+    for mixed in [3, 5, 6, 7] {
+      assert_eq!(unanimous_interp_filter(mixed), None);
     }
-    assert_eq!(fixed_interp_filter_candidate([57, 2, 1], [1, 30]), None);
-    assert_eq!(fixed_interp_filter_candidate([0, 8, 8], [1, 8]), None);
   }
 
   #[test]

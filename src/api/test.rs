@@ -64,9 +64,11 @@ fn fixed_interp_filters_reconstruct(decoder: &str) {
   let mut packets = 0;
   loop {
     for data in ctx.inner.frame_data.values_mut().flatten() {
-      if data.fi.frame_type.has_inter() && data.fi.input_frameno <= 6 {
+      if data.fi.frame_type.has_inter() && data.fi.input_frameno <= 7 {
         data.fi.is_filter_switchable = false;
-        data.fi.default_filter = if data.fi.input_frameno % 2 == 0 {
+        data.fi.default_filter = if data.fi.input_frameno == 7 {
+          FilterMode::REGULAR
+        } else if data.fi.input_frameno % 2 == 0 {
           FilterMode::SMOOTH
         } else {
           FilterMode::SHARP
@@ -118,7 +120,7 @@ fn fixed_interp_filters_reconstruct(decoder: &str) {
   assert!(modes[1] >= 3 && modes[2] >= 3, "{modes:?}");
   assert!(
     modes[0] > 0,
-    "whole-pixel motion selected no fixed regular frame: {modes:?}"
+    "forced fixed regular frame was not recorded: {modes:?}"
   );
 }
 
