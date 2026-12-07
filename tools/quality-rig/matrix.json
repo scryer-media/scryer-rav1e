@@ -165,6 +165,52 @@
         "Limited"
       ],
       "reconstruction": true
+    },
+    "fork-deep": {
+      "description": "This fork's rav1e CLI with --deep-pyramids (adaptive groups of up to 32 frames)",
+      "binary": "fork",
+      "points": [
+        30,
+        70,
+        110,
+        150,
+        190
+      ],
+      "point_name": "quantizer",
+      "speeds": [
+        1
+      ],
+      "argv": [
+        "{bin}",
+        "{input}",
+        "-o",
+        "{output}",
+        "-r",
+        "{recon}",
+        "-y",
+        "--speed",
+        "{speed}",
+        "--quantizer",
+        "{q}",
+        "--threads",
+        "{threads}",
+        "--tiles",
+        "1",
+        "--keyint",
+        "240",
+        "--deep-pyramids"
+      ],
+      "hdr_argv": [
+        "--primaries",
+        "BT2020",
+        "--transfer",
+        "SMPTE2084",
+        "--matrix",
+        "BT2020NCL",
+        "--range",
+        "Limited"
+      ],
+      "reconstruction": true
     }
   }
 }
