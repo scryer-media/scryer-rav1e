@@ -2122,6 +2122,7 @@ fn log_q_exp_overflow() {
     max_key_frame_interval: 240,
     reservoir_frame_delay: None,
     low_latency: false,
+    deep_pyramids: false,
     quantizer: 100,
     min_quantizer: 64,
     bitrate: 1,
@@ -2199,6 +2200,7 @@ fn guess_frame_subtypes_assert() {
     max_key_frame_interval: 1,
     reservoir_frame_delay: None,
     low_latency: false,
+    deep_pyramids: false,
     quantizer: 100,
     min_quantizer: 0,
     bitrate: 16384,
@@ -2377,5 +2379,425 @@ fn max_quantizer_bounds_correctly() {
     } else {
       assert!(frame_data.fi.base_q_idx < 115);
     }
+  }
+}
+
+mod deep_pyramids {
+  use super::*;
+  use crate::api::deep::{plan_group, DeepState, GroupFrame, MAX_GROUP_LEN};
+  use crate::header::ReferenceMode;
+  use crate::partition::RefType::*;
+  use crate::partition::{INTER_REFS_PER_FRAME, REF_FRAMES};
+
+  /// (offset, level, show_existing_frame, show_frame, past, future)
+  fn group_tuples(
+    len: u64,
+  ) -> Vec<(u64, u64, bool, bool, Option<u64>, Option<u64>)> {
+    plan_group(len)
+      .iter()
+      .map(|f| {
+        (
+          f.offset,
+          f.level,
+          f.show_existing_frame,
+          f.show_frame,
+          (!f.show_existing_frame).then_some(f.past),
+          f.future,
+        )
+      })
+      .collect()
+  }
+
+  #[test]
+  fn group_order_depth_2() {
+    assert_eq!(
+      group_tuples(4),
+      [
+        (4, 0, false, false, Some(0), None),
+        (2, 1, false, false, Some(0), Some(4)),
+        (1, 2, false, true, Some(0), Some(2)),
+        (2, 1, true, true, None, None),
+        (3, 2, false, true, Some(2), Some(4)),
+        (4, 0, true, true, None, None),
+      ]
+    );
+  }
+
+  #[test]
+  fn group_order_depth_3() {
+    assert_eq!(
+      group_tuples(8),
+      [
+        (8, 0, false, false, Some(0), None),
+        (4, 1, false, false, Some(0), Some(8)),
+        (2, 2, false, false, Some(0), Some(4)),
+        (1, 3, false, true, Some(0), Some(2)),
+        (2, 2, true, true, None, None),
+        (3, 3, false, true, Some(2), Some(4)),
+        (4, 1, true, true, None, None),
+        (6, 2, false, false, Some(4), Some(8)),
+        (5, 3, false, true, Some(4), Some(6)),
+        (6, 2, true, true, None, None),
+        (7, 3, false, true, Some(6), Some(8)),
+        (8, 0, true, true, None, None),
+      ]
+    );
+  }
+
+  #[test]
+  fn group_order_short() {
+    assert_eq!(group_tuples(1), [(1, 0, false, true, Some(0), None)]);
+    assert_eq!(
+      group_tuples(2),
+      [
+        (2, 0, false, false, Some(0), None),
+        (1, 1, false, true, Some(0), Some(2)),
+        (2, 0, true, true, None, None),
+      ]
+    );
+    assert_eq!(
+      group_tuples(3),
+      [
+        (3, 0, false, false, Some(0), None),
+        (1, 1, false, true, Some(0), Some(3)),
+        (2, 2, false, true, Some(1), Some(3)),
+        (3, 0, true, true, None, None),
+      ]
+    );
+  }
+
+  /// Every length up to 32 codes each frame once, shows the frames in
+  ///  order, and only references coded lower-level frames.
+  #[test]
+  fn group_properties() {
+    for len in 1..=MAX_GROUP_LEN {
+      let group = plan_group(len);
+      let mut coded_level = vec![None; len as usize + 1];
+      coded_level[0] = Some(0);
+      let mut shown = Vec::new();
+      let mut max_level = 0;
+      for &GroupFrame {
+        offset,
+        level,
+        show_existing_frame,
+        show_frame,
+        past,
+        future,
+      } in &group
+      {
+        if show_existing_frame {
+          assert_eq!(coded_level[offset as usize], Some(level));
+          assert!(show_frame);
+          shown.push(offset);
+          continue;
+        }
+        assert!(coded_level[offset as usize].is_none(), "len {len}");
+        assert!(past < offset);
+        let past_level = coded_level[past as usize].expect("past is coded");
+        assert!(past_level < level || (past == 0 && level == 0));
+        if let Some(future) = future {
+          assert!(future > offset);
+          let future_level =
+            coded_level[future as usize].expect("future is coded");
+          assert!(future_level < level);
+        } else {
+          assert_eq!((offset, level), (len, 0));
+        }
+        coded_level[offset as usize] = Some(level);
+        max_level = max_level.max(level);
+        if show_frame {
+          shown.push(offset);
+        }
+      }
+      assert_eq!(shown, (1..=len).collect::<Vec<_>>(), "len {len}");
+      // The depth is the number of halvings down to single frames.
+      let depth = 64 - (len - 1).leading_zeros() as u64;
+      assert_eq!(max_level, depth, "len {len}");
+      if len.is_power_of_two() {
+        // Every frame that is not a leaf is hidden and shown again.
+        assert_eq!(group.len() as u64, len + len / 2);
+      }
+    }
+  }
+
+  /// Simulates the reference slots across a sequence of groups and checks
+  ///  every planned frame against them.
+  fn check_planned_groups(lens: &[u64]) {
+    let mut state = DeepState::new();
+    state.start_gop(0);
+    let mut slots = [Some(0u64); REF_FRAMES];
+    let mut displayed = 0;
+    for &len in lens {
+      let base = state.base;
+      state.plan(len);
+      for f in state.pending.drain(..) {
+        if f.show_existing_frame {
+          assert_eq!(f.refresh_frame_flags, 0);
+          assert_eq!(
+            slots[f.frame_to_show_map_idx as usize],
+            Some(f.input_frameno)
+          );
+          assert_eq!(f.input_frameno, displayed + 1);
+          displayed += 1;
+          continue;
+        }
+        let input = f.input_frameno;
+        assert!(input > base && input <= base + len);
+        let refs: Vec<u64> = f
+          .ref_frames
+          .iter()
+          .map(|&s| slots[s as usize].expect("referenced slot is filled"))
+          .collect();
+        for &r in &refs {
+          assert_ne!(r, input);
+          assert!(r.abs_diff(input) <= 127, "reference too far");
+        }
+        let last = refs[LAST_FRAME.to_index()];
+        assert!(last < input);
+        for r in [LAST2_FRAME, GOLDEN_FRAME, BWDREF_FRAME, ALTREF2_FRAME] {
+          if r != LAST2_FRAME || f.reference_select {
+            assert_eq!(f.ref_frames[r.to_index()], f.ref_frames[0]);
+          }
+        }
+        let alt = refs[ALTREF_FRAME.to_index()];
+        if f.reference_select {
+          assert!(alt > input);
+          assert_ne!(
+            f.ref_frames[LAST3_FRAME.to_index()],
+            f.ref_frames[ALTREF_FRAME.to_index()]
+          );
+        } else {
+          // The anchor of a group.
+          assert_eq!(input, base + len);
+          assert_eq!(f.level, 0);
+          assert!(alt < input);
+          assert!(refs[LAST2_FRAME.to_index()] < input);
+        }
+        // Motion estimation keeps at most 3 searched references.
+        let mut searched: Vec<u8> = f
+          .ref_frames
+          .iter()
+          .enumerate()
+          .filter(|&(i, _)| i != LAST3_FRAME.to_index())
+          .map(|(_, &s)| s)
+          .collect();
+        searched.sort_unstable();
+        searched.dedup();
+        assert!(searched.len() <= 2);
+        assert_eq!(f.refresh_frame_flags.count_ones(), 1);
+        let slot = f.refresh_frame_flags.trailing_zeros() as usize;
+        assert_eq!(f.frame_to_show_map_idx as usize, slot);
+        slots[slot] = Some(input);
+        if f.show_frame {
+          assert_eq!(input, displayed + 1);
+          displayed += 1;
+        } else {
+          assert!(input > displayed + 1);
+        }
+        assert!((1..=8).contains(&f.me_range_scale));
+      }
+      assert_eq!(displayed, base + len);
+    }
+  }
+
+  #[test]
+  fn planned_reference_slots() {
+    check_planned_groups(&[32; 12]);
+    check_planned_groups(&[4, 8, 16, 32, 16, 8, 4, 32, 32, 32, 32, 32]);
+    check_planned_groups(&[1, 2, 3, 5, 17, 31, 32, 7, 1, 1, 32, 9, 32, 32]);
+    for len in 1..=MAX_GROUP_LEN {
+      check_planned_groups(&[len, 32, len, len, 32]);
+    }
+  }
+
+  fn deep_encoder(
+    no_scene_detection: bool, max_keyint: u64, low_latency: bool,
+  ) -> Context<u8> {
+    let mut cfg = setup_config(
+      64,
+      80,
+      10,
+      100,
+      8,
+      ChromaSampling::Cs420,
+      0,
+      max_keyint,
+      0,
+      low_latency,
+      0,
+      no_scene_detection,
+      10,
+      None,
+    );
+    cfg.enc.deep_pyramids = true;
+    cfg.new_context().unwrap()
+  }
+
+  /// Replays the frame headers against the reference slots and returns the
+  ///  coded (not shown again) frames as (input, level, show_frame).
+  fn check_stream(
+    fis: &[FrameInvariants<u8>], limit: u64, keyframes: &[u64],
+  ) -> Vec<(u64, u64, bool)> {
+    let mut slots = [None::<u64>; REF_FRAMES];
+    let mut displayed = 0;
+    let mut gop_start = 0;
+    let mut seen_keyframes = Vec::new();
+    let mut coded = Vec::new();
+    for fi in fis {
+      let input = fi.input_frameno;
+      if fi.is_show_existing_frame() {
+        assert_eq!(slots[fi.frame_to_show_map_idx as usize], Some(input));
+        assert!(fi.show_frame);
+        assert_eq!(input, displayed);
+        displayed += 1;
+        continue;
+      }
+      coded.push((input, fi.pyramid_level, fi.show_frame));
+      if fi.frame_type == FrameType::KEY {
+        assert!(fi.show_frame);
+        assert_eq!(input, displayed);
+        displayed += 1;
+        gop_start = input;
+        seen_keyframes.push(input);
+        assert_eq!(fi.refresh_frame_flags, (1 << REF_FRAMES) - 1);
+        slots = [Some(input); REF_FRAMES];
+        continue;
+      }
+      assert_eq!(fi.frame_type, FrameType::INTER);
+      assert_eq!(fi.order_hint, ((input - gop_start) & 0xff) as u32);
+      for i in 0..INTER_REFS_PER_FRAME {
+        let r = slots[fi.ref_frames[i] as usize].expect("filled slot");
+        assert!(r >= gop_start, "reference across a keyframe");
+        assert_ne!(r, input);
+        assert!(r.abs_diff(input) <= 127);
+      }
+      let alt =
+        slots[fi.ref_frames[ALTREF_FRAME.to_index()] as usize].unwrap();
+      assert_eq!(fi.reference_mode == ReferenceMode::SELECT, alt > input);
+      assert_eq!(fi.refresh_frame_flags.count_ones(), 1);
+      slots[fi.refresh_frame_flags.trailing_zeros() as usize] = Some(input);
+      if fi.show_frame {
+        assert_eq!(input, displayed);
+        displayed += 1;
+      } else {
+        assert!(input > displayed);
+      }
+    }
+    assert_eq!(displayed, limit);
+    assert_eq!(seen_keyframes, keyframes);
+    coded
+  }
+
+  fn collect(ctx: Context<u8>) -> Vec<FrameInvariants<u8>> {
+    get_frame_invariants(ctx)
+      .map(|fi| fi.expect("deep pyramids leave no invalid frames"))
+      .collect()
+  }
+
+  #[test]
+  fn full_group_levels() {
+    let mut ctx = deep_encoder(true, 240, false);
+    assert!(ctx.inner.inter_cfg.deep);
+    let limit = 33;
+    send_frames(&mut ctx, limit, 0);
+    ctx.flush();
+    let coded = check_stream(&collect(ctx), limit, &[0]);
+    assert_eq!(
+      &coded[..8],
+      &[
+        (0, 0, true),
+        (32, 0, false),
+        (16, 1, false),
+        (8, 2, false),
+        (4, 3, false),
+        (2, 4, false),
+        (1, 5, true),
+        (3, 5, true),
+      ]
+    );
+  }
+
+  #[interpolate_test(len_1, 1)]
+  #[interpolate_test(len_2, 2)]
+  #[interpolate_test(len_3, 3)]
+  #[interpolate_test(len_5, 5)]
+  #[interpolate_test(len_17, 17)]
+  #[interpolate_test(len_33, 33)]
+  #[interpolate_test(len_34, 34)]
+  #[interpolate_test(len_100, 100)]
+  fn clip_length(limit: u64) {
+    let mut ctx = deep_encoder(true, 240, false);
+    send_frames(&mut ctx, limit, 0);
+    ctx.flush();
+    check_stream(&collect(ctx), limit, &[0]);
+  }
+
+  #[test]
+  fn forced_keyframe_at_every_position() {
+    for kf_at in 1..=34 {
+      let mut ctx = deep_encoder(true, 240, false);
+      let limit = 45;
+      for i in 0..limit {
+        send_frame_kf(&mut ctx, i == kf_at);
+      }
+      ctx.flush();
+      check_stream(&collect(ctx), limit, &[0, kf_at]);
+    }
+  }
+
+  #[test]
+  fn scene_cut_positions() {
+    for cut in [1, 2, 3, 7, 15, 16, 17, 31, 32, 33] {
+      let mut ctx = deep_encoder(false, 240, false);
+      let limit = 45;
+      send_frames(&mut ctx, limit, cut);
+      ctx.flush();
+      check_stream(&collect(ctx), limit, &[0, cut]);
+    }
+  }
+
+  #[test]
+  fn max_keyint() {
+    let mut ctx = deep_encoder(true, 20, false);
+    let limit = 50;
+    send_frames(&mut ctx, limit, 0);
+    ctx.flush();
+    check_stream(&collect(ctx), limit, &[0, 20, 40]);
+  }
+
+  #[test]
+  fn low_latency_is_unchanged() {
+    let order = |deep: bool| {
+      let mut ctx = setup_encoder::<u8>(
+        64,
+        80,
+        10,
+        100,
+        8,
+        ChromaSampling::Cs420,
+        0,
+        240,
+        0,
+        true,
+        0,
+        true,
+        10,
+        None,
+      );
+      if deep {
+        ctx = deep_encoder(true, 240, true);
+      }
+      assert!(!ctx.inner.inter_cfg.deep);
+      send_frames(&mut ctx, 20, 0);
+      ctx.flush();
+      get_frame_invariants(ctx)
+        .map(|fi| {
+          fi.map(|fi| {
+            (fi.input_frameno, fi.ref_frames, fi.refresh_frame_flags)
+          })
+        })
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(order(true), order(false));
   }
 }

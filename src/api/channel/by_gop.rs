@@ -47,7 +47,7 @@ struct SceneChange<T: Pixel> {
 impl<T: Pixel> SceneChange<T> {
   fn new(pyramid_size: usize, enc: &EncoderConfig) -> Self {
     let inter_cfg = InterConfig::new(enc);
-    let lookahead_distance = inter_cfg.keyframe_lookahead_distance() as usize;
+    let lookahead_distance = inter_cfg.scenecut_lookahead_distance() as usize;
     let detector = SceneChangeDetector::new(
       (enc.width, enc.height),
       enc.bit_depth,
@@ -261,7 +261,7 @@ impl Config {
     &self, s: &rayon::ScopeFifo, r: Receiver<FrameInput<T>>,
   ) -> Receiver<SubGop<T>> {
     let inter_cfg = InterConfig::new(&self.enc);
-    let pyramid_size = inter_cfg.keyframe_lookahead_distance() as usize;
+    let pyramid_size = inter_cfg.scenecut_lookahead_distance() as usize;
     let lookahead_distance = pyramid_size + 1 + 1;
     let (send, recv) = bounded(lookahead_distance * 2);
 

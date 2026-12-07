@@ -715,6 +715,7 @@ unsafe fn option_match(
         value.parse().map_err(|_| ())?
     }
     "low_latency" => enc.low_latency = value.parse().map_err(|_| ())?,
+    "deep_pyramids" => enc.deep_pyramids = value.parse().map_err(|_| ())?,
     "enable_timing_info" => {
       enc.enable_timing_info = value.parse().map_err(|_| ())?
     }
@@ -766,6 +767,7 @@ unsafe fn option_match(
 /// - `"reservoir_frame_delay"`: number of temporal units over which to distribute the reservoir usage, default `None`
 /// - `"rdo_lookahead_frames"`: number of frames to read ahead for the RDO lookahead computation, default `40`
 /// - `"low_latency"`: flag to enable low latency mode, default `false`
+/// - `"deep_pyramids"`: flag to enable adaptive frame groups of up to 32 frames, default `false`
 /// - `"enable_timing_info"`: flag to enable signaling timing info in the bitstream, default `false`
 /// - `"still_picture"`: flag for still picture mode, default `false`
 /// - `"no_scene_detection"`: flag to disable scene detection, default `false`

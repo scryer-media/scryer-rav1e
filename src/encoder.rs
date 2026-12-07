@@ -295,7 +295,13 @@ impl Sequence {
       frame_id_length: FRAME_ID_LENGTH,
       delta_frame_id_length: DELTA_FRAME_ID_LENGTH,
       use_128x128_superblock,
-      order_hint_bits_minus_1: 5,
+      // Deep groups reference frames up to 127 frames away (see
+      //  `api::deep`), so they use the maximum of 8 order hint bits.
+      order_hint_bits_minus_1: if config.deep_pyramids && !config.low_latency {
+        7
+      } else {
+        5
+      },
       force_screen_content_tools: if config.still_picture { 2 } else { 0 },
       force_integer_mv: 2,
       still_picture: config.still_picture,
@@ -1129,6 +1135,71 @@ impl<T: Pixel> FrameInvariants<T> {
     }
 
     Some(fi)
+  }
+
+  /// Creates the `FrameInvariants` of a frame planned in a deep group.
+  /// `order_hint` is relative to the start of the keyframe group.
+  pub(crate) fn new_deep_inter_frame(
+    previous_coded_fi: &Self, frame: &crate::api::deep::DeepFrame,
+    order_hint: u32, error_resilient: bool, t35_metadata: Box<[T35]>,
+  ) -> Self {
+    let mut fi = previous_coded_fi.clone_without_coded_data();
+    fi.intra_only = false;
+    fi.force_integer_mv = 0; // note: should be 1 if fi.intra_only is true
+    fi.idx_in_group_output = frame.idx_in_group_output;
+    fi.tx_mode_select = fi.enable_inter_txfm_split;
+    if !frame.show_existing_frame {
+      fi.coded_frame_data.clone_from(&previous_coded_fi.coded_frame_data);
+    }
+    fi.order_hint = order_hint;
+    fi.pyramid_level = frame.level;
+    fi.frame_type = FrameType::INTER;
+    fi.error_resilient = error_resilient;
+
+    fi.frame_size_override_flag = if fi.sequence.reduced_still_picture_hdr {
+      false
+    } else if !fi.error_resilient && fi.render_and_frame_size_different {
+      // force frame_size_with_refs() code path if render size != frame size
+      true
+    } else {
+      fi.width as u32 != fi.sequence.max_frame_width
+        || fi.height as u32 != fi.sequence.max_frame_height
+    };
+
+    fi.show_frame = frame.show_frame;
+    fi.t35_metadata = if fi.show_frame { t35_metadata } else { Box::new([]) };
+    fi.frame_to_show_map_idx = frame.frame_to_show_map_idx;
+    fi.refresh_frame_flags = frame.refresh_frame_flags;
+    fi.ref_frames = frame.ref_frames;
+    // LAST3 is the frame chosen to provide the probability estimates.
+    fi.primary_ref_frame = if fi.error_resilient {
+      PRIMARY_REF_NONE
+    } else {
+      LAST3_FRAME.to_index() as u32
+    };
+    fi.set_ref_frame_sign_bias();
+    fi.reference_mode = if frame.reference_select {
+      ReferenceMode::SELECT
+    } else {
+      ReferenceMode::SINGLE
+    };
+    fi.input_frameno = frame.input_frameno;
+    fi.me_range_scale = frame.me_range_scale;
+
+    if fi.show_frame || fi.showable_frame {
+      let cur_frame_time = fi.frame_timestamp();
+      // Increment the film grain seed for the next frame
+      if let Some(params) =
+        Arc::make_mut(&mut fi.config).get_film_grain_mut_at(cur_frame_time)
+      {
+        params.random_seed = params.random_seed.wrapping_add(3248);
+        if params.random_seed == 0 {
+          params.random_seed = DEFAULT_GRAIN_SEED;
+        }
+      }
+    }
+
+    fi
   }
 
   pub fn is_show_existing_frame(&self) -> bool {

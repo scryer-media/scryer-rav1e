@@ -9,6 +9,7 @@
 #![deny(missing_docs)]
 
 use crate::activity::ActivityMask;
+use crate::api::deep::{self, DeepState};
 use crate::api::lookahead::*;
 use crate::api::{
   EncoderConfig, EncoderStatus, FrameType, Opaque, Packet, T35,
@@ -41,6 +42,11 @@ use std::sync::Arc;
 pub struct InterConfig {
   /// Whether frame re-ordering is enabled.
   reorder: bool,
+  /// Whether deep hierarchical groups are used.
+  /// The group structure is then planned per group (see `api::deep`), and
+  ///  the formula-based methods below that describe the fixed 4-frame group
+  ///  do not apply.
+  pub(crate) deep: bool,
   /// Whether P-frames can use multiple references.
   pub(crate) multiref: bool,
   /// The depth of the re-ordering pyramid.
@@ -80,8 +86,23 @@ impl InterConfig {
     let group_output_len = group_input_len + pyramid_depth;
     let switch_frame_interval = enc_config.switch_frame_interval;
     assert!(switch_frame_interval % group_input_len == 0);
+    let deep = reorder && enc_config.deep_pyramids;
+    if deep {
+      // Switch frames require low latency mode.
+      assert!(switch_frame_interval == 0);
+      return InterConfig {
+        reorder,
+        deep,
+        multiref: true,
+        pyramid_depth: crate::api::deep::MAX_PYRAMID_DEPTH,
+        group_input_len: crate::api::deep::MAX_GROUP_LEN,
+        group_output_len: 0,
+        switch_frame_interval,
+      };
+    }
     InterConfig {
       reorder,
+      deep,
       multiref: reorder || enc_config.speed_settings.multiref,
       pyramid_depth,
       group_input_len,
@@ -183,12 +204,29 @@ impl InterConfig {
     }
   }
 
+  /// The maximum number of input frames between the input of a frame and its
+  ///  output.
+  /// With deep pyramids this is the longest group length.
   const fn max_reordering_latency(&self) -> u64 {
     self.group_input_len
   }
 
+  /// The number of frames after a frame that must be available before its
+  ///  frame properties can be computed.
   pub(crate) const fn keyframe_lookahead_distance(&self) -> u64 {
     self.max_reordering_latency() + 1
+  }
+
+  /// The lookahead distance given to the scene change detector.
+  /// Deep pyramids keep the scene detection lookahead of the default
+  ///  structure, so cut decisions do not depend on the group structure; the
+  ///  group planner waits for the decisions covering a whole group instead.
+  pub(crate) const fn scenecut_lookahead_distance(&self) -> u64 {
+    if self.deep {
+      crate::api::deep::SCENECUT_LOOKAHEAD_DISTANCE
+    } else {
+      self.keyframe_lookahead_distance()
+    }
   }
 
   pub(crate) const fn allowed_ref_frames(&self) -> &[RefType] {
@@ -258,6 +296,8 @@ pub(crate) struct ContextInner<T: Pixel> {
   opaque_q: BTreeMap<u64, Opaque>,
   /// Optional T35 metadata per frame
   t35_q: BTreeMap<u64, Box<[T35]>>,
+  /// The group planner, when deep groups are used.
+  pub(super) deep: Option<DeepState>,
 }
 
 impl<T: Pixel> ContextInner<T> {
@@ -272,7 +312,7 @@ impl<T: Pixel> ContextInner<T> {
 
     let seq = Arc::new(Sequence::new(enc));
     let inter_cfg = InterConfig::new(enc);
-    let lookahead_distance = inter_cfg.keyframe_lookahead_distance() as usize;
+    let lookahead_distance = inter_cfg.scenecut_lookahead_distance() as usize;
     let mut keyframe_detector = SceneChangeDetector::new(
       (enc.width, enc.height),
       enc.bit_depth,
@@ -325,12 +365,14 @@ impl<T: Pixel> ContextInner<T> {
         enc.min_quantizer,
         enc.max_key_frame_interval as i32,
         enc.reservoir_frame_delay,
+        inter_cfg.deep,
       ),
       maybe_prev_log_base_q: None,
       next_lookahead_frame: 1,
       next_lookahead_output_frameno: 0,
       opaque_q: BTreeMap::new(),
       t35_q: BTreeMap::new(),
+      deep: if inter_cfg.deep { Some(DeepState::new()) } else { None },
     }
   }
 
@@ -376,7 +418,10 @@ impl<T: Pixel> ContextInner<T> {
       self.t35_q.insert(input_frameno, params.t35_metadata);
     }
 
-    if !self.needs_more_frame_q_lookahead(self.next_lookahead_frame) {
+    if !self.needs_more_frame_q_lookahead_by(
+      self.next_lookahead_frame,
+      self.inter_cfg.scenecut_lookahead_distance(),
+    ) {
       let lookahead_frames = self
         .frame_q
         .range(self.next_lookahead_frame - 1..)
@@ -421,17 +466,39 @@ impl<T: Pixel> ContextInner<T> {
   /// Indicates whether more frames need to be read into the frame queue
   /// in order for frame queue lookahead to be full.
   fn needs_more_frame_q_lookahead(&self, input_frameno: u64) -> bool {
+    self.needs_more_frame_q_lookahead_by(
+      input_frameno,
+      self.inter_cfg.keyframe_lookahead_distance(),
+    )
+  }
+
+  /// Indicates whether more frames need to be read into the frame queue
+  /// for `distance` frames after `input_frameno` to be available.
+  fn needs_more_frame_q_lookahead_by(
+    &self, input_frameno: u64, distance: u64,
+  ) -> bool {
     let lookahead_end = self.frame_q.keys().last().cloned().unwrap_or(0);
-    let frames_needed =
-      input_frameno + self.inter_cfg.keyframe_lookahead_distance() + 1;
+    let frames_needed = input_frameno + distance + 1;
     lookahead_end < frames_needed && self.needs_more_frames(lookahead_end)
+  }
+
+  /// The number of coded frames after the current one whose
+  /// `FrameInvariants` are needed for the RDO lookahead.
+  /// Deep groups always look ahead over a whole group.
+  fn rdo_lookahead_frames(&self) -> usize {
+    let frames = self.config.speed_settings.rdo_lookahead_frames;
+    if self.inter_cfg.deep {
+      frames.max(deep::MAX_GROUP_LEN as usize)
+    } else {
+      frames
+    }
   }
 
   /// Indicates whether more frames need to be processed into `FrameInvariants`
   /// in order for FI lookahead to be full.
   pub fn needs_more_fi_lookahead(&self) -> bool {
     let ready_frames = self.get_rdo_lookahead_frames().count();
-    ready_frames < self.config.speed_settings.rdo_lookahead_frames + 1
+    ready_frames < self.rdo_lookahead_frames() + 1
       && self.needs_more_frames(self.next_lookahead_frame)
   }
 
@@ -450,7 +517,7 @@ impl<T: Pixel> ContextInner<T> {
       })
       .filter_map(|(fno, data)| data.as_ref().map(|data| (fno, data)))
       .filter(|(_, data)| !data.fi.is_show_existing_frame())
-      .take(self.config.speed_settings.rdo_lookahead_frames + 1)
+      .take(self.rdo_lookahead_frames() + 1)
   }
 
   fn next_keyframe_input_frameno(
@@ -510,6 +577,10 @@ impl<T: Pixel> ContextInner<T> {
   fn build_frame_properties(
     &mut self, output_frameno: u64,
   ) -> Result<Option<FrameInvariants<T>>, EncoderStatus> {
+    if self.inter_cfg.deep {
+      return self.build_deep_frame_properties(output_frameno).map(Some);
+    }
+
     let (prev_gop_output_frameno_start, prev_gop_input_frameno_start) =
       if output_frameno == 0 {
         (0, 0)
@@ -634,6 +705,108 @@ impl<T: Pixel> ContextInner<T> {
       assert!(fi.is_some());
       Ok(fi)
     }
+  }
+
+  /// Builds the next output frame of a deep group, planning the next group
+  ///  (or keyframe) when the planned frames run out.
+  /// Returns `NeedMoreData` without changing any state when the frames or
+  ///  keyframe decisions the next group depends on are not available yet.
+  fn build_deep_frame_properties(
+    &mut self, output_frameno: u64,
+  ) -> Result<FrameInvariants<T>, EncoderStatus> {
+    enum Next {
+      Planned,
+      Key(u64),
+      Group(u64),
+    }
+
+    let deep_state = self.deep.as_ref().unwrap();
+    let next = if !deep_state.started {
+      Next::Key(0)
+    } else if !deep_state.pending.is_empty() {
+      Next::Planned
+    } else {
+      let base = deep_state.base;
+      let mut horizon = base + deep::MAX_GROUP_LEN;
+      if let Some(limit) = self.limit {
+        if base + 1 >= limit {
+          // All frames are planned.
+          return Err(EncoderStatus::NeedMoreData);
+        }
+        horizon = horizon.min(limit - 1);
+      }
+      // Keyframe decisions are known for the frames before
+      //  next_lookahead_frame.
+      if self.next_lookahead_frame <= horizon {
+        return Err(EncoderStatus::NeedMoreData);
+      }
+      let next_keyframe =
+        self.next_keyframe_input_frameno(deep_state.gop_start, false);
+      debug_assert!(next_keyframe > base);
+      if next_keyframe == base + 1 {
+        // next_keyframe is not the end of the stream, checked above.
+        Next::Key(next_keyframe)
+      } else {
+        Next::Group((next_keyframe - 1 - base).min(deep::MAX_GROUP_LEN))
+      }
+    };
+
+    let bit_depth = self.config.bit_depth;
+    let deep_state = self.deep.as_mut().unwrap();
+    match next {
+      Next::Planned => {}
+      Next::Key(input_frameno) => {
+        if !matches!(self.frame_q.get(&input_frameno), Some(Some(_))) {
+          return Err(EncoderStatus::NeedMoreData);
+        }
+        deep_state.start_gop(input_frameno);
+        self.gop_output_frameno_start.insert(output_frameno, output_frameno);
+        self.gop_input_frameno_start.insert(output_frameno, input_frameno);
+        let t35_metadata =
+          self.t35_q.remove(&input_frameno).unwrap_or_else(|| Box::new([]));
+        return Ok(FrameInvariants::new_key_frame(
+          self.config.clone(),
+          self.seq.clone(),
+          input_frameno,
+          t35_metadata,
+        ));
+      }
+      Next::Group(len_cap) => {
+        let base = deep_state.base;
+        if !(base + 1..=base + len_cap)
+          .all(|f| matches!(self.frame_q.get(&f), Some(Some(_))))
+        {
+          return Err(EncoderStatus::NeedMoreData);
+        }
+        let len =
+          deep_state.choose_group_len(&self.frame_q, len_cap, bit_depth);
+        deep_state.plan(len);
+      }
+    }
+
+    let frame = deep_state.pending.pop_front().unwrap();
+    let gop_output_frameno_start =
+      self.gop_output_frameno_start[&(output_frameno - 1)];
+    let gop_input_frameno_start =
+      self.gop_input_frameno_start[&(output_frameno - 1)];
+    self
+      .gop_output_frameno_start
+      .insert(output_frameno, gop_output_frameno_start);
+    self
+      .gop_input_frameno_start
+      .insert(output_frameno, gop_input_frameno_start);
+    let t35_metadata = if frame.show_frame {
+      self.t35_q.remove(&frame.input_frameno).unwrap_or_else(|| Box::new([]))
+    } else {
+      Box::new([])
+    };
+    Ok(FrameInvariants::new_deep_inter_frame(
+      self.get_previous_coded_fi(output_frameno),
+      &frame,
+      (frame.input_frameno - gop_input_frameno_start) as u32,
+      self.config.error_resilient,
+      t35_metadata,
+    ))
   }
 
   fn get_previous_fi(&self, output_frameno: u64) -> &FrameInvariants<T> {
@@ -1594,6 +1767,10 @@ impl<T: Pixel> ContextInner<T> {
     &self, nframes: &mut [i32; FRAME_NSUBTYPES + 1],
     reservoir_frame_delay: i32,
   ) -> (i32, i32) {
+    if self.inter_cfg.deep {
+      return self.guess_deep_frame_subtypes(nframes, reservoir_frame_delay);
+    }
+
     for fti in 0..=FRAME_NSUBTYPES {
       nframes[fti] = 0;
     }
@@ -1730,6 +1907,139 @@ impl<T: Pixel> ContextInner<T> {
       // Otherwise, we discard what remains in the accumulators as they contain
       //  the counts from and past the last keyframe.
       (prev_keyframe_nframes, prev_keyframe_ntus)
+    }
+  }
+
+  /// [`guess_frame_subtypes`] for deep groups.
+  /// Counts the frames already planned, then assumes groups of the latest
+  ///  planned length until the next keyframes, ignoring any frame limit.
+  ///
+  /// [`guess_frame_subtypes`]: Self::guess_frame_subtypes
+  fn guess_deep_frame_subtypes(
+    &self, nframes: &mut [i32; FRAME_NSUBTYPES + 1],
+    reservoir_frame_delay: i32,
+  ) -> (i32, i32) {
+    /// Accumulates counts with the same keyframe handling as
+    ///  `guess_frame_subtypes`.
+    struct Counter<'a> {
+      nframes: &'a mut [i32; FRAME_NSUBTYPES + 1],
+      acc: [i32; FRAME_NSUBTYPES + 1],
+      limit: i32,
+      ntus: i32,
+      // Does not include SEF frames.
+      nframes_total: i32,
+      prev_keyframe_ntus: i32,
+      prev_keyframe_nframes: i32,
+      // Whether a keyframe after the current output frame was counted.
+      later_keyframe: bool,
+      first: bool,
+    }
+    impl Counter<'_> {
+      fn full(&self) -> bool {
+        self.ntus >= self.limit
+      }
+      fn collect(&mut self) {
+        for fti in 0..=FRAME_NSUBTYPES {
+          self.nframes[fti] += self.acc[fti];
+          self.acc[fti] = 0;
+        }
+        self.acc[FRAME_SUBTYPE_I] += 1;
+      }
+      fn keyframe(&mut self) {
+        self.collect();
+        self.later_keyframe |= !self.first;
+        self.first = false;
+        self.prev_keyframe_ntus = self.ntus;
+        self.prev_keyframe_nframes = self.nframes_total;
+        self.ntus += 1;
+        self.nframes_total += 1;
+      }
+      fn frame(&mut self, level: u64, show_existing_frame: bool, show: bool) {
+        self.first = false;
+        if show_existing_frame {
+          self.acc[FRAME_SUBTYPE_SEF] += 1;
+        } else {
+          self.acc[FRAME_SUBTYPE_P + level as usize] += 1;
+          self.nframes_total += 1;
+        }
+        if show {
+          self.ntus += 1;
+        }
+      }
+    }
+
+    nframes.fill(0);
+    let mut c = Counter {
+      nframes,
+      acc: [0; FRAME_NSUBTYPES + 1],
+      limit: reservoir_frame_delay,
+      ntus: 0,
+      nframes_total: 0,
+      prev_keyframe_ntus: 0,
+      prev_keyframe_nframes: 0,
+      later_keyframe: false,
+      first: true,
+    };
+    let deep_state = self.deep.as_ref().unwrap();
+
+    // Frames with FrameInvariants.
+    for fd in self
+      .frame_data
+      .range(self.output_frameno..)
+      .filter_map(|(_, fd)| fd.as_ref())
+    {
+      if c.full() {
+        break;
+      }
+      let fi = &fd.fi;
+      if fi.frame_type == FrameType::KEY {
+        c.keyframe();
+      } else {
+        c.frame(fi.pyramid_level, fi.is_show_existing_frame(), fi.show_frame);
+      }
+    }
+    // Frames planned without FrameInvariants yet.
+    for frame in deep_state.pending.iter() {
+      if c.full() {
+        break;
+      }
+      c.frame(frame.level, frame.show_existing_frame, frame.show_frame);
+    }
+    // Groups not planned yet.
+    let (mut base, mut gop_start) = (deep_state.base, deep_state.gop_start);
+    if !deep_state.started && !c.full() {
+      c.keyframe();
+      (base, gop_start) = (0, 0);
+    }
+    while !c.full() {
+      let next_keyframe = self.next_keyframe_input_frameno(gop_start, true);
+      debug_assert!(next_keyframe > base);
+      if next_keyframe <= base + 1 {
+        c.keyframe();
+        (base, gop_start) = (next_keyframe, next_keyframe);
+        continue;
+      }
+      let len = (next_keyframe - 1 - base).min(deep_state.last_group_len);
+      for gf in deep::plan_group(len) {
+        if c.full() {
+          break;
+        }
+        c.frame(gf.level, gf.show_existing_frame, gf.show_frame);
+      }
+      base += len;
+    }
+
+    if !c.later_keyframe {
+      // If there were no keyframes at all, or only the first frame was a
+      //  keyframe, the accumulators never flushed and still contain counts for
+      //  the entire buffer.
+      c.collect();
+      // collect() starts counting a new keyframe group; nothing follows.
+      (c.nframes_total, c.ntus)
+    } else {
+      // Otherwise, we discard what remains in the accumulators as they contain
+      //  the counts from and past the last keyframe.
+      (c.prev_keyframe_nframes, c.prev_keyframe_ntus)
     }
   }
 }

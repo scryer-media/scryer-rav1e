@@ -20,7 +20,11 @@ use crate::util::{
 // The number of frame sub-types for which we track distinct parameters.
 // This does not include FRAME_SUBTYPE_SEF, because we don't need to do any
 //  parameter tracking for Show Existing Frame frames.
-pub const FRAME_NSUBTYPES: usize = 4;
+// The sub-types are the keyframe, then one per pyramid level: P (level 0)
+//  and B0..B4 (levels 1..5).
+// The default 4-frame pyramid only uses levels 0..2; deep pyramids use all
+//  six levels.
+pub const FRAME_NSUBTYPES: usize = 7;
 
 pub const FRAME_SUBTYPE_I: usize = 0;
 pub const FRAME_SUBTYPE_P: usize = 1;
@@ -28,7 +32,13 @@ pub const FRAME_SUBTYPE_P: usize = 1;
 pub const FRAME_SUBTYPE_B0: usize = 2;
 #[allow(unused)]
 pub const FRAME_SUBTYPE_B1: usize = 3;
-pub const FRAME_SUBTYPE_SEF: usize = 4;
+#[allow(unused)]
+pub const FRAME_SUBTYPE_B2: usize = 4;
+#[allow(unused)]
+pub const FRAME_SUBTYPE_B3: usize = 5;
+#[allow(unused)]
+pub const FRAME_SUBTYPE_B4: usize = 6;
+pub const FRAME_SUBTYPE_SEF: usize = 7;
 
 const PASS_SINGLE: i32 = 0;
 const PASS_1: i32 = 1;
@@ -37,13 +47,34 @@ const PASS_2_PLUS_1: i32 = 3;
 
 // Magic value at the start of the 2-pass stats file
 const TWOPASS_MAGIC: i32 = 0x50324156;
-// Version number for the 2-pass stats file
-const TWOPASS_VERSION: i32 = 1;
+// Version 1 of the 2-pass stats file tracks 4 frame sub-types (I, P, B0, B1)
+//  and codes Show Existing Frame frames as sub-type 4.
+// It is written by the default 4-frame pyramid, so its files stay readable by
+//  (and identical to) earlier encoders.
+const TWOPASS_VERSION_V1: i32 = 1;
+const TWOPASS_NSUBTYPES_V1: usize = 4;
+// Version 2 tracks all FRAME_NSUBTYPES sub-types and codes Show Existing Frame
+//  frames as FRAME_SUBTYPE_SEF. It is written when deep pyramids are enabled.
+const TWOPASS_VERSION_V2: i32 = 2;
 // 4 byte magic + 4 byte version + 4 byte TU count + 4 byte SEF frame count
-//  + FRAME_NSUBTYPES*(4 byte frame count + 1 byte exp + 8 byte scale_sum)
-pub(crate) const TWOPASS_HEADER_SZ: usize = 16 + FRAME_NSUBTYPES * (4 + 1 + 8);
+//  + nsubtypes*(4 byte frame count + 1 byte exp + 8 byte scale_sum)
+const fn twopass_header_sz(nsubtypes: usize) -> usize {
+  16 + nsubtypes * (4 + 1 + 8)
+}
+// The largest summary size of any supported version.
+pub(crate) const TWOPASS_HEADER_SZ: usize = twopass_header_sz(FRAME_NSUBTYPES);
 // 4 byte frame type (show_frame and fti jointly coded) + 4 byte log_scale_q24
 const TWOPASS_PACKET_SZ: usize = 8;
+
+// The number of frame sub-types stored in a 2-pass stats file of the given
+//  version, or None if the version is unknown.
+const fn twopass_nsubtypes(version: i64) -> Option<usize> {
+  match version {
+    1 => Some(TWOPASS_NSUBTYPES_V1),
+    2 => Some(FRAME_NSUBTYPES),
+    _ => None,
+  }
+}
 
 const SEF_BITS: i64 = 24;
 
@@ -70,16 +101,42 @@ const MQP_Q12: &[i32; FRAME_NSUBTYPES] = &[
   (1.0 * (1 << 12) as f64) as i32,
   (1.0 * (1 << 12) as f64) as i32,
   (1.0 * (1 << 12) as f64) as i32,
+  (1.0 * (1 << 12) as f64) as i32,
+  (1.0 * (1 << 12) as f64) as i32,
+  (1.0 * (1 << 12) as f64) as i32,
 ];
 
 // The ratio 33_810_170.0 / 86_043_287.0 was derived by approximating the median
 // of a change of 15 quantizer steps in the quantizer tables.
+const DQP_STEP: f64 = 33_810_170.0 / 86_043_287.0;
+
+// Per-sub-type quantizer offsets for the default 4-frame pyramid.
+// Only I, P, B0 and B1 occur in that structure; the remaining entries continue
+//  the same progression and are never used.
 const DQP_Q57: &[i64; FRAME_NSUBTYPES] = &[
-  (-(33_810_170.0 / 86_043_287.0) * (1i64 << 57) as f64) as i64,
+  (-DQP_STEP * (1i64 << 57) as f64) as i64,
   (0.0 * (1i64 << 57) as f64) as i64,
-  ((33_810_170.0 / 86_043_287.0) * (1i64 << 57) as f64) as i64,
-  (2.0 * (33_810_170.0 / 86_043_287.0) * (1i64 << 57) as f64) as i64,
+  (DQP_STEP * (1i64 << 57) as f64) as i64,
+  (2.0 * DQP_STEP * (1i64 << 57) as f64) as i64,
+  (3.0 * DQP_STEP * (1i64 << 57) as f64) as i64,
+  (4.0 * DQP_STEP * (1i64 << 57) as f64) as i64,
+  (5.0 * DQP_STEP * (1i64 << 57) as f64) as i64,
 ];
+
+// Per-sub-type quantizer offsets for deep pyramids, in units of DQP_STEP:
+//  the keyframe, then levels 0 to 5.
+// A level-0 frame anchors a group of up to 32 frames and is referenced
+//  (directly or indirectly) by all of them, so it gets a slightly finer
+//  quantizer than a P-frame of the 4-frame pyramid.
+// Level 1 sits one step above level 0, and every deeper level shares one
+//  offset, so the leaves of a 32-frame group are no coarser than those of an
+//  8-frame group and a deep group never starves its many leaves.
+const DEEP_DQP_STEPS: [f64; FRAME_NSUBTYPES] =
+  [-1.0, -0.5, 0.5, 1.25, 1.25, 1.25, 1.25];
+
+fn deep_dqp_q57() -> [i64; FRAME_NSUBTYPES] {
+  DEEP_DQP_STEPS.map(|steps| (steps * DQP_STEP * (1i64 << 57) as f64) as i64)
+}
 
 // For 8-bit-depth inter frames, log_q_y is derived from log_target_q with a
 //  linear model:
@@ -237,6 +294,9 @@ pub struct RCSummary {
   exp: [u8; FRAME_NSUBTYPES],
   scale_sum: [i64; FRAME_NSUBTYPES],
   pub(crate) total: i32,
+  // The number of frame sub-types in the stats file this summary was read
+  //  from (0 if unknown).
+  file_nsubtypes: usize,
 }
 
 // Backing storage to deserialize Summary and Per-Frame pass data
@@ -251,6 +311,9 @@ pub(crate) struct RCDeserialize {
   pass2_buffer_fill: usize,
   // Buffer for current frame metrics in pass 2.
   pass2_buffer: [u8; TWOPASS_HEADER_SZ],
+  // The number of frame sub-types in the stats file being read.
+  // Frame packets code Show Existing Frame frames as this value.
+  file_nsubtypes: usize,
 }
 
 impl Default for RCDeserialize {
@@ -259,6 +322,7 @@ impl Default for RCDeserialize {
       pass2_buffer: [0; TWOPASS_HEADER_SZ],
       pass2_buffer_pos: 0,
       pass2_buffer_fill: 0,
+      file_nsubtypes: TWOPASS_NSUBTYPES_V1,
     }
   }
 }
@@ -295,15 +359,35 @@ impl RCDeserialize {
     ret
   }
 
+  // The summary size announced by the version field of a buffered header.
+  // Requires at least 8 buffered bytes.
+  // Unknown versions report the version 1 size, and are rejected when the
+  //  header is parsed.
+  fn buffered_header_sz(&self) -> usize {
+    debug_assert!(self.pass2_buffer_fill >= 8);
+    let version = i32::from_le_bytes([
+      self.pass2_buffer[4],
+      self.pass2_buffer[5],
+      self.pass2_buffer[6],
+      self.pass2_buffer[7],
+    ]);
+    twopass_header_sz(
+      twopass_nsubtypes(version as i64).unwrap_or(TWOPASS_NSUBTYPES_V1),
+    )
+  }
+
   // Read metrics for the next frame.
   fn parse_metrics(&mut self) -> Result<RCFrameMetrics, String> {
     debug_assert!(self.pass2_buffer_fill >= TWOPASS_PACKET_SZ);
     let ft_val = self.unbuffer_val(4);
     let show_frame = (ft_val >> 31) != 0;
-    let fti = (ft_val & 0x7FFFFFFF) as usize;
+    let mut fti = (ft_val & 0x7FFFFFFF) as usize;
     // Make sure the frame type is valid.
-    if fti > FRAME_NSUBTYPES {
+    if fti > self.file_nsubtypes {
       return Err("Invalid frame type".to_string());
+    }
+    if fti == self.file_nsubtypes {
+      fti = FRAME_SUBTYPE_SEF;
     }
     let log_scale_q24 = self.unbuffer_val(4) as i32;
     Ok(RCFrameMetrics { log_scale_q24, fti, show_frame })
@@ -315,11 +399,13 @@ impl RCDeserialize {
     if self.unbuffer_val(4) != TWOPASS_MAGIC as i64 {
       return Err("Magic value mismatch".to_string());
     }
-    if self.unbuffer_val(4) != TWOPASS_VERSION as i64 {
-      return Err("Version number mismatch".to_string());
-    }
-    let mut s =
-      RCSummary { ntus: self.unbuffer_val(4) as i32, ..Default::default() };
+    let nsubtypes = twopass_nsubtypes(self.unbuffer_val(4))
+      .ok_or_else(|| "Version number mismatch".to_string())?;
+    let mut s = RCSummary {
+      ntus: self.unbuffer_val(4) as i32,
+      file_nsubtypes: nsubtypes,
+      ..Default::default()
+    };
 
     // Make sure the file claims to have at least one TU.
     // Otherwise we probably got the placeholder data from an aborted
@@ -328,7 +414,8 @@ impl RCDeserialize {
       return Err("No TUs found in first pass summary".to_string());
     }
     let mut total: i32 = 0;
-    for nframes in s.nframes.iter_mut() {
+    // The frame counts of the stored sub-types, then of the SEF frames.
+    for fti in (0..nsubtypes).chain(std::iter::once(FRAME_SUBTYPE_SEF)) {
       let n = self.unbuffer_val(4) as i32;
       if n < 0 {
         return Err("Got negative frame count".to_string());
@@ -337,7 +424,7 @@ impl RCDeserialize {
         .checked_add(n)
         .ok_or_else(|| "Frame count too large".to_string())?;
 
-      *nframes = n;
+      s.nframes[fti] = n;
     }
 
     // We can't have more TUs than frames.
@@ -347,11 +434,17 @@ impl RCDeserialize {
 
     s.total = total;
 
-    for exp in s.exp.iter_mut() {
+    for exp in s.exp[..nsubtypes].iter_mut() {
       *exp = self.unbuffer_val(1) as u8;
     }
+    // Sub-types the file does not track use the exponent of the deepest one
+    //  it does.
+    let last_exp = s.exp[nsubtypes - 1];
+    for exp in s.exp[nsubtypes..].iter_mut() {
+      *exp = last_exp;
+    }
 
-    for scale_sum in s.scale_sum.iter_mut() {
+    for scale_sum in s.scale_sum[..nsubtypes].iter_mut() {
       *scale_sum = self.unbuffer_val(8);
       if *scale_sum < 0 {
         return Err("Got negative scale sum".to_string());
@@ -461,6 +554,11 @@ pub struct RCState {
   frame_metrics_head: usize,
   // Data deserialization
   des: RCDeserialize,
+  // The quantizer offset of each frame sub-type, Q57.
+  dqp: [i64; FRAME_NSUBTYPES],
+  // The number of frame sub-types written to the 2-pass stats.
+  // This selects the stats file version.
+  twopass_nsubtypes: usize,
   // The TU count encoded so far.
   ntus: i32,
   // The TU count for the whole file.
@@ -585,7 +683,7 @@ impl RCState {
     frame_width: i32, frame_height: i32, framerate_num: i64,
     framerate_den: i64, target_bitrate: i32, maybe_ac_qi_max: Option<u8>,
     ac_qi_min: u8, max_key_frame_interval: i32,
-    maybe_reservoir_frame_delay: Option<i32>,
+    maybe_reservoir_frame_delay: Option<i32>, deep_pyramids: bool,
   ) -> RCState {
     // The default buffer size is set equal to 1.5x the keyframe interval, or 240
     //  frames; whichever is smaller, with a minimum of 12.
@@ -647,6 +745,10 @@ impl RCState {
       (61u8, blog64(1) - q57(QSCALE))
     };
 
+    // Levels deeper than B1 only occur with deep pyramids, and start from
+    //  the B1 model.
+    let (b2_exp, b2_log_scale) = (b1_exp, b1_log_scale);
+
     // TODO: Add support for "golden" P frames.
     RCState {
       target_bitrate,
@@ -664,13 +766,24 @@ impl RCState {
       reservoir_fullness: reservoir_target,
       reservoir_target,
       reservoir_max,
-      log_scale: [i_log_scale, p_log_scale, b0_log_scale, b1_log_scale],
-      exp: [i_exp, p_exp, b0_exp, b1_exp],
+      log_scale: [
+        i_log_scale,
+        p_log_scale,
+        b0_log_scale,
+        b1_log_scale,
+        b2_log_scale,
+        b2_log_scale,
+        b2_log_scale,
+      ],
+      exp: [i_exp, p_exp, b0_exp, b1_exp, b2_exp, b2_exp, b2_exp],
       scalefilter: [
         IIRBessel2::new(4, q57_to_q24(i_log_scale)),
         IIRBessel2::new(INTER_DELAY_TARGET_MIN, q57_to_q24(p_log_scale)),
         IIRBessel2::new(INTER_DELAY_TARGET_MIN, q57_to_q24(b0_log_scale)),
         IIRBessel2::new(INTER_DELAY_TARGET_MIN, q57_to_q24(b1_log_scale)),
+        IIRBessel2::new(INTER_DELAY_TARGET_MIN, q57_to_q24(b2_log_scale)),
+        IIRBessel2::new(INTER_DELAY_TARGET_MIN, q57_to_q24(b2_log_scale)),
+        IIRBessel2::new(INTER_DELAY_TARGET_MIN, q57_to_q24(b2_log_scale)),
       ],
       // TODO VFR
       nframes: [0; FRAME_NSUBTYPES + 1],
@@ -699,6 +812,26 @@ impl RCState {
       scale_window_nframes: [0; FRAME_NSUBTYPES + 1],
       scale_window_sum: [0; FRAME_NSUBTYPES],
       des: RCDeserialize::default(),
+      dqp: if deep_pyramids { deep_dqp_q57() } else { *DQP_Q57 },
+      twopass_nsubtypes: if deep_pyramids {
+        FRAME_NSUBTYPES
+      } else {
+        TWOPASS_NSUBTYPES_V1
+      },
+    }
+  }
+
+  // The size of the 2-pass summary this encoder writes.
+  pub(crate) const fn summary_size(&self) -> usize {
+    twopass_header_sz(self.twopass_nsubtypes)
+  }
+
+  // The 2-pass stats file version this encoder writes.
+  const fn twopass_version(&self) -> i32 {
+    if self.twopass_nsubtypes == TWOPASS_NSUBTYPES_V1 {
+      TWOPASS_VERSION_V1
+    } else {
+      TWOPASS_VERSION_V2
     }
   }
 
@@ -708,7 +841,7 @@ impl RCState {
     // Adjust the quantizer for the frame type, result is Q57:
     let log_q = ((self.pass1_log_base_q + (1i64 << 11)) >> 12)
       * (MQP_Q12[fti] as i64)
-      + DQP_Q57[fti];
+      + self.dqp[fti];
     QuantizerParameters::new_from_log_q(
       self.pass1_log_base_q,
       log_q,
@@ -732,7 +865,7 @@ impl RCState {
       let bit_depth = ctx.config.bit_depth;
       let chroma_sampling = ctx.config.chroma_sampling;
       let (log_base_q, log_q) =
-        Self::calc_flat_quantizer(ctx.config.quantizer as u8, bit_depth, fti);
+        self.calc_flat_quantizer(ctx.config.quantizer as u8, bit_depth, fti);
       QuantizerParameters::new_from_log_q(
         log_base_q,
         log_q,
@@ -927,7 +1060,7 @@ impl RCState {
           // Modulate base quantizer by frame type.
           let log_q = ((log_base_q + (1i64 << 11)) >> 12)
             * (MQP_Q12[ftj] as i64)
-            + DQP_Q57[ftj];
+            + self.dqp[ftj];
           // All the fields here are Q57 except for the exponent, which is
           //  Q6.
           bits += (nframes[ftj] as i64)
@@ -961,7 +1094,7 @@ impl RCState {
       // Modulate base quantizer by frame type.
       let mut log_q = ((log_base_q + (1i64 << 11)) >> 12)
         * (MQP_Q12[fti] as i64)
-        + DQP_Q57[fti];
+        + self.dqp[fti];
       // The above allocation looks only at the total rate we'll accumulate
       //  in the next reservoir_frame_delay frames.
       // However, we could overflow the bit reservoir on the very next
@@ -1022,13 +1155,13 @@ impl RCState {
 
       if let Some(qi_max) = self.maybe_ac_qi_max {
         let (max_log_base_q, max_log_q) =
-          Self::calc_flat_quantizer(qi_max, ctx.config.bit_depth, fti);
+          self.calc_flat_quantizer(qi_max, ctx.config.bit_depth, fti);
         log_base_q = cmp::min(log_base_q, max_log_base_q);
         log_q = cmp::min(log_q, max_log_q);
       }
       if self.ac_qi_min > 0 {
         let (min_log_base_q, min_log_q) =
-          Self::calc_flat_quantizer(self.ac_qi_min, ctx.config.bit_depth, fti);
+          self.calc_flat_quantizer(self.ac_qi_min, ctx.config.bit_depth, fti);
         log_base_q = cmp::max(log_base_q, min_log_base_q);
         log_q = cmp::max(log_q, min_log_q);
       }
@@ -1046,7 +1179,7 @@ impl RCState {
   // Computes a quantizer directly from the frame type and base quantizer index,
   // without consideration for rate control.
   fn calc_flat_quantizer(
-    base_qi: u8, bit_depth: usize, fti: usize,
+    &self, base_qi: u8, bit_depth: usize, fti: usize,
   ) -> (i64, i64) {
     // TODO: Rename "quantizer" something that indicates it is a quantizer
     //  index, and move it somewhere more sensible (or choose a better way to
@@ -1065,7 +1198,7 @@ impl RCState {
     let log_base_q = (log_ac_q + log_dc_q + 1) >> 1;
     // Adjust the quantizer for the frame type, result is Q57:
     let log_q = ((log_base_q + (1i64 << 11)) >> 12) * (MQP_Q12[fti] as i64)
-      + DQP_Q57[fti];
+      + self.dqp[fti];
     (log_base_q, log_q)
   }
 
@@ -1283,10 +1416,11 @@ impl RCState {
   fn emit_placeholder_summary(&mut self) -> &[u8] {
     // Fill in dummy summary values.
     let mut cur_pos = 0;
+    let summary_size = self.summary_size();
     cur_pos = self.buffer_val(TWOPASS_MAGIC as i64, 4, cur_pos);
-    cur_pos = self.buffer_val(TWOPASS_VERSION as i64, 4, cur_pos);
-    cur_pos = self.buffer_val(0, TWOPASS_HEADER_SZ - 8, cur_pos);
-    debug_assert!(cur_pos == TWOPASS_HEADER_SZ);
+    cur_pos = self.buffer_val(self.twopass_version() as i64, 4, cur_pos);
+    cur_pos = self.buffer_val(0, summary_size - 8, cur_pos);
+    debug_assert!(cur_pos == summary_size);
     self.pass1_data_retrieved = true;
     &self.pass1_buffer[..cur_pos]
   }
@@ -1306,9 +1440,15 @@ impl RCState {
     if self.nencoded_frames + self.nsef_frames >= i32::MAX as i64 {
       None?
     }
+    // Show Existing Frame frames are coded as the number of sub-types.
+    let file_fti = if fti == FRAME_SUBTYPE_SEF {
+      self.twopass_nsubtypes
+    } else {
+      debug_assert!(fti < self.twopass_nsubtypes);
+      fti
+    };
     cur_pos = self.buffer_val(
-      ((self.prev_metrics.show_frame as i64) << 31)
-        | self.prev_metrics.fti as i64,
+      ((self.prev_metrics.show_frame as i64) << 31) | file_fti as i64,
       4,
       cur_pos,
     );
@@ -1322,19 +1462,20 @@ impl RCState {
   // Summary of the whole encoding process.
   pub(crate) fn emit_summary(&mut self) -> &[u8] {
     let mut cur_pos = 0;
+    let nsubtypes = self.twopass_nsubtypes;
     cur_pos = self.buffer_val(TWOPASS_MAGIC as i64, 4, cur_pos);
-    cur_pos = self.buffer_val(TWOPASS_VERSION as i64, 4, cur_pos);
+    cur_pos = self.buffer_val(self.twopass_version() as i64, 4, cur_pos);
     cur_pos = self.buffer_val(self.ntus as i64, 4, cur_pos);
-    for fti in 0..=FRAME_NSUBTYPES {
+    for fti in (0..nsubtypes).chain(std::iter::once(FRAME_SUBTYPE_SEF)) {
       cur_pos = self.buffer_val(self.nframes[fti] as i64, 4, cur_pos);
     }
-    for fti in 0..FRAME_NSUBTYPES {
+    for fti in 0..nsubtypes {
       cur_pos = self.buffer_val(self.exp[fti] as i64, 1, cur_pos);
     }
-    for fti in 0..FRAME_NSUBTYPES {
+    for fti in 0..nsubtypes {
       cur_pos = self.buffer_val(self.scale_sum[fti], 8, cur_pos);
     }
-    debug_assert!(cur_pos == TWOPASS_HEADER_SZ);
+    debug_assert!(cur_pos == self.summary_size());
     self.pass1_summary_retrieved = true;
     &self.pass1_buffer[..cur_pos]
   }
@@ -1401,6 +1542,9 @@ impl RCState {
       self.reservoir_frame_delay = self.reservoir_frame_delay.min(s.ntus);
     }
     self.exp = s.exp;
+    if s.file_nsubtypes != 0 {
+      self.des.file_nsubtypes = s.file_nsubtypes;
+    }
   }
 
   // Parse the rate control summary
@@ -1408,8 +1552,14 @@ impl RCState {
   // It returns the amount of data consumed in the process or
   // an empty error on parsing failure.
   fn twopass_parse_summary(&mut self, buf: &[u8]) -> Result<usize, String> {
-    let consumed = self.des.buffer_fill(buf, 0, TWOPASS_HEADER_SZ);
-    if self.des.pass2_buffer_fill >= TWOPASS_HEADER_SZ {
+    // Read the magic and version first: the version gives the summary size.
+    let mut consumed = self.des.buffer_fill(buf, 0, 8);
+    if self.des.pass2_buffer_fill < 8 {
+      return Ok(consumed);
+    }
+    let summary_size = self.des.buffered_header_sz();
+    consumed = self.des.buffer_fill(buf, consumed, summary_size);
+    if self.des.pass2_buffer_fill >= summary_size {
       self.des.pass2_buffer_pos = 0;
 
       let s = self.des.parse_summary()?;
@@ -1440,7 +1590,10 @@ impl RCState {
       1
     };
 
-    TWOPASS_HEADER_SZ + frames_needed * TWOPASS_PACKET_SZ
+    // The summary of a different version than the one we write is accepted
+    //  too; any extra or missing bytes are accounted for as they are
+    //  consumed.
+    self.summary_size() + frames_needed * TWOPASS_PACKET_SZ
   }
 
   // Return the number of frame data packets to be parsed before

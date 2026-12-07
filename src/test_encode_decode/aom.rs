@@ -83,6 +83,8 @@ impl<T: Pixel> TestDecoder<T> for AomDecoder<T> {
       }
 
       if ret == 0 {
+        // The iterator walks the frames output by this call only.
+        self.iter = ptr::null_mut();
         loop {
           debug!("Retrieving frame");
           let img = aom_codec_get_frame(&mut self.dec, &mut self.iter);

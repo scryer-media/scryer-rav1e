@@ -17,6 +17,8 @@ pub mod color;
 pub mod config;
 /// Encoder Context
 pub mod context;
+/// Deep hierarchical group planning
+pub(crate) mod deep;
 /// Internal implementation
 pub(crate) mod internal;
 /// Lookahead-specific methods
