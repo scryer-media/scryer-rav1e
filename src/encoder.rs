@@ -1171,11 +1171,10 @@ impl<T: Pixel> FrameInvariants<T> {
     fi.frame_to_show_map_idx = frame.frame_to_show_map_idx;
     fi.refresh_frame_flags = frame.refresh_frame_flags;
     fi.ref_frames = frame.ref_frames;
-    // LAST3 is the frame chosen to provide the probability estimates.
     fi.primary_ref_frame = if fi.error_resilient {
       PRIMARY_REF_NONE
     } else {
-      LAST3_FRAME.to_index() as u32
+      frame.primary_ref_frame
     };
     fi.set_ref_frame_sign_bias();
     fi.reference_mode = if frame.reference_select {

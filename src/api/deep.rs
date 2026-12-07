@@ -22,7 +22,6 @@
 //!  room a keyframe or the end of the stream leaves.
 
 use crate::frame::Frame;
-use crate::partition::RefType::*;
 use crate::partition::{INTER_REFS_PER_FRAME, REF_FRAMES};
 use crate::util::{CastFromPrimitive, Pixel};
 use std::collections::{BTreeMap, VecDeque};
@@ -132,10 +131,14 @@ pub(crate) struct DeepFrame {
   pub(crate) idx_in_group_output: u64,
   pub(crate) show_frame: bool,
   pub(crate) show_existing_frame: bool,
+  /// The slot the frame is stored in, or 0 for a frame no later frame
+  ///  references.
   pub(crate) refresh_frame_flags: u32,
   /// The slot holding the frame (the one shown, for Show Existing Frame).
   pub(crate) frame_to_show_map_idx: u32,
   pub(crate) ref_frames: [u8; INTER_REFS_PER_FRAME],
+  /// The reference type whose saved state seeds the entropy coder.
+  pub(crate) primary_ref_frame: u32,
   /// Whether compound prediction from a past and a future frame is allowed.
   pub(crate) reference_select: bool,
   pub(crate) me_range_scale: u8,
@@ -156,9 +159,6 @@ pub(crate) struct DeepState {
   coded: u64,
   /// The input frame number of the latest anchor or keyframe.
   pub(crate) base: u64,
-  /// The input frame number of the anchor before `base`, if it is in the
-  ///  same keyframe group.
-  prev_base: Option<u64>,
   /// The input frame number of the current keyframe.
   pub(crate) gop_start: u64,
   /// Whether the first keyframe was planned.
@@ -177,7 +177,6 @@ impl DeepState {
       slots: [None; REF_FRAMES],
       coded: 0,
       base: 0,
-      prev_base: None,
       gop_start: 0,
       started: false,
       pending: VecDeque::new(),
@@ -193,7 +192,6 @@ impl DeepState {
     let slot = Slot { input_frameno, level: 0, coded: self.coded };
     self.slots = [Some(slot); REF_FRAMES];
     self.base = input_frameno;
-    self.prev_base = None;
     self.gop_start = input_frameno;
     self.started = true;
     // Motion across a keyframe is never used.
@@ -213,24 +211,38 @@ impl DeepState {
   /// Picks the slot a new frame is stored in.
   /// Slots holding a frame in `needed` keep it, unless another slot holds the
   ///  same frame. Otherwise empty slots are used first, then duplicate
-  ///  copies, then the oldest frames, and the `soft` frame last.
-  fn choose_slot(&self, needed: &[u64], soft: u64) -> usize {
-    let mut best: Option<((u8, u64), usize)> = None;
+  ///  copies, then the frame farthest from the frames still to be coded
+  ///  (`upcoming`), so the pictures later frames list as references stay.
+  /// Level-0 frames (keyframes and anchors) count as half as far, since
+  ///  their quality makes them useful from further away. Ties evict the
+  ///  deeper level, then the older frame.
+  fn choose_slot(&self, needed: &[u64], upcoming: &[u64]) -> usize {
+    type Key = (u8, std::cmp::Reverse<u64>, std::cmp::Reverse<u64>, u64);
+    let mut best: Option<(Key, usize)> = None;
     for (i, slot) in self.slots.iter().enumerate() {
       let key = match slot {
-        None => (0, 0),
+        None => (0, std::cmp::Reverse(0), std::cmp::Reverse(0), 0),
         Some(s) => {
           let duplicate = self.slots.iter().enumerate().any(|(j, o)| {
             j != i && o.map(|o| o.input_frameno) == Some(s.input_frameno)
           });
           if duplicate {
-            (1, s.coded)
+            (1, std::cmp::Reverse(0), std::cmp::Reverse(0), s.coded)
           } else if needed.contains(&s.input_frameno) {
             continue;
-          } else if s.input_frameno == soft {
-            (3, s.coded)
           } else {
-            (2, s.coded)
+            let distance = upcoming
+              .iter()
+              .map(|&u| u.abs_diff(s.input_frameno))
+              .min()
+              .unwrap_or(0);
+            let distance = if s.level == 0 { distance / 2 } else { distance };
+            (
+              2,
+              std::cmp::Reverse(distance),
+              std::cmp::Reverse(s.level),
+              s.coded,
+            )
           }
         }
       };
@@ -241,34 +253,111 @@ impl DeepState {
     best.expect("a group never needs more than 7 reference slots").1
   }
 
-  /// Picks the slot whose frame provides the initial entropy coding state
-  ///  (LAST3, used as the primary reference frame): the closest level,
-  ///  then the most recently coded frame.
-  /// The future reference is excluded, so the slots searched by motion
-  ///  estimation are first referenced by the reference types searched by
-  ///  RDO.
-  fn cdf_source(
-    &self, input_frameno: u64, level: u64, future: Option<u64>,
-    fallback: usize,
-  ) -> usize {
-    let mut best: Option<((u64, std::cmp::Reverse<u64>), usize)> = None;
+  /// Builds the reference lists of the frame `input_frameno` at `level`,
+  ///  whose nearest lower-level neighbours are `past` and `future`.
+  ///
+  /// Every distinct picture the slots hold within [`MAX_REF_DISTANCE`] is a
+  ///  candidate.
+  /// - LAST is the nearest lower-level past frame; LAST2 and LAST3 are the
+  ///   next past frames, lower levels first, then by distance.
+  /// - GOLDEN is a long-term, high-quality picture: the keyframe if it is
+  ///   held, otherwise the oldest held anchor; failing that, the next past
+  ///   frame.
+  /// - BWDREF, ALTREF2 and ALTREF are the nearest three future frames, from
+  ///   near to far. A frame without a future frame (an anchor) lists further
+  ///   past frames there instead.
+  ///
+  /// Types left without a distinct picture repeat LAST (or BWDREF), which
+  ///  motion estimation and RDO search only once.
+  /// The primary reference frame, whose saved entropy coding state seeds
+  ///  this frame's, is the listed picture of the closest level, then the
+  ///  most recently coded one.
+  fn ref_lists(
+    &self, input_frameno: u64, level: u64, past: u64, future: Option<u64>,
+  ) -> ([u8; INTER_REFS_PER_FRAME], u32) {
+    // Distinct pictures: (input_frameno, slot).
+    let mut pictures: Vec<(Slot, usize)> = Vec::with_capacity(REF_FRAMES);
     for (i, slot) in self.slots.iter().enumerate() {
-      let Some(s) = slot else { continue };
-      if Some(s.input_frameno) == future
+      let Some(s) = *slot else { continue };
+      if s.input_frameno == input_frameno
         || s.input_frameno.abs_diff(input_frameno) > MAX_REF_DISTANCE
+        || pictures.iter().any(|(p, _)| p.input_frameno == s.input_frameno)
       {
         continue;
       }
-      let key = (s.level.abs_diff(level), std::cmp::Reverse(s.coded));
-      if best.map_or(true, |(k, _)| key < k) {
-        best = Some((key, i));
-      }
+      pictures.push((s, i));
     }
-    best.map_or(fallback, |(_, i)| i)
+    let slot_of = |f: u64| {
+      pictures
+        .iter()
+        .find(|(p, _)| p.input_frameno == f)
+        .map(|&(_, i)| i)
+        .expect("nearest references are kept")
+    };
+
+    let mut pasts: Vec<(Slot, usize)> = pictures
+      .iter()
+      .copied()
+      .filter(|(p, _)| {
+        p.input_frameno < input_frameno && p.input_frameno != past
+      })
+      .collect();
+    pasts.sort_by_key(|(p, _)| {
+      (p.level >= level, input_frameno - p.input_frameno)
+    });
+    let golden = pasts
+      .iter()
+      .position(|(p, _)| p.input_frameno == self.gop_start)
+      .or_else(|| {
+        pasts
+          .iter()
+          .enumerate()
+          .filter(|(_, (p, _))| p.level == 0)
+          .min_by_key(|(_, (p, _))| p.input_frameno)
+          .map(|(i, _)| i)
+      })
+      .map(|i| pasts.remove(i).1);
+    let mut pasts = pasts.into_iter().map(|(_, i)| i);
+    let last = slot_of(past);
+    let last2 = pasts.next().unwrap_or(last);
+    let last3 = pasts.next().unwrap_or(last);
+    let golden = golden.or_else(|| pasts.next()).unwrap_or(last);
+
+    let [bwd, alt2, alt] = if let Some(future) = future {
+      let mut futures: Vec<(u64, usize)> = pictures
+        .iter()
+        .filter(|(p, _)| p.input_frameno > input_frameno)
+        .map(|&(p, i)| (p.input_frameno, i))
+        .collect();
+      futures.sort_unstable();
+      debug_assert_eq!(futures.first().map(|f| f.0), Some(future));
+      let f = |n: usize| futures.get(n).map(|f| f.1);
+      let bwd = slot_of(future);
+      [bwd, f(1).unwrap_or(bwd), f(2).or(f(1)).unwrap_or(bwd)]
+    } else {
+      [
+        pasts.next().unwrap_or(last),
+        pasts.next().unwrap_or(last),
+        pasts.next().unwrap_or(last),
+      ]
+    };
+
+    let ref_frames =
+      [last, last2, last3, golden, bwd, alt2, alt].map(|slot| slot as u8);
+    let primary = (0..INTER_REFS_PER_FRAME)
+      .min_by_key(|&t| {
+        let s = self.slots[ref_frames[t] as usize].unwrap();
+        (s.level.abs_diff(level), std::cmp::Reverse(s.coded))
+      })
+      .unwrap();
+    (ref_frames, primary as u32)
   }
 
   /// Plans a group of `len` frames after `base`, appending its frames to
   ///  `pending`.
+  ///
+  /// Frames that no later frame references (the leaves of the pyramid) are
+  ///  not stored, which leaves the slots to the pictures that are.
   pub(crate) fn plan(&mut self, len: u64) {
     assert!(self.started);
     let base = self.base;
@@ -289,6 +378,7 @@ impl DeepState {
           refresh_frame_flags: 0,
           frame_to_show_map_idx: slot as u32,
           ref_frames: [slot as u8; INTER_REFS_PER_FRAME],
+          primary_ref_frame: 0,
           reference_select: false,
           me_range_scale: 1,
         });
@@ -297,28 +387,19 @@ impl DeepState {
 
       let past_input = base + gf.past;
       let future_input = gf.future.map(|f| base + f);
-      let past = self.find_slot(past_input).expect("past reference is kept");
-      let mut ref_frames = [past as u8; INTER_REFS_PER_FRAME];
-      if let Some(future_input) = future_input {
-        let future =
-          self.find_slot(future_input).expect("future reference is kept");
-        // Only ALTREF names the future reference. BWDREF and ALTREF2 stay on
-        //  the past reference, so the single-reference search and the
-        //  compound pair see one copy of each frame.
-        ref_frames[ALTREF_FRAME.to_index()] = future as u8;
-      } else if let Some(prev) = self.prev_base.and_then(|p| self.find_slot(p))
-      {
-        // The anchor also references the anchor before its base.
-        ref_frames[LAST2_FRAME.to_index()] = prev as u8;
-      }
-      ref_frames[LAST3_FRAME.to_index()] =
-        self.cdf_source(input_frameno, gf.level, future_input, past) as u8;
+      let (ref_frames, primary_ref_frame) =
+        self.ref_lists(input_frameno, gf.level, past_input, future_input);
 
       // Frames that later frames of this group reference or show, and the
       //  anchor, which the next group's anchor references.
-      let mut needed = Vec::with_capacity(2 * group.len());
+      let later = &group[idx + 1..];
+      let mut needed = Vec::with_capacity(2 * later.len() + 1);
       needed.push(anchor);
-      for later in &group[idx + 1..] {
+      // Positions still to be coded, including the next group's anchor
+      //  (assumed as far as this one).
+      let mut upcoming = Vec::with_capacity(later.len() + 1);
+      upcoming.push(anchor + len);
+      for later in later {
         if later.show_existing_frame {
           needed.push(base + later.offset);
         } else {
@@ -326,12 +407,24 @@ impl DeepState {
           if let Some(f) = later.future {
             needed.push(base + f);
           }
+          upcoming.push(base + later.offset);
         }
       }
-      let slot = self.choose_slot(&needed, base);
-      self.coded += 1;
-      self.slots[slot] =
-        Some(Slot { input_frameno, level: gf.level, coded: self.coded });
+      let referenced = input_frameno == anchor
+        || later.iter().any(|l| {
+          !l.show_existing_frame
+            && (l.past == gf.offset || l.future == Some(gf.offset))
+        });
+      let refresh_frame_flags = if referenced {
+        let slot = self.choose_slot(&needed, &upcoming);
+        self.coded += 1;
+        self.slots[slot] =
+          Some(Slot { input_frameno, level: gf.level, coded: self.coded });
+        1 << slot
+      } else {
+        debug_assert!(gf.show_frame);
+        0
+      };
 
       let nearest = future_input.map_or(input_frameno - past_input, |f| {
         (input_frameno - past_input).min(f - input_frameno)
@@ -342,14 +435,14 @@ impl DeepState {
         idx_in_group_output: idx as u64,
         show_frame: gf.show_frame,
         show_existing_frame: false,
-        refresh_frame_flags: 1 << slot,
-        frame_to_show_map_idx: slot as u32,
+        refresh_frame_flags,
+        frame_to_show_map_idx: refresh_frame_flags.trailing_zeros() % 8,
         ref_frames,
+        primary_ref_frame,
         reference_select: future_input.is_some(),
         me_range_scale: nearest.clamp(1, ME_RANGE_SCALE_MAX) as u8,
       });
     }
-    self.prev_base = Some(base);
     self.base = anchor;
     self.last_group_len = len;
     self.stats = self.stats.split_off(&anchor);

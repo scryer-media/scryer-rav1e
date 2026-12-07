@@ -123,19 +123,24 @@ const DQP_Q57: &[i64; FRAME_NSUBTYPES] = &[
   (5.0 * DQP_STEP * (1i64 << 57) as f64) as i64,
 ];
 
-// Per-sub-type quantizer offsets for deep pyramids, in units of DQP_STEP:
-//  the keyframe, then levels 0 to 5.
-// A level-0 frame anchors a group of up to 32 frames and is referenced
-//  (directly or indirectly) by all of them, so it gets a slightly finer
-//  quantizer than a P-frame of the 4-frame pyramid.
-// Level 1 sits one step above level 0, and every deeper level shares one
-//  offset, so the leaves of a 32-frame group are no coarser than those of an
-//  8-frame group and a deep group never starves its many leaves.
-const DEEP_DQP_STEPS: [f64; FRAME_NSUBTYPES] =
-  [-1.0, -0.5, 0.5, 1.25, 1.25, 1.25, 1.25];
+// The quantizer of each deep sub-type, as a ratio to the quantizer of the
+//  leaves: the keyframe, then pyramid levels 0 to 5.
+// These are libaom's fixed quantizer offsets for five-level hierarchies, as
+//  SVT-AV1 applies them per temporal layer in its constant quantizer mode:
+//  each level halves the distance to the leaf quantizer, as libaom does for
+//  internal ARFs, and leaves no frame references use the leaf quantizer.
+// The temporal RDO lookahead further lowers the quantizer of each frame by
+//  the importance of its blocks to later frames (see `new_from_log_q`), the
+//  counterpart of the boost those encoders derive from TPL.
+const DEEP_Q_RATIO: [f64; FRAME_NSUBTYPES] =
+  [0.24, 0.40, 0.70, 0.85, 0.92, 0.96, 1.0];
 
+// Per-sub-type quantizer offsets for deep pyramids, Q57.
+// The leaves use the offset of the deepest level of the 4-frame pyramid
+//  (FRAME_SUBTYPE_B1).
 fn deep_dqp_q57() -> [i64; FRAME_NSUBTYPES] {
-  DEEP_DQP_STEPS.map(|steps| (steps * DQP_STEP * (1i64 << 57) as f64) as i64)
+  let leaf = 2.0 * DQP_STEP;
+  DEEP_Q_RATIO.map(|r| ((leaf + r.log2()) * (1i64 << 57) as f64) as i64)
 }
 
 // For 8-bit-depth inter frames, log_q_y is derived from log_target_q with a
@@ -745,9 +750,25 @@ impl RCState {
       (61u8, blog64(1) - q57(QSCALE))
     };
 
-    // Levels deeper than B1 only occur with deep pyramids, and start from
-    //  the B1 model.
-    let (b2_exp, b2_log_scale) = (b1_exp, b1_log_scale);
+    // Each sub-type starts from the model of the default sub-type whose
+    //  frames are as far from their nearest reference: P for 4 frames or
+    //  more, B0 for 2 and B1 for 1.
+    // The default pyramid uses I, P, B0 and B1; in deep groups level l is
+    //  2^(5 - l) frames from its nearest reference, so levels 0 to 3 start
+    //  from P, level 4 from B0 and level 5 from B1.
+    let (i, p, b0, b1) = (
+      (i_exp, i_log_scale),
+      (p_exp, p_log_scale),
+      (b0_exp, b0_log_scale),
+      (b1_exp, b1_log_scale),
+    );
+    let models = if deep_pyramids {
+      [i, p, p, p, p, b0, b1]
+    } else {
+      [i, p, b0, b1, b1, b1, b1]
+    };
+    let exp = models.map(|m| m.0);
+    let log_scale = models.map(|m| m.1);
 
     // TODO: Add support for "golden" P frames.
     RCState {
@@ -766,25 +787,13 @@ impl RCState {
       reservoir_fullness: reservoir_target,
       reservoir_target,
       reservoir_max,
-      log_scale: [
-        i_log_scale,
-        p_log_scale,
-        b0_log_scale,
-        b1_log_scale,
-        b2_log_scale,
-        b2_log_scale,
-        b2_log_scale,
-      ],
-      exp: [i_exp, p_exp, b0_exp, b1_exp, b2_exp, b2_exp, b2_exp],
-      scalefilter: [
-        IIRBessel2::new(4, q57_to_q24(i_log_scale)),
-        IIRBessel2::new(INTER_DELAY_TARGET_MIN, q57_to_q24(p_log_scale)),
-        IIRBessel2::new(INTER_DELAY_TARGET_MIN, q57_to_q24(b0_log_scale)),
-        IIRBessel2::new(INTER_DELAY_TARGET_MIN, q57_to_q24(b1_log_scale)),
-        IIRBessel2::new(INTER_DELAY_TARGET_MIN, q57_to_q24(b2_log_scale)),
-        IIRBessel2::new(INTER_DELAY_TARGET_MIN, q57_to_q24(b2_log_scale)),
-        IIRBessel2::new(INTER_DELAY_TARGET_MIN, q57_to_q24(b2_log_scale)),
-      ],
+      log_scale,
+      exp,
+      scalefilter: std::array::from_fn(|fti| {
+        let delay =
+          if fti == FRAME_SUBTYPE_I { 4 } else { INTER_DELAY_TARGET_MIN };
+        IIRBessel2::new(delay, q57_to_q24(log_scale[fti]))
+      }),
       // TODO VFR
       nframes: [0; FRAME_NSUBTYPES + 1],
       inter_delay: [INTER_DELAY_TARGET_MIN; FRAME_NSUBTYPES - 1],

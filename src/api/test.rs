@@ -2387,7 +2387,9 @@ mod deep_pyramids {
   use crate::api::deep::{plan_group, DeepState, GroupFrame, MAX_GROUP_LEN};
   use crate::header::ReferenceMode;
   use crate::partition::RefType::*;
-  use crate::partition::{INTER_REFS_PER_FRAME, REF_FRAMES};
+  use crate::partition::{
+    RefType, ALL_INTER_REFS, INTER_REFS_PER_FRAME, REF_FRAMES,
+  };
 
   /// (offset, level, show_existing_frame, show_frame, past, future)
   fn group_tuples(
@@ -2520,21 +2522,36 @@ mod deep_pyramids {
     }
   }
 
-  /// Simulates the reference slots across a sequence of groups and checks
-  ///  every planned frame against them.
-  fn check_planned_groups(lens: &[u64]) {
+  /// The reference pictures of a coded frame, by reference type.
+  #[derive(Debug, PartialEq, Eq)]
+  struct PlannedRefs {
+    input: u64,
+    level: u64,
+    refs: [u64; INTER_REFS_PER_FRAME],
+    primary: u64,
+    stored: bool,
+  }
+
+  /// Simulates the reference slots across a sequence of groups, checks
+  ///  every planned frame against them, and returns the coded frames.
+  fn check_planned_groups(lens: &[u64]) -> Vec<PlannedRefs> {
     let mut state = DeepState::new();
     state.start_gop(0);
-    let mut slots = [Some(0u64); REF_FRAMES];
+    // (input frame number, level) per slot.
+    let mut slots = [Some((0u64, 0u64)); REF_FRAMES];
     let mut displayed = 0;
+    let mut planned = Vec::new();
     for &len in lens {
       let base = state.base;
       state.plan(len);
-      for f in state.pending.drain(..) {
+      let group = plan_group(len);
+      assert_eq!(state.pending.len(), group.len());
+      for (f, gf) in state.pending.drain(..).zip(group) {
+        assert_eq!(f.input_frameno, base + gf.offset);
         if f.show_existing_frame {
           assert_eq!(f.refresh_frame_flags, 0);
           assert_eq!(
-            slots[f.frame_to_show_map_idx as usize],
+            slots[f.frame_to_show_map_idx as usize].map(|s| s.0),
             Some(f.input_frameno)
           );
           assert_eq!(f.input_frameno, displayed + 1);
@@ -2542,52 +2559,75 @@ mod deep_pyramids {
           continue;
         }
         let input = f.input_frameno;
-        assert!(input > base && input <= base + len);
-        let refs: Vec<u64> = f
-          .ref_frames
-          .iter()
-          .map(|&s| slots[s as usize].expect("referenced slot is filled"))
-          .collect();
+        let held: Vec<(u64, u64)> = {
+          let mut h: Vec<_> = slots
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|&(p, _)| p.abs_diff(input) <= 127)
+            .collect();
+          h.sort_unstable();
+          h.dedup();
+          h
+        };
+        let refs = f.ref_frames.map(|s| slots[s as usize].unwrap().0);
         for &r in &refs {
           assert_ne!(r, input);
           assert!(r.abs_diff(input) <= 127, "reference too far");
         }
-        let last = refs[LAST_FRAME.to_index()];
-        assert!(last < input);
-        for r in [LAST2_FRAME, GOLDEN_FRAME, BWDREF_FRAME, ALTREF2_FRAME] {
-          if r != LAST2_FRAME || f.reference_select {
-            assert_eq!(f.ref_frames[r.to_index()], f.ref_frames[0]);
-          }
-        }
-        let alt = refs[ALTREF_FRAME.to_index()];
-        if f.reference_select {
-          assert!(alt > input);
-          assert_ne!(
-            f.ref_frames[LAST3_FRAME.to_index()],
-            f.ref_frames[ALTREF_FRAME.to_index()]
-          );
+        // The nearest lower-level neighbours.
+        assert_eq!(refs[LAST_FRAME.to_index()], base + gf.past);
+        let distinct = |types: &[RefType]| {
+          let mut d: Vec<u64> =
+            types.iter().map(|t| refs[t.to_index()]).collect();
+          d.sort_unstable();
+          d.dedup();
+          d
+        };
+        let npast = held.iter().filter(|&&(p, _)| p < input).count();
+        let nfuture = held.iter().filter(|&&(p, _)| p > input).count();
+        let past_types = [LAST_FRAME, LAST2_FRAME, LAST3_FRAME, GOLDEN_FRAME];
+        let future_types = [BWDREF_FRAME, ALTREF2_FRAME, ALTREF_FRAME];
+        if let Some(future) = gf.future {
+          assert!(f.reference_select);
+          assert_eq!(refs[BWDREF_FRAME.to_index()], base + future);
+          assert!(future_types.iter().all(|t| refs[t.to_index()] > input));
+          assert!(past_types.iter().all(|t| refs[t.to_index()] < input));
+          // As many distinct pictures as the slots hold, nearest first.
+          assert_eq!(distinct(&past_types).len(), npast.min(4));
+          assert_eq!(distinct(&future_types).len(), nfuture.min(3));
+          let futures: Vec<u64> =
+            future_types.iter().map(|t| refs[t.to_index()]).collect();
+          assert!(futures.windows(2).all(|w| w[0] <= w[1]));
         } else {
           // The anchor of a group.
-          assert_eq!(input, base + len);
-          assert_eq!(f.level, 0);
-          assert!(alt < input);
-          assert!(refs[LAST2_FRAME.to_index()] < input);
+          assert!(!f.reference_select);
+          assert_eq!((input, f.level), (base + len, 0));
+          assert_eq!(nfuture, 0);
+          assert_eq!(distinct(&ALL_INTER_REFS).len(), npast.min(7));
         }
-        // Motion estimation keeps at most 3 searched references.
-        let mut searched: Vec<u8> = f
-          .ref_frames
-          .iter()
-          .enumerate()
-          .filter(|&(i, _)| i != LAST3_FRAME.to_index())
-          .map(|(_, &s)| s)
-          .collect();
-        searched.sort_unstable();
-        searched.dedup();
-        assert!(searched.len() <= 2);
-        assert_eq!(f.refresh_frame_flags.count_ones(), 1);
-        let slot = f.refresh_frame_flags.trailing_zeros() as usize;
-        assert_eq!(f.frame_to_show_map_idx as usize, slot);
-        slots[slot] = Some(input);
+        // GOLDEN is the keyframe when it is held and not LAST.
+        if refs[0] != 0 && held.iter().any(|&(p, _)| p == 0) {
+          assert_eq!(refs[GOLDEN_FRAME.to_index()], 0);
+        }
+        // The primary reference is a listed picture of the closest level.
+        let level_of = |p: u64| held.iter().find(|h| h.0 == p).unwrap().1;
+        let primary = refs[f.primary_ref_frame as usize];
+        assert_eq!(
+          level_of(primary).abs_diff(f.level),
+          refs.iter().map(|&r| level_of(r).abs_diff(f.level)).min().unwrap()
+        );
+        let stored = f.refresh_frame_flags != 0;
+        if stored {
+          assert_eq!(f.refresh_frame_flags.count_ones(), 1);
+          let slot = f.refresh_frame_flags.trailing_zeros() as usize;
+          assert_eq!(f.frame_to_show_map_idx as usize, slot);
+          slots[slot] = Some((input, f.level));
+        } else {
+          // Only leaves are not stored.
+          assert!(f.show_frame);
+          assert!(gf.offset % 2 == 1 || len == 1 || gf.level > 0);
+        }
         if f.show_frame {
           assert_eq!(input, displayed + 1);
           displayed += 1;
@@ -2595,9 +2635,17 @@ mod deep_pyramids {
           assert!(input > displayed + 1);
         }
         assert!((1..=8).contains(&f.me_range_scale));
+        planned.push(PlannedRefs {
+          input,
+          level: f.level,
+          refs,
+          primary,
+          stored,
+        });
       }
       assert_eq!(displayed, base + len);
     }
+    planned
   }
 
   #[test]
@@ -2608,6 +2656,29 @@ mod deep_pyramids {
     for len in 1..=MAX_GROUP_LEN {
       check_planned_groups(&[len, 32, len, len, 32]);
     }
+  }
+
+  #[test]
+  fn planned_reference_lists() {
+    // The second of two 32-frame groups, one frame per level: past pictures
+    //  fill LAST..GOLDEN nearest first, future ones BWDREF..ALTREF.
+    let planned = check_planned_groups(&[32, 32]);
+    let refs = |input: u64| {
+      let p = planned.iter().find(|p| p.input == input).unwrap();
+      (p.level, p.refs, p.primary, p.stored)
+    };
+    assert_eq!(refs(64), (0, [32, 30, 28, 26, 24, 22, 20], 32, true));
+    assert_eq!(refs(48), (1, [32, 30, 28, 26, 64, 64, 64], 64, true));
+    assert_eq!(refs(40), (2, [32, 30, 28, 26, 48, 64, 64], 48, true));
+    assert_eq!(refs(36), (3, [32, 24, 30, 28, 40, 48, 64], 28, true));
+    assert_eq!(refs(34), (4, [32, 28, 30, 26, 36, 40, 48], 30, true));
+    assert_eq!(refs(33), (5, [32, 30, 28, 32, 34, 36, 40], 34, false));
+    assert_eq!(refs(37), (5, [36, 34, 30, 32, 38, 40, 48], 38, false));
+    // The keyframe stays GOLDEN while it is held.
+    assert_eq!(refs(22), (4, [20, 16, 12, 18, 24, 32, 32], 18, true));
+    assert_eq!(refs(13).1[GOLDEN_FRAME.to_index()], 0);
+    // Leaves are not stored; each other frame refreshes one slot.
+    assert_eq!(planned.iter().filter(|p| !p.stored).count(), 32);
   }
 
   fn deep_encoder(
@@ -2674,8 +2745,17 @@ mod deep_pyramids {
       let alt =
         slots[fi.ref_frames[ALTREF_FRAME.to_index()] as usize].unwrap();
       assert_eq!(fi.reference_mode == ReferenceMode::SELECT, alt > input);
-      assert_eq!(fi.refresh_frame_flags.count_ones(), 1);
-      slots[fi.refresh_frame_flags.trailing_zeros() as usize] = Some(input);
+      for t in [BWDREF_FRAME, ALTREF2_FRAME] {
+        let r = slots[fi.ref_frames[t.to_index()] as usize].unwrap();
+        assert_eq!(fi.reference_mode == ReferenceMode::SELECT, r > input);
+      }
+      // A leaf no later frame references is not stored.
+      if fi.refresh_frame_flags == 0 {
+        assert!(fi.show_frame);
+      } else {
+        assert_eq!(fi.refresh_frame_flags.count_ones(), 1);
+        slots[fi.refresh_frame_flags.trailing_zeros() as usize] = Some(input);
+      }
       if fi.show_frame {
         assert_eq!(input, displayed);
         displayed += 1;

@@ -1320,8 +1320,9 @@ impl<T: Pixel> ContextInner<T> {
 
         let frame = self.frame_q[&fi.input_frameno].as_ref().unwrap();
 
-        // There can be at most 3 of these.
-        let mut unique_indices = ArrayVec::<_, 3>::new();
+        // There can be at most 3 of these in the default structure, and one
+        //  per reference type in deep groups.
+        let mut unique_indices = ArrayVec::<_, INTER_REFS_PER_FRAME>::new();
 
         for (mv_index, &rec_index) in fi.ref_frames.iter().enumerate() {
           if !unique_indices.iter().any(|&(_, r)| r == rec_index) {

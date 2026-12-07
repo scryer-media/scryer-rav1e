@@ -1126,27 +1126,33 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
 ) -> PartitionParameters {
   let mut best = PartitionParameters::default();
 
-  // we can never have more than 7 reference frame sets
-  let mut ref_frames_set = ArrayVec::<_, 7>::new();
-  // again, max of 7 ref slots
+  // Up to 7 single references (one per distinct slot), then the compound
+  //  pairs of a forward and a backward reference: one pair for the default
+  //  structure, every pair (at most 4 * 3) for deep groups.
+  const MAX_REF_SETS: usize = INTER_REFS_PER_FRAME + 4 * 3;
+  // Single-reference modes: NEARESTMV, NEAR0MV, GLOBALMV, NEAR1MV, NEAR2MV
+  //  and NEWMV; compound modes: RAV1E_INTER_COMPOUND_MODES.
+  const MAX_INTER_MODES: usize = INTER_REFS_PER_FRAME * 6 + 4 * 3 * 8;
+  let mut ref_frames_set = ArrayVec::<_, MAX_REF_SETS>::new();
+  // max of 7 ref slots
   let mut ref_slot_set = ArrayVec::<_, 7>::new();
-  // our implementation never returns more than 3 at the moment
-  let mut mvs_from_me = ArrayVec::<_, 3>::new();
-  let mut fwdref = None;
-  let mut bwdref = None;
+  let mut mvs_from_me = ArrayVec::<_, MAX_REF_SETS>::new();
+  let mut fwdrefs = ArrayVec::<usize, 4>::new();
+  let mut bwdrefs = ArrayVec::<usize, 3>::new();
 
   for i in inter_cfg.allowed_ref_frames().iter().copied() {
-    // Don't search LAST3 since it's used only for probs
-    if i == LAST3_FRAME {
+    // The default structure uses LAST3 only for probs.
+    // Deep groups list a real reference there.
+    if i == LAST3_FRAME && !inter_cfg.deep {
       continue;
     }
 
     if !ref_slot_set.contains(&fi.ref_frames[i.to_index()]) {
-      if fwdref.is_none() && i.is_fwd_ref() {
-        fwdref = Some(ref_frames_set.len());
+      if i.is_fwd_ref() {
+        fwdrefs.push(ref_frames_set.len());
       }
-      if bwdref.is_none() && i.is_bwd_ref() {
-        bwdref = Some(ref_frames_set.len());
+      if i.is_bwd_ref() {
+        bwdrefs.push(ref_frames_set.len());
       }
       ref_frames_set.push([i, NONE_FRAME]);
       let slot_idx = fi.ref_frames[i.to_index()];
@@ -1155,11 +1161,12 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
   }
   assert!(!ref_frames_set.is_empty());
 
-  let mut inter_mode_set = ArrayVec::<(PredictionMode, usize), 20>::new();
-  let mut mvs_set = ArrayVec::<[MotionVector; 2], 20>::new();
-  let mut satds = ArrayVec::<u32, 20>::new();
-  let mut mv_stacks = ArrayVec::<_, 20>::new();
-  let mut mode_contexts = ArrayVec::<_, 7>::new();
+  let mut inter_mode_set =
+    ArrayVec::<(PredictionMode, usize), MAX_INTER_MODES>::new();
+  let mut mvs_set = ArrayVec::<[MotionVector; 2], MAX_INTER_MODES>::new();
+  let mut satds = ArrayVec::<u32, MAX_INTER_MODES>::new();
+  let mut mv_stacks = ArrayVec::<_, MAX_REF_SETS>::new();
+  let mut mode_contexts = ArrayVec::<_, MAX_REF_SETS>::new();
 
   for (i, &ref_frames) in ref_frames_set.iter().enumerate() {
     let mut mv_stack = ArrayVec::<CandidateMV, 9>::new();
@@ -1236,9 +1243,18 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
 
   // To use non single reference modes, block width and height must be greater than 4.
   if fi.reference_mode != ReferenceMode::SINGLE && sz >= 2 {
-    // Adding compound candidate
-    if let Some(r0) = fwdref {
-      if let Some(r1) = bwdref {
+    // Adding compound candidates: the first forward and backward references,
+    //  or every pair of them in deep groups. Only bidirectional pairs are
+    //  supported by the reference syntax writer.
+    let npairs =
+      if inter_cfg.deep { fwdrefs.len() * bwdrefs.len() } else { 1 };
+    let pairs = fwdrefs
+      .iter()
+      .flat_map(|&r0| bwdrefs.iter().map(move |&r1| (r0, r1)))
+      .take(npairs)
+      .collect::<ArrayVec<_, 12>>();
+    for (r0, r1) in pairs {
+      {
         let ref_frames = [ref_frames_set[r0][0], ref_frames_set[r1][0]];
         ref_frames_set.push(ref_frames);
         let mv0 = mvs_from_me[r0][0];
@@ -1356,8 +1372,8 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
     }
   });
 
-  let mut sorted =
-    izip!(inter_mode_set, mvs_set, satds).collect::<ArrayVec<_, 20>>();
+  let mut sorted = izip!(inter_mode_set, mvs_set, satds)
+    .collect::<ArrayVec<_, MAX_INTER_MODES>>();
   if num_modes_rdo != sorted.len() {
     sorted.sort_by_key(|((_mode, _i), _mvs, satd)| *satd);
   }
