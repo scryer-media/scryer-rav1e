@@ -81,6 +81,9 @@ pub struct EncoderConfig {
   ///
   /// In this mode the frame reordering is disabled.
   pub low_latency: bool,
+  /// Enable temporal motion-vector projection and block skip mode.
+  #[serde(default)]
+  pub temporal_mv: bool,
   /// The base quantizer to use.
   pub quantizer: usize,
   /// The minimum allowed base quantizer to use in bitrate mode.
@@ -163,6 +166,7 @@ impl EncoderConfig {
       min_quantizer: 0,
       reservoir_frame_delay: None,
       low_latency: false,
+      temporal_mv: false,
       quantizer: 100,
       bitrate: 0,
       tune: Tune::default(),

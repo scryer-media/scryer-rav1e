@@ -256,6 +256,13 @@ impl TileBlocksMut<'_> {
   }
 
   #[inline(always)]
+  pub(crate) fn set_skip_mode(
+    &mut self, bo: TileBlockOffset, bsize: BlockSize, active: bool,
+  ) {
+    self.for_each(bo, bsize, |block| block.skip_mode = active);
+  }
+
+  #[inline(always)]
   pub fn set_segmentation_idx(
     &mut self, bo: TileBlockOffset, bsize: BlockSize, idx: u8,
   ) {

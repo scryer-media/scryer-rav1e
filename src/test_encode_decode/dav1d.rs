@@ -33,7 +33,9 @@ impl<T: Pixel> TestDecoder<T> for Dav1dDecoder<T> {
       dav1d_default_settings(settings.as_mut_ptr());
 
       // Was initialized by dav1d_default_settings().
-      let settings = settings.assume_init();
+      let mut settings = settings.assume_init();
+      settings.n_threads = 1;
+      settings.max_frame_delay = 1;
 
       let mut dec: Dav1dDecoder<T> =
         Dav1dDecoder { dec: ptr::null_mut(), pixel: PhantomData };
@@ -142,8 +144,8 @@ fn compare_pic<T: Pixel>(
   use crate::frame::Plane;
 
   let cmp_plane = |data, stride, frame_plane: &Plane<T>, pli| {
-    let w = width >> frame_plane.cfg.xdec;
-    let h = height >> frame_plane.cfg.ydec;
+    let w = width.div_ceil(1 << frame_plane.cfg.xdec);
+    let h = height.div_ceil(1 << frame_plane.cfg.ydec);
     let rec_stride = frame_plane.cfg.stride;
 
     if bit_depth > 8 {

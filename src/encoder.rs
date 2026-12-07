@@ -85,6 +85,9 @@ pub struct ReferenceFrame<T: Pixel> {
   pub input_qres: Arc<Plane<T>>,
   pub cdfs: CDFContext,
   pub frame_me_stats: RefMEStats,
+  pub(crate) saved_field: Option<Arc<crate::temporal_mv::SavedField>>,
+  #[cfg(test)]
+  pub(crate) temporal_counts: [usize; 3],
   pub output_frameno: u64,
   pub segmentation: SegmentationState,
 }
@@ -307,7 +310,7 @@ impl Sequence {
       enable_dual_filter: false,
       enable_order_hint: !config.still_picture,
       enable_jnt_comp: false,
-      enable_ref_frame_mvs: false,
+      enable_ref_frame_mvs: config.temporal_mv && !config.still_picture,
       enable_warped_motion: false,
       enable_superres: false,
       enable_cdef: config.speed_settings.cdef && enable_restoration_filters,
@@ -337,69 +340,6 @@ impl Sequence {
     (diff & (m - 1)) - (diff & m)
   }
 
-  pub fn get_skip_mode_allowed<T: Pixel>(
-    &self, fi: &FrameInvariants<T>, inter_cfg: &InterConfig,
-    reference_select: bool,
-  ) -> bool {
-    if fi.intra_only || !reference_select || !self.enable_order_hint {
-      return false;
-    }
-
-    let mut forward_idx: isize = -1;
-    let mut backward_idx: isize = -1;
-    let mut forward_hint = 0;
-    let mut backward_hint = 0;
-
-    for i in inter_cfg.allowed_ref_frames().iter().map(|rf| rf.to_index()) {
-      if let Some(ref rec) = fi.rec_buffer.frames[fi.ref_frames[i] as usize] {
-        let ref_hint = rec.order_hint;
-
-        if self.get_relative_dist(ref_hint, fi.order_hint) < 0 {
-          if forward_idx < 0
-            || self.get_relative_dist(ref_hint, forward_hint) > 0
-          {
-            forward_idx = i as isize;
-            forward_hint = ref_hint;
-          }
-        } else if self.get_relative_dist(ref_hint, fi.order_hint) > 0
-          && (backward_idx < 0
-            || self.get_relative_dist(ref_hint, backward_hint) > 0)
-        {
-          backward_idx = i as isize;
-          backward_hint = ref_hint;
-        }
-      }
-    }
-
-    if forward_idx < 0 {
-      false
-    } else if backward_idx >= 0 {
-      // set skip_mode_frame
-      true
-    } else {
-      let mut second_forward_idx: isize = -1;
-      let mut second_forward_hint = 0;
-
-      for i in inter_cfg.allowed_ref_frames().iter().map(|rf| rf.to_index()) {
-        if let Some(ref rec) = fi.rec_buffer.frames[fi.ref_frames[i] as usize]
-        {
-          let ref_hint = rec.order_hint;
-
-          if self.get_relative_dist(ref_hint, forward_hint) < 0
-            && (second_forward_idx < 0
-              || self.get_relative_dist(ref_hint, second_forward_hint) > 0)
-          {
-            second_forward_idx = i as isize;
-            second_forward_hint = ref_hint;
-          }
-        }
-      }
-
-      // TODO: Set skip_mode_frame, when second_forward_idx is not less than 0.
-      second_forward_idx >= 0
-    }
-  }
-
   #[inline(always)]
   const fn sb_size_log2(use_128x128_superblock: bool) -> usize {
     6 + (use_128x128_superblock as usize)
@@ -422,6 +362,7 @@ pub struct FrameState<T: Pixel> {
   // Because we only reference these within a tile context,
   // these are stored per-tile for easier access.
   pub frame_me_stats: RefMEStats,
+  pub(crate) saved_field: Option<Arc<crate::temporal_mv::SavedField>>,
   pub enc_stats: EncoderStats,
 }
 
@@ -464,6 +405,7 @@ impl<T: Pixel> FrameState<T> {
       restoration: rs,
       frame_me_stats: me_stats,
       enc_stats: Default::default(),
+      saved_field: Default::default(),
     }
   }
 
@@ -508,6 +450,7 @@ impl<T: Pixel> FrameState<T> {
         FrameMEStats::new_arc_array(fi.w_in_b, fi.h_in_b)
       },
       enc_stats: Default::default(),
+      saved_field: Default::default(),
     }
   }
 
@@ -576,6 +519,18 @@ pub struct SegmentationState {
 }
 
 impl SegmentationState {
+  // libaom: write_skip_mode checks block dimensions and preskip segment features.
+  pub(crate) fn permits_skip_mode(
+    &self, segment: u8, bsize: BlockSize,
+  ) -> bool {
+    let features = &self.features[segment as usize];
+    bsize.width_mi().min(bsize.height_mi()) >= 2
+      && (!self.enabled
+        || !(features[SegLvl::SEG_LVL_SKIP as usize]
+          || features[SegLvl::SEG_LVL_REF_FRAME as usize]
+          || features[SegLvl::SEG_LVL_GLOBALMV as usize]))
+  }
+
   #[profiling::function]
   pub fn update_threshold(&mut self, base_q_idx: u8, bd: usize) {
     let base_ac_q = ac_q(base_q_idx, 0, bd).get() as u64;
@@ -652,6 +607,8 @@ pub struct FrameInvariants<T: Pixel> {
   // after it is decoded.
   pub allow_intrabc: bool,
   pub use_ref_frame_mvs: bool,
+  pub(crate) projected_field: Option<Arc<crate::temporal_mv::ProjectedField>>,
+  pub(crate) skip_mode_refs: Option<[RefType; 2]>,
   pub is_filter_switchable: bool,
   pub is_motion_mode_switchable: bool,
   pub disable_frame_end_update_cdf: bool,
@@ -901,6 +858,8 @@ impl<T: Pixel> FrameInvariants<T> {
       refresh_frame_flags: ALL_REF_FRAMES_MASK,
       allow_intrabc: false,
       use_ref_frame_mvs: false,
+      projected_field: None,
+      skip_mode_refs: None,
       is_filter_switchable: false,
       is_motion_mode_switchable: false, // 0: only the SIMPLE motion mode will be used.
       disable_frame_end_update_cdf: sequence.reduced_still_picture_hdr,
@@ -1019,6 +978,8 @@ impl<T: Pixel> FrameInvariants<T> {
     fi.error_resilient =
       if fi.frame_type == FrameType::SWITCH { true } else { error_resilient };
 
+    fi.use_ref_frame_mvs =
+      fi.sequence.enable_ref_frame_mvs && !fi.error_resilient;
     fi.frame_size_override_flag = if fi.frame_type == FrameType::SWITCH {
       true
     } else if fi.sequence.reduced_still_picture_hdr {
@@ -1135,6 +1096,17 @@ impl<T: Pixel> FrameInvariants<T> {
     self.coded_frame_data.is_none()
   }
 
+  // SAH: av1_setup_motion_field builds the field once before tile coding.
+  pub(crate) fn prepare_temporal_prediction(&mut self) {
+    if self.use_ref_frame_mvs {
+      self.projected_field =
+        Some(Arc::new(crate::temporal_mv::ProjectedField::build(self)));
+    }
+    if self.sequence.enable_ref_frame_mvs {
+      self.skip_mode_refs = crate::temporal_mv::frame_skip_refs(self);
+    }
+  }
+
   pub fn clone_without_coded_data(&self) -> Self {
     Self {
       coded_frame_data: None,
@@ -1174,6 +1146,8 @@ impl<T: Pixel> FrameInvariants<T> {
       refresh_frame_flags: self.refresh_frame_flags,
       allow_intrabc: self.allow_intrabc,
       use_ref_frame_mvs: self.use_ref_frame_mvs,
+      projected_field: None,
+      skip_mode_refs: None,
       is_filter_switchable: self.is_filter_switchable,
       is_motion_mode_switchable: self.is_motion_mode_switchable,
       disable_frame_end_update_cdf: self.disable_frame_end_update_cdf,
@@ -1394,7 +1368,7 @@ fn diff<T: Pixel>(
   }
 }
 
-fn get_qidx<T: Pixel>(
+pub(crate) fn get_qidx<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, cw: &ContextWriter,
   tile_bo: TileBlockOffset,
 ) -> u8 {
@@ -1909,8 +1883,10 @@ pub fn save_block_motion<T: Pixel>(
 #[profiling::function]
 pub fn encode_block_pre_cdef<T: Pixel, W: Writer>(
   seq: &Sequence, ts: &TileStateMut<'_, T>, cw: &mut ContextWriter, w: &mut W,
-  bsize: BlockSize, tile_bo: TileBlockOffset, skip: bool,
+  bsize: BlockSize, tile_bo: TileBlockOffset, decision: impl Into<BlockSkip>,
 ) -> bool {
+  let decision = decision.into();
+  let skip = decision != BlockSkip::None;
   cw.bc.blocks.set_skip(tile_bo, bsize, skip);
   if ts.segmentation.enabled
     && ts.segmentation.update_map
@@ -1924,7 +1900,19 @@ pub fn encode_block_pre_cdef<T: Pixel, W: Writer>(
       ts.segmentation.last_active_segid,
     );
   }
-  cw.write_skip(w, tile_bo, skip);
+  if ts.skip_mode_present {
+    let active = decision == BlockSkip::Mode;
+    if ts
+      .segmentation
+      .permits_skip_mode(cw.bc.blocks[tile_bo].segmentation_idx, bsize)
+    {
+      cw.write_skip_mode(w, tile_bo, active);
+    }
+    cw.bc.blocks.set_skip_mode(tile_bo, bsize, active);
+  }
+  if decision != BlockSkip::Mode {
+    cw.write_skip(w, tile_bo, skip);
+  }
   if ts.segmentation.enabled
     && ts.segmentation.update_map
     && !ts.segmentation.preskip
@@ -1953,11 +1941,24 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
   cw: &mut ContextWriter, w: &mut W, luma_mode: PredictionMode,
   chroma_mode: PredictionMode, angle_delta: AngleDelta,
   ref_frames: [RefType; 2], mvs: [MotionVector; 2], bsize: BlockSize,
-  tile_bo: TileBlockOffset, skip: bool, cfl: CFLParams, tx_size: TxSize,
-  tx_type: TxType, mode_context: usize, mv_stack: &[CandidateMV],
-  rdo_type: RDOType, need_recon_pixel: bool,
+  tile_bo: TileBlockOffset, decision: impl Into<BlockSkip>, cfl: CFLParams,
+  tx_size: TxSize, tx_type: TxType, mode_context: usize,
+  mv_stack: &[CandidateMV], rdo_type: RDOType, need_recon_pixel: bool,
   enc_stats: Option<&mut EncoderStats>,
 ) -> (bool, ScaledDistortion) {
+  let decision = decision.into();
+  let skip = decision != BlockSkip::None;
+  let skip_mode = decision == BlockSkip::Mode;
+  // libaom: rd_pick_skip_mode implies NEAREST_NEARESTMV and zero residual.
+  let (luma_mode, chroma_mode, mvs) = if skip_mode {
+    let mvs = [mv_stack[0].this_mv, mv_stack[0].comp_mv];
+    if enc_stats.is_some() {
+      save_block_motion(ts, bsize, tile_bo, ref_frames[0].to_index(), mvs[0]);
+    }
+    (PredictionMode::NEAREST_NEARESTMV, PredictionMode::NEAREST_NEARESTMV, mvs)
+  } else {
+    (luma_mode, chroma_mode, mvs)
+  };
   let planes =
     if fi.sequence.chroma_sampling == ChromaSampling::Cs400 { 1 } else { 3 };
   let is_inter = !luma_mode.is_intra();
@@ -1979,6 +1980,11 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
       fi.sequence.chroma_sampling,
     );
   }
+  #[cfg(test)]
+  {
+    cw.bc.blocks[tile_bo].temporal_candidate =
+      is_inter && mode_context & TEMPORAL_CANDIDATE != 0;
+  }
   cw.bc.blocks.set_block_size(tile_bo, bsize);
   cw.bc.blocks.set_mode(tile_bo, bsize, luma_mode);
   cw.bc.blocks.set_tx_size(tile_bo, bsize, tx_size);
@@ -1999,7 +2005,7 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
   }
   cw.bc.code_deltas = false;
 
-  if fi.frame_type.has_inter() {
+  if fi.frame_type.has_inter() && !skip_mode {
     cw.write_is_inter(w, tile_bo, is_inter);
     if is_inter {
       cw.fill_neighbours_ref_counts(tile_bo);
@@ -2096,7 +2102,7 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
     } else {
       cw.write_intra_mode(w, bsize, luma_mode);
     }
-  } else {
+  } else if !is_inter {
     cw.write_intra_mode_kf(w, tile_bo, luma_mode);
   }
 
@@ -2602,14 +2608,15 @@ pub fn encode_block_with_modes<T: Pixel, W: Writer>(
   let mode_context =
     cw.find_mvrefs(tile_bo, ref_frames, &mut mv_stack, bsize, fi, is_compound);
 
-  let (tx_size, tx_type) = if !mode_decision.skip && !mode_decision.has_coeff {
-    skip = true;
-    rdo_tx_size_type(
-      fi, ts, cw, bsize, tile_bo, mode_luma, ref_frames, mvs, skip,
-    )
-  } else {
-    (mode_decision.tx_size, mode_decision.tx_type)
-  };
+  let (tx_size, tx_type) =
+    if mode_decision.skip == BlockSkip::None && !mode_decision.has_coeff {
+      skip = BlockSkip::Residual;
+      rdo_tx_size_type(
+        fi, ts, cw, bsize, tile_bo, mode_luma, ref_frames, mvs, skip,
+      )
+    } else {
+      (mode_decision.tx_size, mode_decision.tx_type)
+    };
 
   cdef_coded = encode_block_pre_cdef(
     &fi.sequence,
@@ -3270,6 +3277,27 @@ fn encode_tile_group<T: Pixel>(
     })
     .unzip();
 
+  if fi.sequence.enable_ref_frame_mvs {
+    fs.saved_field =
+      Some(Arc::new(crate::temporal_mv::SavedField::save(fi, &blocks)));
+  }
+  #[cfg(test)]
+  if fi.sequence.enable_ref_frame_mvs {
+    for y in 0..blocks.rows {
+      for x in 0..blocks.cols {
+        let b = &blocks[y][x];
+        if b.n4_w > 0
+          && b.n4_h > 0
+          && x % b.n4_w as usize == 0
+          && y % b.n4_h as usize == 0
+        {
+          fs.enc_stats.temporal_counts[0] += 1;
+          fs.enc_stats.temporal_counts[1] += usize::from(b.temporal_candidate);
+          fs.enc_stats.temporal_counts[2] += usize::from(b.skip_mode);
+        }
+      }
+    }
+  }
   for tile_stats in stats {
     fs.enc_stats += &tile_stats;
   }
@@ -3486,6 +3514,7 @@ fn encode_tile<'a, T: Pixel>(
 ) -> (Vec<u8>, EncoderStats) {
   // The tile's working buffers live only while it encodes, so tiles that
   // wait for a thread hold none.
+  ts.skip_mode_present = fi.skip_mode_refs.is_some();
   ts.integral_buffer = IntegralImageBuffer::zeroed(SOLVE_IMAGE_SIZE);
   ts.inter_compound_buffers = InterCompoundBuffers::default();
   let mut enc_stats = EncoderStats::default();
@@ -3756,6 +3785,10 @@ pub fn encode_show_existing_frame<T: Pixel>(
 
   let map_idx = fi.frame_to_show_map_idx as usize;
   if let Some(ref rec) = fi.rec_buffer.frames[map_idx] {
+    #[cfg(test)]
+    {
+      fs.enc_stats.temporal_counts = rec.temporal_counts;
+    }
     let fs_rec = Arc::get_mut(&mut fs.rec).unwrap();
     let planes =
       if fi.sequence.chroma_sampling == ChromaSampling::Cs400 { 1 } else { 3 };
@@ -3853,6 +3886,9 @@ pub fn update_rec_buffer<T: Pixel>(
     input_qres: fs.input_qres.clone(),
     cdfs: fs.cdfs,
     frame_me_stats: fs.frame_me_stats.clone(),
+    saved_field: fs.saved_field.clone(),
+    #[cfg(test)]
+    temporal_counts: fs.enc_stats.temporal_counts,
     output_frameno,
     segmentation: fs.segmentation,
   });

@@ -739,6 +739,9 @@ impl<T: Pixel> ContextInner<T> {
         input_hres: fs.input_hres.clone(),
         input_qres: fs.input_qres.clone(),
         cdfs: fs.cdfs,
+        saved_field: Default::default(),
+        #[cfg(test)]
+        temporal_counts: [0; 3],
         frame_me_stats: fs.frame_me_stats.clone(),
         output_frameno,
         segmentation: fs.segmentation,
@@ -821,6 +824,9 @@ impl<T: Pixel> ContextInner<T> {
       input_hres: fs.input_hres.clone(),
       input_qres: fs.input_qres.clone(),
       cdfs: fs.cdfs,
+      saved_field: Default::default(),
+      #[cfg(test)]
+      temporal_counts: [0; 3],
       frame_me_stats: fs.frame_me_stats.clone(),
       output_frameno,
       segmentation: fs.segmentation,
@@ -1388,6 +1394,7 @@ impl<T: Pixel> ContextInner<T> {
     );
     frame_data.fi.set_quantizers(&qps);
 
+    frame_data.fi.prepare_temporal_prediction();
     if self.rc_state.needs_trial_encode(fti) {
       let mut trial_fs = frame_data.fs.clone();
       let data = encode_frame(&frame_data.fi, &mut trial_fs, &self.inter_cfg);
