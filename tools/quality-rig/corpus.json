@@ -28,6 +28,11 @@
       "bitdepth": 10,
       "blake3": "52ba33d2a72c530422d3c3f225115c3415b35044bedc3046a13df336833ac139",
       "category": "high motion, HDR10 PQ",
+      "color": {
+        "matrix": "bt2020nc",
+        "primaries": "bt2020",
+        "transfer": "smpte2084"
+      },
       "frames": 129,
       "hdr": true,
       "name": "motion-01"
@@ -36,6 +41,11 @@
       "bitdepth": 10,
       "blake3": "82e021ff7001fbeecebba58f45e0a44de286aecc5805f693297595bd4cfeaf11",
       "category": "HDR10 PQ, low key",
+      "color": {
+        "matrix": "bt2020nc",
+        "primaries": "bt2020",
+        "transfer": "smpte2084"
+      },
       "frames": 129,
       "hdr": true,
       "name": "hdr-01"
@@ -67,6 +77,161 @@
       "frames": 129,
       "hdr": false,
       "name": "pan-01"
+    },
+    {
+      "bitdepth": 10,
+      "blake3": "fe4372ad181b3cf05e0a85c3c117fa50d117d854fb798c40cfa98b27a68ca626",
+      "category": "PQ scene with brighter midtones, HDR10 PQ",
+      "color": {
+        "matrix": "bt2020nc",
+        "primaries": "bt2020",
+        "transfer": "smpte2084"
+      },
+      "frames": 129,
+      "hdr": true,
+      "name": "hdr-02"
+    },
+    {
+      "bitdepth": 10,
+      "blake3": "87fc0908076ae9fbc48489ce52ca149acf0bd1c416920ddf2a32327372bedb33",
+      "category": "PQ scene with fine spatial detail, HDR10 PQ",
+      "color": {
+        "matrix": "bt2020nc",
+        "primaries": "bt2020",
+        "transfer": "smpte2084"
+      },
+      "frames": 129,
+      "hdr": true,
+      "name": "hdr-03"
+    },
+    {
+      "bitdepth": 10,
+      "blake3": "e41c15f64c488cc57628aa10b183f8314e86e3fe27874a26addc71a9e5a14ed0",
+      "category": "Animation with textured contours, SDR",
+      "frames": 129,
+      "hdr": false,
+      "name": "anim-02"
+    },
+    {
+      "bitdepth": 8,
+      "blake3": "ecf282729057702cfd7b6c37e9536fe6187c5badc51a92efddb08c20a71ca5bb",
+      "category": "CG character animation with smooth shading, SDR",
+      "frames": 129,
+      "hdr": false,
+      "name": "anim-03"
+    },
+    {
+      "bitdepth": 8,
+      "blake3": "7e5cb88485146e3a4170adc79d16da514d3193cdb63784fee58f5ca5eb98c497",
+      "category": "Strong mid-clip transition, SDR",
+      "frames": 129,
+      "hdr": false,
+      "name": "cut-02"
+    },
+    {
+      "bitdepth": 8,
+      "blake3": "17d4a388ffbe71a01bc9ea654ce7f2b8b4a3544dbf2ac81dba6c07e0149be305",
+      "category": "Animated mid-clip transition, SDR",
+      "frames": 129,
+      "hdr": false,
+      "name": "cut-03"
+    },
+    {
+      "bitdepth": 10,
+      "blake3": "5cc0bd3833e56f34b5ef4599a5ac9e73c76fb3f8638b2fa3365059a9e8e763a1",
+      "category": "Sustained camera movement, HDR10 PQ",
+      "color": {
+        "matrix": "bt2020nc",
+        "primaries": "bt2020",
+        "transfer": "smpte2084"
+      },
+      "frames": 129,
+      "hdr": true,
+      "name": "pan-02"
+    },
+    {
+      "bitdepth": 8,
+      "blake3": "1c4987c37c78c9c6ba2c1aa3621fa1f8cc07a3548a9ac83949d8af6d10fe30ca",
+      "category": "Moving animated background, SDR",
+      "frames": 129,
+      "hdr": false,
+      "name": "pan-03"
+    },
+    {
+      "bitdepth": 8,
+      "blake3": "a442306d0ed806482da46a0c73cd019545a4ac782e5caaa10002a99bf6c8a734",
+      "category": "Coarse visible residual texture, SDR",
+      "frames": 129,
+      "hdr": false,
+      "name": "grain-02"
+    },
+    {
+      "bitdepth": 10,
+      "blake3": "f2f76ae95e2468102a2824f9953bbdf52149427a89229b239f2d46435f77c1e0",
+      "category": "Live-action fine noise in low-detail areas, SDR",
+      "frames": 129,
+      "hdr": false,
+      "name": "grain-03"
+    },
+    {
+      "bitdepth": 10,
+      "blake3": "f29589951357bca7f5cb09bbb9a2580f5287b9edebeb88b2bcb2c136fb6f2ddf",
+      "category": "Low-key live-action scene, HDR10 PQ",
+      "color": {
+        "matrix": "bt2020nc",
+        "primaries": "bt2020",
+        "transfer": "smpte2084"
+      },
+      "frames": 129,
+      "hdr": true,
+      "name": "dark-02"
+    },
+    {
+      "bitdepth": 10,
+      "blake3": "7afd7251ff4d1728830ace8e16d9b3cbe2177d5011c60df8fc90e6d220d34797",
+      "category": "Low-key animated scene, SDR",
+      "frames": 129,
+      "hdr": false,
+      "name": "dark-03"
+    },
+    {
+      "bitdepth": 8,
+      "blake3": "e5a78d334a14f70982a5f2e3395b65db6f4985d7f35de65cce01c6fd158df382",
+      "category": "Fast live-action movement, SDR",
+      "frames": 129,
+      "hdr": false,
+      "name": "motion-02"
+    },
+    {
+      "bitdepth": 8,
+      "blake3": "f16ba7c728b8904b36ad4b5885252fb78c24ee1ac403c7ff1a107c3a22c31257",
+      "category": "Fast animated movement, SDR",
+      "frames": 129,
+      "hdr": false,
+      "name": "motion-03"
+    },
+    {
+      "bitdepth": 8,
+      "blake3": "1ecede6e2ac4363bb4438ffde7c4c2b3d7d12dedf3df9fe1c8f67c8765ee0331",
+      "category": "Moving diagonal zone plate",
+      "frames": 129,
+      "hdr": false,
+      "name": "synth-02",
+      "source": {
+        "lavfi": "zoneplate=s=960x540:r=24000/1001:kx2=2:ky2=1:kxt=1"
+      }
+    },
+    {
+      "bitdepth": 10,
+      "blake3": "285f3837d89570f5bb3c77e34f5014ef6eeab3c2a80638b5d05b23e431844c5d",
+      "category": "Moving luminance ramp with chroma gradients",
+      "frames": 129,
+      "hdr": false,
+      "name": "synth-03",
+      "source": {
+        "lavfi": "nullsrc=s=960x540:r=24000/1001",
+        "vf": "format=yuv420p10le,geq=lum='64+mod(X+3*N,876)':cb='64+mod(2*Y+N,896)':cr='960-mod(2*X+N,896)'"
+      }
     }
   ]
 }

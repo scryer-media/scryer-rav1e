@@ -1,0 +1,38 @@
+{
+  "label": "miniature",
+  "summary": {
+    "anchor": "anchor s2",
+    "bd_rate_percent": {
+      "fork s1": {
+        "grain-01": {
+          "ssimulacra2": -10,
+          "xpsnr_y": -10,
+          "vmaf": -10,
+          "psnr_y": -10,
+          "psnr_avg": -10,
+          "encode_seconds": 1,
+          "peak_footprint_bytes": 1024
+        },
+        "grain-02": {
+          "ssimulacra2": 6,
+          "xpsnr_y": 6,
+          "vmaf": 6,
+          "psnr_y": 6,
+          "psnr_avg": 6,
+          "encode_seconds": 1,
+          "peak_footprint_bytes": 1024
+        },
+        "pan-01": {
+          "ssimulacra2": -2,
+          "xpsnr_y": -2,
+          "vmaf": -2,
+          "psnr_y": -2,
+          "psnr_avg": -2,
+          "encode_seconds": 1,
+          "peak_footprint_bytes": 1024
+        }
+      }
+    }
+  },
+  "encodes": []
+}

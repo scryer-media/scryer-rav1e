@@ -13,6 +13,7 @@ Everything this rig writes goes under work/, which git ignores.
 """
 
 import argparse
+import csv
 import concurrent.futures
 import datetime
 import json
@@ -20,6 +21,7 @@ import os
 import platform
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -29,6 +31,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bdrate import bd_rate  # noqa: E402
+from checkpoint import ResumeError, completed_point, open_run, write_atomic
 
 RIG = Path(__file__).resolve().parent
 WORK = RIG / "work"
@@ -210,7 +213,12 @@ def extract_clip(clip, source, ffmpeg):
     else:
         argv = [ffmpeg, "-hide_banner", "-v", "error", "-ss", str(source["start"]),
                 "-i", source["path"], "-vf", source["vf"], "-r", "24000/1001"] + common
-    run(argv)
+    with tempfile.TemporaryDirectory(dir=out.parent) as directory:
+        temp = Path(directory) / out.name
+        argv[-1] = str(temp)
+        if run(argv, check=False).returncode:
+            raise RigError(f"{clip['name']}: extraction failed")
+        temp.replace(out)
     return out
 
 
@@ -231,6 +239,12 @@ def cmd_corpus(args):
                 continue
             log(f"{name}: extracting")
             extract_clip(clip, source, ffmpeg)
+        info = y4m_info(out)
+        if (info["width"], info["height"], info["bitdepth"], info["fps"]) != (
+            960, 540, clip["bitdepth"], Fraction(24000, 1001)
+        ):
+            log(f"{name}: unexpected dimensions, bit depth or frame rate")
+            failed = True
         digest = b3(out)
         frames = sum(1 for _ in y4m_frames(out))
         if frames != clip["frames"]:
@@ -243,7 +257,7 @@ def cmd_corpus(args):
             failed = True
         else:
             log(f"{name}: ok {digest[:16]}")
-    if args.record:
+    if args.record and not failed:
         write_json(RIG / "corpus.json", corpus)
         log("recorded checksums in corpus.json")
     if failed:
@@ -256,7 +270,8 @@ def build_fork(fork_dir):
     fork_dir = Path(fork_dir).resolve()
     log(f"building fork in {fork_dir}")
     run(["cargo", "build", "--locked", "--release", "--bin", "rav1e"], cwd=fork_dir)
-    binary = fork_dir / "target" / "release" / "rav1e"
+    target = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
+    binary = fork_dir / target / "release" / "rav1e"
     version = run([str(binary), "--version"]).stdout.strip().splitlines()
     info = git_describe(fork_dir)
     info.update({"version": version[0], "build": version, "binary_blake3": b3(binary)})
@@ -392,10 +407,21 @@ def gate_fork(ivf, recon, bitdepth, frame_bytes, out_dir, dav1d):
 
 
 def encode_point(enc_name, enc, binary, clip, speed, q, threads, run_dir, tools):
-    src = corpus_path(clip["name"])
-    info = y4m_info(src)
     point_dir = run_dir / clip["name"] / f"{enc_name}-s{speed}" / f"q{q:03d}"
     point_dir.mkdir(parents=True, exist_ok=True)
+    # An encoder surviving interruption can only write into its own attempt.
+    with tempfile.TemporaryDirectory(dir=point_dir) as attempt:
+        work = Path(attempt)
+        entry = measure_point(enc_name, enc, binary, clip, speed, q, threads, work, tools)
+        for artifact in work.iterdir():
+            artifact.replace(point_dir / artifact.name)
+        entry["argv"] = [a.replace("/" + work.name + "/", "/") for a in entry["argv"]]
+        return entry
+
+
+def measure_point(enc_name, enc, binary, clip, speed, q, threads, point_dir, tools):
+    src = corpus_path(clip["name"])
+    info = y4m_info(src)
     ivf = point_dir / "stream.ivf"
     recon = point_dir / "recon.y4m"
     subst = {"bin": binary, "input": str(src), "output": str(ivf), "recon": str(recon),
@@ -409,7 +435,7 @@ def encode_point(enc_name, enc, binary, clip, speed, q, threads, run_dir, tools)
     seconds = clip["frames"] / float(info["fps"])
     entry = {
         "encoder": enc_name, "clip": clip["name"], "speed": speed, enc["point_name"]: q,
-        "point": q, "argv": [a.replace(str(WORK), "$WORK") for a in argv],
+        "point": q, "argv": ["$ENCODER", *[a.replace(str(WORK), "$WORK") for a in argv[1:]]],
         "bytes": size, "kbps": size * 8 / seconds / 1000, "encode_seconds": wall,
         "fps": clip["frames"] / wall, **mem, "stream_blake3": b3(ivf),
     }
@@ -478,10 +504,28 @@ def environment():
 def cmd_run(args):
     matrix = load_json(RIG / "matrix.json")
     corpus = load_json(RIG / "corpus.json")
-    clips = [c for c in corpus["clips"] if not args.clips or c["name"] in args.clips]
+    names = {c["name"] for c in corpus["clips"]}
+    classes = {name.split("-")[0] for name in names}
+    for selected, choices in [(args.clips, names), (args.classes, classes)]:
+        unknown = set(selected or []) - choices
+        if unknown:
+            raise RigError(f"unknown corpus selection: {sorted(unknown)}")
+    clips = [c for c in corpus["clips"] if (not args.clips or c["name"] in args.clips)
+             and (not args.classes or c["name"].split("-")[0] in args.classes)]
+    if not clips:
+        raise RigError("no clips match the selection")
+    if len(set(args.encoders)) != len(args.encoders) or (
+        args.fork_speeds and len(set(args.fork_speeds)) != len(args.fork_speeds)
+    ):
+        raise RigError("duplicate encoders or speeds would schedule the same point twice")
     for c in clips:
-        if not corpus_path(c["name"]).exists() or (c.get("blake3") and b3(corpus_path(c["name"])) != c["blake3"]):
-            raise RigError(f"{c['name']}: missing or changed; run corpus first")
+        path = corpus_path(c["name"])
+        if not path.is_file():
+            raise RigError(f"{c['name']}: missing corpus clip")
+        digest = b3(path)
+        if c.get("blake3") and c["blake3"] != digest:
+            raise RigError(f"{c['name']}: clip checksum changed")
+        c["blake3"] = digest
     unknown = [e for e in args.encoders if e not in matrix["encoders"]]
     if unknown:
         raise RigError(f"unknown encoders: {unknown}")
@@ -491,7 +535,33 @@ def cmd_run(args):
     tools = {"ffmpeg": tool("ffmpeg", "RIG_FFMPEG"), "dav1d": tool("dav1d", "RIG_DAV1D"),
              "jobs": args.jobs, "keep": args.keep}
     label = args.label or datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", label):
+        raise RigError("invalid run label")
     run_dir = WORK / "runs" / label
+    out = WORK / "results" / f"{label}.json"
+    identity = {
+        "schema": 1, "encoders": versions,
+        "matrix": {e: matrix["encoders"][e] for e in args.encoders},
+        "clips": {c["name"]: c for c in clips}, "threads": threads,
+        "fork_speeds": args.fork_speeds, "parallel": args.parallel,
+        "keep": args.keep, "anchor": args.anchor,
+    }
+    with open_run(run_dir, out, identity):
+        if out.exists():
+            results = load_json(out)
+            for entry in results["encodes"]:
+                stream = (run_dir / entry["clip"] / f"{entry['encoder']}-s{entry['speed']}"
+                          / f"q{entry['point']:03d}" / "stream.ivf")
+                if not stream.is_file() or b3(stream) != entry["stream_blake3"]:
+                    raise ResumeError(f"{entry['clip']} point {entry['point']} stream checksum changed")
+            print_table(results)
+            if results["gate_failures"]:
+                raise RigError("completed run has decode gate failures")
+            return
+        run_points(args, matrix, clips, versions, threads, tools, bins, label, run_dir, out)
+
+
+def run_points(args, matrix, clips, versions, threads, tools, bins, label, run_dir, out):
     results = {
         "label": label, "started": datetime.datetime.now().astimezone().isoformat(),
         "environment": environment(), "encoders": versions, "threads": threads,
@@ -516,9 +586,11 @@ def cmd_run(args):
         clip, enc_name, enc, speed = task
         out = []
         for q in enc["points"]:
-            log(f"{clip['name']} {enc_name} s{speed} {enc['point_name']}={q}")
-            out.append(encode_point(enc_name, enc, bins[enc_name], clip, speed, q, threads,
-                                    run_dir, tools))
+            point = run_dir / clip["name"] / f"{enc_name}-s{speed}" / f"q{q:03d}" / "point.json"
+            state = "resume" if point.exists() else "encode"
+            log(f"{state} {clip['name']} {enc_name} s{speed} {enc['point_name']}={q}")
+            out.append(completed_point(point, lambda: encode_point(
+                enc_name, enc, bins[enc_name], clip, speed, q, threads, run_dir, tools), b3))
         return out
 
     with concurrent.futures.ThreadPoolExecutor(max(1, args.parallel)) as pool:
@@ -534,8 +606,7 @@ def cmd_run(args):
             log(f"GATE FAILURE: {e['clip']} q{e['point']}: {g}")
     results["finished"] = datetime.datetime.now().astimezone().isoformat()
     results["summary"] = summarize(results, args.anchor)
-    out = WORK / "results" / f"{label}.json"
-    write_json(out, results)
+    write_atomic(out, results)
     log(f"wrote {out}")
     print_table(results)
     if results["gate_failures"]:
@@ -546,6 +617,26 @@ def cmd_run(args):
 
 def fmt(v, spec="+.2f"):
     return "n/a" if v is None else format(v, spec)
+
+
+def aggregate_classes(rows):
+    for group in [*sorted({clip.split("-")[0] for clip in rows}), "overall"]:
+        clips = [r for name, r in rows.items() if group == "overall" or name.split("-")[0] == group]
+        for metric in METRICS:
+            values = [r[metric] for r in clips if r.get(metric) is not None]
+            mean = statistics.fmean(values) if values else None
+            spread = statistics.stdev(values) if len(values) >= 2 else None
+            yield group, metric, mean, spread, sum(v < 0 for v in values), len(values)
+
+
+def print_classes(label, rows, flag=False):
+    print("| encoder | class | metric | mean % | SD | ahead / measured |" +
+          (" change below SD |" if flag else ""))
+    print("|---|---|---|---:|---:|---:|" + ("---|" if flag else ""))
+    for group, metric, mean, spread, wins, n in aggregate_classes(rows):
+        below = "yes" if spread is not None and abs(mean) < spread else ""
+        print(f"| {label} | {group} | {metric} | {fmt(mean)} | {fmt(spread, '.2f')} | {wins}/{n} |"
+              + (f" {below} |" if flag else ""))
 
 
 def print_table(results):
@@ -569,12 +660,30 @@ def print_table(results):
         mean = {m: (sum(v) / len(v) if v else None) for m, v in avgs.items()}
         print(f"| {label} | **mean** | " + " | ".join(fmt(mean[m]) for m in METRICS) + " | | |")
     print()
+    for label, rows in s["bd_rate_percent"].items():
+        print_classes(label, rows)
+    print()
 
 
 def cmd_table(args):
     results = load_json(args.result)
     if args.anchor:
         results["summary"] = summarize(results, args.anchor)
+    if args.csv:
+        writer = csv.writer(sys.stdout)
+        writer.writerow(("scope", "encoder", "group", "point", "metric", "value", "sd", "ahead", "measured"))
+        for label, rows in (results.get("summary") or {}).get("bd_rate_percent", {}).items():
+            for clip, row in sorted(rows.items()):
+                for metric in METRICS:
+                    writer.writerow(("clip", label, clip, "", metric, row[metric], "", "", ""))
+            for group, metric, mean, spread, wins, n in aggregate_classes(rows):
+                writer.writerow(("overall" if group == "overall" else "class", label, group,
+                                 "", metric, mean, spread, wins, n))
+        for point in results["encodes"]:
+            for metric in ["kbps", *METRICS]:
+                writer.writerow(("point", f"{point['encoder']} s{point['speed']}", point["clip"],
+                                 point["point"], metric, point[metric], "", "", ""))
+        return
     print_table(results)
     print("| encoder | clip | point | kbps | ssimulacra2 | xpsnr_y | vmaf | psnr_y | psnr_avg | s | gate |")
     print("|---|---|---|---|---|---|---|---|---|---|---|")
@@ -616,22 +725,30 @@ def cmd_diff(args):
     print("\nBD-rate % of after against before (negative = after is better)\n")
     print("| encoder | clip | " + " | ".join(METRICS) + " | time ratio | peak mem ratio |")
     print("|---|---|" + "---|" * len(METRICS) + "---|---|")
+    per_encoder = {}
     for (enc, speed, clip), ks in sorted(groups.items()):
-        row = []
-        for m in METRICS:
-            row.append(fmt(bd_rate([(ea[k]["kbps"], ea[k][m]) for k in ks],
-                                   [(eb[k]["kbps"], eb[k][m]) for k in ks])
-                           if not all(k in identical for k in ks) else 0.0))
+        values = {m: bd_rate([(ea[k]["kbps"], ea[k][m]) for k in ks],
+                             [(eb[k]["kbps"], eb[k][m]) for k in ks])
+                  if not all(k in identical for k in ks) else 0.0 for m in METRICS}
+        per_encoder.setdefault((enc, speed), {})[clip] = values
+        row = [fmt(values[m]) for m in METRICS]
         ta = sum(ea[k]["encode_seconds"] for k in ks)
         tb = sum(eb[k]["encode_seconds"] for k in ks)
         ma = max(ea[k]["peak_footprint_bytes"] or 0 for k in ks)
         mb = max(eb[k]["peak_footprint_bytes"] or 0 for k in ks)
         print(f"| {enc} s{speed} | {clip} | " + " | ".join(row)
               + f" | {tb / ta:.3f} | {(mb / ma) if ma else float('nan'):.3f} |")
+    for (enc, speed), rows in per_encoder.items():
+        print_classes(f"{enc} s{speed}", rows, flag=True)
     fails = b.get("gate_failures") or []
     print(f"\nafter-run gate failures: {len(fails)}")
     if args.require_identical and (changed or only):
         raise RigError("streams differ between the two runs")
+
+
+def cmd_selftest(_args):
+    from selftest import verify
+    verify()
 
 
 def main():
@@ -654,6 +771,7 @@ def main():
     p.add_argument("--parallel", type=int, default=1,
                    help="clip/encoder tasks to run at once; above 1, timings are taken under load")
     p.add_argument("--clips", nargs="*", help="subset of clip names")
+    p.add_argument("--classes", nargs="+", help="subset of corpus classes")
     p.add_argument("--fork-speeds", nargs="*", type=int, help="override the fork's speed list")
     p.add_argument("--threads", type=int, help="encoder threads (default from matrix.json)")
     p.add_argument("--jobs", type=int, default=os.cpu_count(), help="parallel SSIMULACRA2 jobs")
@@ -667,12 +785,15 @@ def main():
     p.set_defaults(fn=cmd_diff)
     p = sub.add_parser("table")
     p.add_argument("result")
+    p.add_argument("--csv", action="store_true", help="write a machine-readable table")
     p.add_argument("--anchor", help="recompute BD-rates against this encoder")
     p.set_defaults(fn=cmd_table)
+    p = sub.add_parser("selftest")
+    p.set_defaults(fn=cmd_selftest)
     args = ap.parse_args()
     try:
         args.fn(args)
-    except RigError as exc:
+    except (RigError, ResumeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         sys.exit(1)
 
