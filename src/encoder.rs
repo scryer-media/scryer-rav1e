@@ -1719,178 +1719,87 @@ pub fn motion_compensate<T: Pixel>(
     let tile_rect = luma_tile_rect.decimated(xdec, ydec);
 
     let area = Area::BlockStartingAt { bo: tile_bo.0 };
-    if p > 0 && bsize < BlockSize::BLOCK_8X8 {
-      let mut some_use_intra = false;
-      if bsize == BlockSize::BLOCK_4X4 || bsize == BlockSize::BLOCK_4X8 {
-        some_use_intra |=
-          cw.bc.blocks[tile_bo.with_offset(-1, 0)].mode.is_intra();
-      };
-      if !some_use_intra && bsize == BlockSize::BLOCK_4X4
-        || bsize == BlockSize::BLOCK_8X4
-      {
-        some_use_intra |=
-          cw.bc.blocks[tile_bo.with_offset(0, -1)].mode.is_intra();
-      };
-      if !some_use_intra && bsize == BlockSize::BLOCK_4X4 {
-        some_use_intra |=
-          cw.bc.blocks[tile_bo.with_offset(-1, -1)].mode.is_intra();
-      };
+    predict_inter_plane(
+      fi,
+      tile_rect,
+      p,
+      po,
+      &mut rec.subregion_mut(area),
+      plane_bsize.width(),
+      plane_bsize.height(),
+      bsize.width() >> xdec,
+      bsize.height() >> ydec,
+      luma_mode,
+      ref_frames,
+      mvs,
+      filters,
+      &cw.bc.blocks.as_const(),
+      tile_bo,
+      compound_buffer,
+    );
+  }
+}
 
-      if some_use_intra {
-        luma_mode.predict_inter(
-          fi,
-          tile_rect,
-          p,
-          po,
-          &mut rec.subregion_mut(area),
-          plane_bsize.width(),
-          plane_bsize.height(),
-          ref_frames,
-          mvs,
-          filters,
-          compound_buffer,
-        );
+/// Predict a plane region, including chroma shared by adjacent 4x4 luma blocks.
+/// The earlier blocks contribute their own motion and interpolation filters.
+pub(crate) fn predict_inter_plane<T: Pixel>(
+  fi: &FrameInvariants<T>, tile_rect: TileRect, p: usize, po: PlaneOffset,
+  dst: &mut PlaneRegionMut<'_, T>, width: usize, height: usize,
+  part_width: usize, part_height: usize, mode: PredictionMode,
+  ref_frames: [RefType; 2], mvs: [MotionVector; 2], filters: [FilterMode; 2],
+  blocks: &TileBlocks<'_>, tile_bo: TileBlockOffset,
+  compound_buffer: &mut InterCompoundBuffers,
+) {
+  let cols = (width / part_width) as isize;
+  let rows = (height / part_height) as isize;
+  let current = (cols - 1, rows - 1);
+  if (cols, rows) == (1, 1)
+    || (0..rows).any(|y| {
+      (0..cols).any(|x| {
+        (x, y) != current
+          && blocks[tile_bo.with_offset(x - current.0, y - current.1)]
+            .mode
+            .is_intra()
+      })
+    })
+  {
+    mode.predict_inter(
+      fi,
+      tile_rect,
+      p,
+      po,
+      dst,
+      width,
+      height,
+      ref_frames,
+      mvs,
+      filters,
+      compound_buffer,
+    );
+    return;
+  }
+
+  for y in 0..rows {
+    for x in 0..cols {
+      let (refs, vectors, pair) = if (x, y) == current {
+        (ref_frames, mvs, filters)
       } else {
-        assert!(u_xdec == 1 && u_ydec == 1);
-        // TODO: these are absolutely only valid for 4:2:0
-        if bsize == BlockSize::BLOCK_4X4 {
-          let above_left = &cw.bc.blocks[tile_bo.with_offset(-1, -1)];
-          let above = &cw.bc.blocks[tile_bo.with_offset(0, -1)];
-          let po1 = PlaneOffset { x: po.x + 2, y: po.y };
-          let area1 = Area::StartingAt { x: po1.x, y: po1.y };
-          let left = &cw.bc.blocks[tile_bo.with_offset(-1, 0)];
-          let po2 = PlaneOffset { x: po.x, y: po.y + 2 };
-          let area2 = Area::StartingAt { x: po2.x, y: po2.y };
-          let po3 = PlaneOffset { x: po.x + 2, y: po.y + 2 };
-          let area3 = Area::StartingAt { x: po3.x, y: po3.y };
-          luma_mode.predict_inter(
-            fi,
-            tile_rect,
-            p,
-            po,
-            &mut rec.subregion_mut(area),
-            2,
-            2,
-            above_left.ref_frames,
-            above_left.mv,
-            above_left.interp_filters,
-            compound_buffer,
-          );
-          luma_mode.predict_inter(
-            fi,
-            tile_rect,
-            p,
-            po1,
-            &mut rec.subregion_mut(area1),
-            2,
-            2,
-            above.ref_frames,
-            above.mv,
-            above.interp_filters,
-            compound_buffer,
-          );
-          luma_mode.predict_inter(
-            fi,
-            tile_rect,
-            p,
-            po2,
-            &mut rec.subregion_mut(area2),
-            2,
-            2,
-            left.ref_frames,
-            left.mv,
-            left.interp_filters,
-            compound_buffer,
-          );
-          luma_mode.predict_inter(
-            fi,
-            tile_rect,
-            p,
-            po3,
-            &mut rec.subregion_mut(area3),
-            2,
-            2,
-            ref_frames,
-            mvs,
-            filters,
-            compound_buffer,
-          );
-        }
-        if bsize == BlockSize::BLOCK_8X4 {
-          let above = &cw.bc.blocks[tile_bo.with_offset(0, -1)];
-          luma_mode.predict_inter(
-            fi,
-            tile_rect,
-            p,
-            po,
-            &mut rec.subregion_mut(area),
-            4,
-            2,
-            above.ref_frames,
-            above.mv,
-            above.interp_filters,
-            compound_buffer,
-          );
-          let po3 = PlaneOffset { x: po.x, y: po.y + 2 };
-          let area3 = Area::StartingAt { x: po3.x, y: po3.y };
-          luma_mode.predict_inter(
-            fi,
-            tile_rect,
-            p,
-            po3,
-            &mut rec.subregion_mut(area3),
-            4,
-            2,
-            ref_frames,
-            mvs,
-            filters,
-            compound_buffer,
-          );
-        }
-        if bsize == BlockSize::BLOCK_4X8 {
-          let left = &cw.bc.blocks[tile_bo.with_offset(-1, 0)];
-          luma_mode.predict_inter(
-            fi,
-            tile_rect,
-            p,
-            po,
-            &mut rec.subregion_mut(area),
-            2,
-            4,
-            left.ref_frames,
-            left.mv,
-            left.interp_filters,
-            compound_buffer,
-          );
-          let po3 = PlaneOffset { x: po.x + 2, y: po.y };
-          let area3 = Area::StartingAt { x: po3.x, y: po3.y };
-          luma_mode.predict_inter(
-            fi,
-            tile_rect,
-            p,
-            po3,
-            &mut rec.subregion_mut(area3),
-            2,
-            4,
-            ref_frames,
-            mvs,
-            filters,
-            compound_buffer,
-          );
-        }
-      }
-    } else {
-      luma_mode.predict_inter(
+        let block = &blocks[tile_bo.with_offset(x - current.0, y - current.1)];
+        (block.ref_frames, block.mv, block.interp_filters)
+      };
+      let x = x * part_width as isize;
+      let y = y * part_height as isize;
+      mode.predict_inter(
         fi,
         tile_rect,
         p,
-        po,
-        &mut rec.subregion_mut(area),
-        plane_bsize.width(),
-        plane_bsize.height(),
-        ref_frames,
-        mvs,
-        filters,
+        PlaneOffset { x: po.x + x, y: po.y + y },
+        &mut dst.subregion_mut(Area::StartingAt { x, y }),
+        part_width,
+        part_height,
+        refs,
+        vectors,
+        pair,
         compound_buffer,
       );
     }
@@ -2955,6 +2864,9 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
   if best_partition != PartitionType::PARTITION_NONE {
     rdo_output.part_modes.clear();
   }
+  if bsize == BlockSize::BLOCK_64X64 && fi.is_filter_switchable {
+    count_interp_filters(fi, &cw.bc.blocks.as_const(), tile_bo, enc_stats);
+  }
   rdo_output
 }
 
@@ -3271,6 +3183,53 @@ fn encode_partition_topdown<T: Pixel, W: Writer>(
       || partition != PartitionType::PARTITION_SPLIT)
   {
     cw.bc.update_partition_context(tile_bo, subsize, bsize);
+  }
+  if bsize == BlockSize::BLOCK_64X64 && fi.is_filter_switchable {
+    count_interp_filters(fi, &cw.bc.blocks.as_const(), tile_bo, enc_stats);
+  }
+}
+
+// Count the final block at its top-left MI after partition trials and rollbacks.
+fn count_interp_filters<T: Pixel>(
+  fi: &FrameInvariants<T>, blocks: &TileBlocks<'_>, bo: TileBlockOffset,
+  stats: &mut EncoderStats,
+) {
+  let extent = BlockSize::BLOCK_64X64.width_mi();
+  for y in bo.0.y..(bo.0.y + extent).min(blocks.rows()) {
+    let mut x = bo.0.x;
+    while x < (bo.0.x + extent).min(blocks.cols()) {
+      let b = &blocks[y][x];
+      if y % b.bsize.height_mi() == 0
+        && b.mode.needs_interp_filter(
+          b.bsize,
+          b.ref_frames,
+          &fi.globalmv_transformation_type,
+        )
+      {
+        let refs = if b.mode.is_compound() { 2 } else { 1 };
+        let mvs = &b.mv[..refs];
+        let cs = fi.sequence.chroma_sampling;
+        let vertical_mask = if cs == ChromaSampling::Cs420 { 15 } else { 7 };
+        let horizontal_mask =
+          if matches!(cs, ChromaSampling::Cs420 | ChromaSampling::Cs422) {
+            15
+          } else {
+            7
+          };
+        let active = [
+          mvs.iter().any(|mv| mv.row & vertical_mask != 0),
+          mvs.iter().any(|mv| mv.col & horizontal_mask != 0),
+        ];
+        for (f, active) in b.interp_filters.into_iter().zip(active) {
+          if active {
+            stats.interp_filter_counts[f as usize] += 1;
+          }
+        }
+        let fractional = mvs.iter().any(|mv| (mv.row | mv.col) & 7 != 0);
+        stats.interp_motion_counts[fractional as usize] += 1;
+      }
+      x += b.bsize.width_mi();
+    }
   }
 }
 
@@ -3851,7 +3810,107 @@ fn get_initial_segmentation<T: Pixel>(
 pub fn encode_frame<T: Pixel>(
   fi: &FrameInvariants<T>, fs: &mut FrameState<T>, inter_cfg: &InterConfig,
 ) -> Vec<u8> {
+  if !fi.frame_type.has_inter() || !fi.is_filter_switchable {
+    return encode_frame_with_filter(fi, fs, inter_cfg);
+  }
+
+  // The tile writers have already coded the filter symbols by the time the
+  // final partition counts are known. Probe this coded frame, so reordered
+  // and hidden frames do not depend on a stale display-order measurement.
+  let mut switchable = fs.clone();
+  let initial_motion =
+    fs.frame_me_stats.read().expect("poisoned lock").clone();
+  switchable.frame_me_stats = Arc::new(std::sync::RwLock::new(initial_motion));
+  let switched_packet =
+    encode_frame_with_filter(fi, &mut switchable, inter_cfg);
+  if let Some(filter) = fixed_interp_filter_candidate(
+    switchable.enc_stats.interp_filter_counts,
+    switchable.enc_stats.interp_motion_counts,
+  ) {
+    let mut fixed = fi.clone();
+    fixed.is_filter_switchable = false;
+    fixed.default_filter = filter;
+    let fixed_packet = encode_frame_with_filter(&fixed, fs, inter_cfg);
+    // Adopt switchable only when it improves rate or visible reconstruction
+    // without regressing the other. The fixed frame wins an exact tie.
+    if switched_packet.len() > fixed_packet.len() {
+      return fixed_packet;
+    }
+    let fixed_error = frame_filter_error(fi, fs);
+    let switched_error = frame_filter_error(fi, &switchable);
+    if switched_error > fixed_error
+      || (switched_error == fixed_error
+        && switched_packet.len() == fixed_packet.len())
+    {
+      return fixed_packet;
+    }
+  }
+
+  // Lookahead and reference frames may share this Arc. Publish only the
+  // selected encode's motion statistics, preserving their common storage.
+  mem::swap(
+    &mut *fs.frame_me_stats.write().expect("poisoned lock"),
+    &mut *switchable.frame_me_stats.write().expect("poisoned lock"),
+  );
+  switchable.frame_me_stats = Arc::clone(&fs.frame_me_stats);
+  *fs = switchable;
+  switched_packet
+}
+
+fn fixed_interp_filter_candidate(
+  counts: [usize; 3], [integer, fractional]: [usize; 2],
+) -> Option<FilterMode> {
+  let total = counts.iter().sum::<usize>();
+  // libaom fixes a unanimous frame and treats a filter with <= 1/30 of
+  // LAST's selections as rare. Also try a fixed encode when the other two
+  // filters together meet that rarity limit on fractional axes.
+  [FilterMode::REGULAR, FilterMode::SMOOTH, FilterMode::SHARP]
+    .into_iter()
+    .find(|&filter| {
+      total != 0 && total - counts[filter as usize] <= total / 30
+    })
+    // When luma motion is mostly integral, few blocks benefit from changing
+    // its filter. Try the regular default, including on frames with no symbols.
+    .or((integer >= fractional).then_some(FilterMode::REGULAR))
+}
+
+fn frame_filter_error<T: Pixel>(
+  fi: &FrameInvariants<T>, fs: &FrameState<T>,
+) -> u64 {
+  let planes =
+    if fi.sequence.chroma_sampling == ChromaSampling::Cs400 { 1 } else { 3 };
+  let mut error = 0;
+  for p in 0..planes {
+    let src = &fs.input.planes[p];
+    let dst = &fs.rec.planes[p];
+    let w = fi.width.div_ceil(1 << src.cfg.xdec);
+    let h = fi.height.div_ceil(1 << src.cfg.ydec);
+    let mut sse = 0u64;
+    for (a, b) in src
+      .data_origin()
+      .chunks(src.cfg.stride)
+      .zip(dst.data_origin().chunks(dst.cfg.stride))
+      .take(h)
+    {
+      for (&input, &rec) in a[..w].iter().zip(&b[..w]) {
+        let d = i32::cast_from(input) - i32::cast_from(rec);
+        sse += (d * d) as u64;
+      }
+    }
+    error += sse;
+  }
+  error
+}
+
+fn encode_frame_with_filter<T: Pixel>(
+  fi: &FrameInvariants<T>, fs: &mut FrameState<T>, inter_cfg: &InterConfig,
+) -> Vec<u8> {
   debug_assert!(!fi.is_show_existing_frame());
+  if fi.frame_type.has_inter() {
+    let index =
+      if fi.is_filter_switchable { 3 } else { fi.default_filter as usize };
+    fs.enc_stats.interp_frame_counts[index] += 1;
+  }
   let obu_extension = 0;
 
   let mut packet = Vec::new();
@@ -3930,6 +3989,27 @@ pub fn update_rec_buffer<T: Pixel>(
 #[cfg(test)]
 mod test {
   use super::*;
+
+  #[test]
+  fn interp_filter_dominance_counts_both_axes() {
+    use FilterMode::*;
+    assert_eq!(fixed_interp_filter_candidate([0; 3], [0, 0]), Some(REGULAR));
+    assert_eq!(fixed_interp_filter_candidate([0, 6, 0], [6, 1]), Some(SMOOTH));
+    assert_eq!(
+      fixed_interp_filter_candidate([0, 3, 2], [6, 4]),
+      Some(REGULAR)
+    );
+    for (counts, expected) in
+      [([30, 0, 0], REGULAR), ([0, 5, 0], SMOOTH), ([1, 1, 58], SHARP)]
+    {
+      assert_eq!(
+        fixed_interp_filter_candidate(counts, [0, 30]),
+        Some(expected)
+      );
+    }
+    assert_eq!(fixed_interp_filter_candidate([57, 2, 1], [1, 30]), None);
+    assert_eq!(fixed_interp_filter_candidate([0, 8, 8], [1, 8]), None);
+  }
 
   #[test]
   fn check_partition_types_order() {

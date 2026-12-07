@@ -19,6 +19,17 @@ use std::ops::{Add, AddAssign};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncoderStats {
+  /// Switchable filter selections on axes with fractional motion in any plane.
+  #[serde(default)]
+  pub interp_filter_counts: [usize; 3],
+  /// Switchable inter blocks with integer or fractional luma motion, respectively.
+  #[serde(default)]
+  pub interp_motion_counts: [usize; 2],
+  /// Coded inter frames using regular, smooth, sharp, or switchable filters.
+  /// Packet statistics cover the displayed frame. A show-existing packet
+  /// contributes no new frame header choice.
+  #[serde(default)]
+  pub interp_frame_counts: [usize; 4],
   #[cfg(test)]
   #[serde(skip)]
   pub(crate) interp_filter_masks: [u16; 2],
@@ -44,6 +55,9 @@ impl Default for EncoderStats {
     let luma_pred_mode_counts = [0; PREDICTION_MODES];
     let chroma_pred_mode_counts = [0; PREDICTION_MODES];
     EncoderStats {
+      interp_filter_counts: [0; 3],
+      interp_motion_counts: [0; 2],
+      interp_frame_counts: [0; 4],
       #[cfg(test)]
       interp_filter_masks: [0; 2],
       #[cfg(test)]
@@ -93,6 +107,21 @@ impl AddAssign<&Self> for EncoderStats {
       *s += v;
     }
     self.skip_block_count += rhs.skip_block_count;
+    for (s, v) in
+      self.interp_motion_counts.iter_mut().zip(rhs.interp_motion_counts)
+    {
+      *s += v;
+    }
+    for (s, v) in
+      self.interp_filter_counts.iter_mut().zip(rhs.interp_filter_counts)
+    {
+      *s += v;
+    }
+    for (s, v) in
+      self.interp_frame_counts.iter_mut().zip(rhs.interp_frame_counts)
+    {
+      *s += v;
+    }
     #[cfg(test)]
     {
       self.inferred_global_modes |= rhs.inferred_global_modes;

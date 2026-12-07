@@ -1125,8 +1125,39 @@ pub fn rdo_mode_decision<T: Pixel>(
   }
 }
 
-/// Rank distinct luma predictions. Filters on an integer axis give the same
-/// prediction, so retain only the least expensive spelling of each pair.
+/// The smallest independently moving chroma region is 2x2 in 4:2:0.
+fn interp_satd<T: Pixel>(
+  src: &PlaneRegion<'_, T>, dst: &PlaneRegion<'_, T>, w: usize, h: usize,
+  bit_depth: usize, cpu: CpuFeatureLevel,
+) -> u32 {
+  if w.min(h) >= 4 {
+    // The 8-bit AArch64 4x8 SATD kernel overwrites callee-saved d8.
+    #[cfg(target_arch = "aarch64")]
+    let cpu = if w == 4 && h == 8 && std::mem::size_of::<T>() == 1 {
+      CpuFeatureLevel::RUST
+    } else {
+      cpu
+    };
+    return get_satd(src, dst, w, h, bit_depth, cpu);
+  }
+  let mut sum = 0;
+  for y in (0..h).step_by(2) {
+    for x in (0..w).step_by(2) {
+      let diff = |y: usize, x: usize| {
+        Into::<i32>::into(src[y][x]) - Into::<i32>::into(dst[y][x])
+      };
+      let (a, b) = (diff(y, x), diff(y, x + 1));
+      let (c, d) = (diff(y + 1, x), diff(y + 1, x + 1));
+      sum += (a + b + c + d).unsigned_abs()
+        + (a + b - c - d).unsigned_abs()
+        + (a - b + c - d).unsigned_abs()
+        + (a - b - c + d).unsigned_abs();
+    }
+  }
+  (sum + 1) >> 1
+}
+
+/// Rank distinct predictions, retaining the cheapest syntax for equivalent pairs.
 fn rank_interp_filters<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>, cw: &ContextWriter,
   bsize: BlockSize, tile_bo: TileBlockOffset, mode: PredictionMode,
@@ -1140,8 +1171,12 @@ fn rank_interp_filters<T: Pixel>(
     return std::iter::once([FilterMode::REGULAR; 2]).collect();
   }
   let refs = if mode.is_compound() { 2 } else { 1 };
-  let vertical = mvs[..refs].iter().any(|mv| mv.row & 7 != 0);
-  let horizontal = mvs[..refs].iter().any(|mv| mv.col & 7 != 0);
+  let chroma_sampling = fi.sequence.chroma_sampling;
+  let planes = if chroma_sampling == ChromaSampling::Cs400 { 1 } else { 3 };
+  let PlaneConfig { xdec, ydec, .. } = ts.input.planes[planes - 1].cfg;
+  let vertical = mvs[..refs].iter().any(|mv| mv.row & ((8 << ydec) - 1) != 0);
+  let horizontal =
+    mvs[..refs].iter().any(|mv| mv.col & ((8 << xdec) - 1) != 0);
   let modes = [FilterMode::REGULAR, FilterMode::SMOOTH, FilterMode::SHARP];
   let mut choices = [[None; 3]; 3];
   for (y, &v) in modes.iter().enumerate() {
@@ -1157,40 +1192,70 @@ fn rank_interp_filters<T: Pixel>(
   }
 
   let tile_rect = ts.tile_rect();
-  let po = tile_bo.plane_offset(ts.rec.planes[0].plane_cfg);
-  let source =
-    ts.input_tile.planes[0].subregion(Area::BlockStartingAt { bo: tile_bo.0 });
+  let block_scale = f64::from(spatiotemporal_scale(
+    fi,
+    ts.to_frame_block_offset(tile_bo),
+    bsize,
+  ));
+  let shared_chroma = has_chroma(tile_bo, bsize, xdec, ydec, chroma_sampling);
   let mut prediction = scratch.as_region_mut();
   let mut scores = ArrayVec::<_, 9>::new();
   for (pair, rate) in choices.into_iter().flatten().flatten() {
     if !vertical && !horizontal {
       return std::iter::once(pair).collect();
     }
-    mode.predict_inter(
-      fi,
-      tile_rect,
-      0,
-      po,
-      &mut prediction,
-      bsize.width(),
-      bsize.height(),
-      ref_frames,
-      mvs,
-      pair,
-      &mut ts.inter_compound_buffers,
-    );
-    let satd = get_satd(
-      &source,
-      &prediction.as_const(),
-      bsize.width(),
-      bsize.height(),
-      fi.sequence.bit_depth,
-      fi.cpu_feature_level,
-    );
-    // Use raw luma SATD and the subpel motion search's linear-domain
-    // multiplier. The entropy coder reports the rate in fractional bits.
+    let mut weighted_satd = 0.0;
+    for p in 0..planes {
+      let plane = &ts.input_tile.planes[p];
+      let &PlaneConfig { xdec, ydec, .. } = plane.plane_cfg;
+      let (part_w, part_h) = (bsize.width() >> xdec, bsize.height() >> ydec);
+      // A sub-8x8 owner predicts a whole 4x4 chroma region using its
+      // neighbours. Earlier partitions contribute only their own samples.
+      let (w, h, po) = if p == 0 || shared_chroma {
+        (part_w.max(4), part_h.max(4), tile_bo.plane_offset(plane.plane_cfg))
+      } else {
+        (
+          part_w,
+          part_h,
+          PlaneOffset {
+            x: ((tile_bo.0.x << MI_SIZE_LOG2) >> xdec) as isize,
+            y: ((tile_bo.0.y << MI_SIZE_LOG2) >> ydec) as isize,
+          },
+        )
+      };
+      crate::encoder::predict_inter_plane(
+        fi,
+        tile_rect.decimated(xdec, ydec),
+        p,
+        po,
+        &mut prediction,
+        w,
+        h,
+        part_w,
+        part_h,
+        mode,
+        ref_frames,
+        mvs,
+        pair,
+        &cw.bc.blocks.as_const(),
+        tile_bo,
+        &mut ts.inter_compound_buffers,
+      );
+      let source = plane.subregion(Area::StartingAt { x: po.x, y: po.y });
+      let satd = interp_satd(
+        &source,
+        &prediction.as_const(),
+        w,
+        h,
+        fi.sequence.bit_depth,
+        fi.cpu_feature_level,
+      );
+      weighted_satd += f64::from(satd) * f64::from(fi.dist_scale[p]);
+    }
+    // Use the block's mean temporal/activity importance and RDO plane weights.
+    // Full-resolution subpel ME uses half the linear-domain lambda per bit.
     let bits = f64::from(rate) / f64::from(1 << OD_BITRES);
-    let cost = f64::from(satd) + 0.5 * fi.me_lambda * bits;
+    let cost = weighted_satd * block_scale + 0.5 * fi.me_lambda * bits;
     scores.push((pair, cost));
   }
   scores.sort_by(|a, b| a.1.total_cmp(&b.1));

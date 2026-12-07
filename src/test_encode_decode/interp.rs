@@ -5,12 +5,46 @@ use crate::encoder::Tune;
 #[derive(Copy, Clone, Debug)]
 enum Clip {
   Pan,
+  Skyline { q: usize, grain: bool },
   IntegerPatches,
   FractionalPatches,
 }
 
 const WIDTH: usize = 96;
 const HEIGHT: usize = 64;
+
+// A slow horizontal pan across a flat-colour skyline with crisp rooflines
+// and windows. The scene is sampled directly at each integer displacement.
+fn skyline<T: Pixel>(
+  frame: &mut Frame<T>, number: usize, depth: usize, grain: bool,
+) {
+  let mut rng = ChaChaRng::seed_from_u64(number as u64);
+  let colours =
+    [[192, 148, 101], [66, 119, 143], [109, 103, 152], [215, 103, 136]];
+  for (p, plane) in frame.planes.iter_mut().enumerate() {
+    let (stride, xd, yd) = (plane.cfg.stride, plane.cfg.xdec, plane.cfg.ydec);
+    for (y, row) in
+      plane.data_origin_mut().chunks_mut(stride).take(HEIGHT >> yd).enumerate()
+    {
+      for (x, pixel) in row[..WIDTH >> xd].iter_mut().enumerate() {
+        let x = (x << xd) + number;
+        let y = y << yd;
+        let building = x / 19;
+        let roof = 12 + (building * 11 + 7) % 25;
+        let colour = if y < roof {
+          0
+        } else if x % 19 > 2 && x % 6 < 3 && (y - roof) % 8 < 4 {
+          3
+        } else {
+          1 + building % 2
+        };
+        let noise = if grain { rng.random_range(-20..=20) } else { 0 };
+        *pixel =
+          T::cast_from(((colours[colour][p] + noise) << (depth - 8)) as u16);
+      }
+    }
+  }
+}
 
 fn moving_frame<T: Pixel>(frame: &mut Frame<T>, number: usize, depth: usize) {
   use std::f64::consts::TAU;
@@ -78,6 +112,7 @@ struct ClipResult {
   psnr: f64,
   pair_mask: u16,
   inferred_global_modes: u8,
+  frame_counts: [usize; 4],
 }
 
 fn encode_clip<T: Pixel>(
@@ -86,6 +121,7 @@ fn encode_clip<T: Pixel>(
 ) -> ClipResult {
   let (width, height, frames, quantizer) = match clip {
     Clip::Pan => (WIDTH, HEIGHT, 13, 72),
+    Clip::Skyline { q, .. } => (WIDTH, HEIGHT, 17, q),
     Clip::IntegerPatches => (192, 160, 17, 64),
     Clip::FractionalPatches => (192, 160, 17, 72),
   };
@@ -112,6 +148,7 @@ fn encode_clip<T: Pixel>(
     let mut frame = ctx.new_frame();
     match clip {
       Clip::Pan => moving_frame(&mut frame, n, depth),
+      Clip::Skyline { grain, .. } => skyline(&mut frame, n, depth, grain),
       Clip::IntegerPatches => patch_frame(
         &mut frame,
         n,
@@ -136,6 +173,7 @@ fn encode_clip<T: Pixel>(
   let mut pair_mask = 0;
   let mut compound_mask = 0;
   let mut inferred_global_modes = 0;
+  let mut frame_counts = [0; 4];
   loop {
     let pkt = match ctx.receive_packet() {
       Ok(pkt) => pkt,
@@ -151,6 +189,11 @@ fn encode_clip<T: Pixel>(
     pair_mask |= single | compound;
     compound_mask |= compound;
     inferred_global_modes |= pkt.enc_stats.inferred_global_modes;
+    for (count, n) in
+      frame_counts.iter_mut().zip(pkt.enc_stats.interp_frame_counts)
+    {
+      *count += n;
+    }
     let rec = pkt.rec.unwrap();
     let source = &inputs[pkt.input_frameno as usize];
     for (src, dst) in source.planes.iter().zip(&rec.planes) {
@@ -177,7 +220,9 @@ fn encode_clip<T: Pixel>(
   }
   assert_eq!(shown, frames);
   assert!(inter > frames / 2);
-  assert_ne!(compound_mask, 0, "clip did not exercise compound prediction");
+  if !matches!(clip, Clip::Skyline { .. }) {
+    assert_ne!(compound_mask, 0, "clip did not exercise compound prediction");
+  }
   if let Some(dec) = &mut dec {
     if !fifo.is_empty() {
       assert!(matches!(
@@ -198,14 +243,22 @@ fn encode_clip<T: Pixel>(
   let peak = ((1 << depth) - 1) as f64;
   let psnr =
     10.0 * (peak * peak * samples as f64 / squared_error as f64).log10();
-  ClipResult { ivf_bytes, psnr, pair_mask, inferred_global_modes }
+  ClipResult {
+    ivf_bytes,
+    psnr,
+    pair_mask,
+    inferred_global_modes,
+    frame_counts,
+  }
 }
 
 #[cfg_attr(feature = "decode_test", interpolate_test(aom, "aom"))]
 #[cfg_attr(feature = "decode_test_dav1d", interpolate_test(dav1d, "dav1d"))]
 fn switchable_interpolation_reconstruction(decoder: &str) {
   for speed in [0, 6] {
-    for sampling in [ChromaSampling::Cs420, ChromaSampling::Cs444] {
+    for sampling in
+      [ChromaSampling::Cs420, ChromaSampling::Cs422, ChromaSampling::Cs444]
+    {
       encode_clip::<u8>(
         Clip::Pan,
         speed,
@@ -248,6 +301,32 @@ fn switchable_interpolation_identity_global(decoder: &str) {
 
 #[test]
 fn switchable_interpolation_size_and_psnr() {
+  for grain in [false, true] {
+    for q in [60, 100, 150] {
+      let clip = Clip::Skyline { q, grain };
+      let encode = |on| {
+        encode_clip::<u8>(
+          clip,
+          6,
+          8,
+          ChromaSampling::Cs420,
+          on,
+          Tune::Psychovisual,
+          None,
+        )
+      };
+      let off = encode(false);
+      let on = encode(true);
+      eprintln!("{clip:?}: off {} bytes {:.5} dB, on {} bytes {:.5} dB, frame modes {:?}", off.ivf_bytes, off.psnr, on.ivf_bytes, on.psnr, on.frame_counts);
+      if !grain {
+        assert!(on.ivf_bytes <= off.ivf_bytes && on.psnr >= off.psnr);
+      }
+    }
+  }
+}
+
+#[test]
+fn switchable_interpolation_fractional_motion() {
   for (clip, tune) in
     [(Clip::FractionalPatches, Tune::Psychovisual), (Clip::Pan, Tune::Psnr)]
   {
