@@ -14,6 +14,8 @@ use std::sync::Arc;
 
 use interpolate_name::interpolate_test;
 
+mod twopass;
+
 fn setup_config(
   w: usize, h: usize, speed: u8, quantizer: usize, bit_depth: usize,
   chroma_sampling: ChromaSampling, min_keyint: u64, max_keyint: u64,

@@ -489,6 +489,11 @@ pub struct RCState {
   // PASS_2_PLUS_1 => 2nd pass of 2-pass encoding, but also emitting pass 1
   //  data again.
   twopass_state: i32,
+  // Observed second-to-first-pass log scale ratio by frame subtype.
+  pass2_scale_delta: [Option<IIRBessel2>; FRAME_NSUBTYPES],
+  // Target bits earned for displayed frames minus all bits actually coded.
+  // Unlike virtual buffer fullness this stream balance is never clipped.
+  pass2_balance: i64,
   // The log of the number of pixels in a frame in Q57 format.
   log_npixels: i64,
   // The target average bits per Temporal Unit (input frame).
@@ -782,6 +787,8 @@ impl RCState {
       cap_underflow: false,
       pass1_log_base_q: 0,
       twopass_state: PASS_SINGLE,
+      pass2_scale_delta: std::array::from_fn(|_| None),
+      pass2_balance: 0,
       log_npixels: blog64(npixels),
       bits_per_tu,
       reservoir_fullness: reservoir_target,
@@ -888,6 +895,9 @@ impl RCState {
       let mut log_scale: [i64; FRAME_NSUBTYPES] = self.log_scale;
       let mut reservoir_tus = self.reservoir_frame_delay.min(self.ntus_left);
       let mut reservoir_frames = 0;
+      let terminal = self.is_second_pass() && reservoir_tus == self.ntus_left;
+      let mut calibration =
+        if terminal { self.pass2_scale_delta[fti].as_ref() } else { None };
       let mut log_cur_scale = (self.scalefilter[fti].y[0] as i64) << 33;
       match self.twopass_state {
         // First pass of 2-pass mode: use a fixed base quantizer.
@@ -910,23 +920,8 @@ impl RCState {
           for ftj in 0..FRAME_NSUBTYPES {
             reservoir_frames += scale_window_nframes[ftj];
           }
-          // If we're approaching the end of the file, add some slack to keep
-          //  us from slamming into a rail.
-          // Our rate accuracy goes down, but it keeps the result sensible.
-          // We position the target where the first forced keyframe beyond the
-          //  end of the file would be (for consistency with 1-pass mode).
-          // TODO: let mut buf_pad = self.reservoir_frame_delay.min(...);
-          // if buf_delay < buf_pad {
-          //   buf_pad -= buf_delay;
-          // }
-          // else ...
-          // Otherwise, search for the last keyframe in the buffer window and
-          //  target that.
-          // Currently we only do this when using a finite buffer.
-          // We could save the position of the last keyframe in the stream in
-          //  the summary data and do it with a whole-file buffer as well, but
-          //  it isn't likely to make a difference.
-          if !self.frame_metrics.is_empty() {
+          // SAH: calculate_total_gf_group_bits budgets the final group from the remaining measured frames.
+          if !self.frame_metrics.is_empty() && reservoir_tus < self.ntus_left {
             let mut fm_tail = self.frame_metrics_head + self.nframe_metrics;
             if fm_tail >= self.frame_metrics.len() {
               fm_tail -= self.frame_metrics.len();
@@ -969,39 +964,24 @@ impl RCState {
           //  someone changed some encoding parameters), remove that scale
           //  estimate.
           // We'll add a replacement for the correct frame type below.
-          if self.cur_metrics.fti != fti {
+          let current =
+            self.pass2_data_ready && output_frameno == ctx.output_frameno;
+          if current && self.cur_metrics.fti != fti {
+            // A replacement subtype already uses its observed second-pass scale.
+            calibration = None;
+            nframes[self.cur_metrics.fti] -= 1;
+            nframes[fti] += 1;
             scale_window_nframes[self.cur_metrics.fti] -= 1;
             if self.cur_metrics.fti != FRAME_SUBTYPE_SEF {
               scale_window_sum[self.cur_metrics.fti] -=
                 bexp_q24(self.cur_metrics.log_scale_q24);
+            } else {
+              reservoir_frames += 1;
             }
-          } else {
-            log_cur_scale = (self.cur_metrics.log_scale_q24 as i64) << 33;
+          } else if current {
+            log_cur_scale = q24_to_q57(self.cur_metrics.log_scale_q24);
           }
-          // If we're approaching the end of the file, add some slack to keep
-          //  us from slamming into a rail.
-          // Our rate accuracy goes down, but it keeps the result sensible.
-          // We position the target where the first forced keyframe beyond the
-          //  end of the file would be (for consistency with 1-pass mode).
-          if reservoir_tus >= self.ntus_left
-            && self.ntus_total as u64
-              > ctx.gop_input_frameno_start[&output_frameno]
-          {
-            let nfinal_gop_tus = self.ntus_total
-              - (ctx.gop_input_frameno_start[&output_frameno] as i32);
-            if ctx.config.max_key_frame_interval as i32 > nfinal_gop_tus {
-              let reservoir_pad = (ctx.config.max_key_frame_interval as i32
-                - nfinal_gop_tus)
-                .min(self.reservoir_frame_delay - reservoir_tus);
-              let (guessed_reservoir_frames, guessed_reservoir_tus) = ctx
-                .guess_frame_subtypes(
-                  &mut nframes,
-                  reservoir_tus + reservoir_pad,
-                );
-              reservoir_frames = guessed_reservoir_frames;
-              reservoir_tus = guessed_reservoir_tus;
-            }
-          }
+
           // Blend in the low-pass filtered scale according to how many
           //  frames of each type we need to add compared to the actual sums in
           //  our window.
@@ -1014,6 +994,9 @@ impl RCState {
             } else {
               -self.log_npixels
             };
+          }
+          if !current && nframes[fti] > 0 {
+            log_cur_scale = log_scale[fti];
           }
         }
         // Single pass.
@@ -1030,14 +1013,16 @@ impl RCState {
           // TODO: Scale for VFR.
         }
       }
-      // If we've been missing our target, add a penalty term.
-      let rate_bias = (self.rate_bias / (self.nencoded_frames + 100))
-        * (reservoir_frames as i64);
-      // rate_total is the total bits available over the next
-      //  reservoir_tus TUs.
-      let rate_total = self.reservoir_fullness - self.reservoir_target
-        + rate_bias
-        + (reservoir_tus as i64) * self.bits_per_tu;
+      // SAH: vbr_rate_correction apportions the outstanding balance over frames actually left.
+      let balance = if terminal {
+        self.pass2_balance
+      } else {
+        let bias = (self.rate_bias / (self.nencoded_frames + 100))
+          * i64::from(reservoir_frames);
+        self.reservoir_fullness - self.reservoir_target + bias
+      };
+      let rate_total =
+        balance.saturating_add(i64::from(reservoir_tus) * self.bits_per_tu);
       // Find a target quantizer that meets our rate target for the
       //  specific mix of frame types we'll have over the next
       //  reservoir_frame frames.
@@ -1093,7 +1078,11 @@ impl RCState {
       // If this was not one of the initial frames, limit the change in
       //  base quantizer to within [0.8*Q, 1.2*Q] where Q is the previous
       //  frame's base quantizer.
-      if let Some(prev_log_base_q) = maybe_prev_log_base_q {
+      // SAH: vbr_rate_correction spends the correction on remaining frames;
+      // only show-existing packets can follow the last adjustable frame.
+      if let Some(prev_log_base_q) =
+        maybe_prev_log_base_q.filter(|_| !(terminal && reservoir_frames == 1))
+      {
         log_base_q = clamp(
           log_base_q,
           prev_log_base_q - 0xA4_D3C2_5E68_DC58,
@@ -1104,6 +1093,29 @@ impl RCState {
       let mut log_q = ((log_base_q + (1i64 << 11)) >> 12)
         * (MQP_Q12[fti] as i64)
         + self.dqp[fti];
+      // SAH: av1_gop_bit_allocation_same_pred preserves the measured first-pass
+      // proportions. Convert this frame's share to Q using its observed scale.
+      if let Some(filter) = calibration {
+        let correction = i128::from(filter.y[0]) << 33;
+        log_cur_scale = (i128::from(log_cur_scale) + correction)
+          .clamp(i128::from(i64::MIN), i128::from(q57(16)))
+          as i64;
+        let exp = i128::from(self.exp[fti]);
+        if exp > 0 {
+          let lower =
+            self.calc_flat_quantizer(self.ac_qi_min, bit_depth, fti).1;
+          let upper = self
+            .calc_flat_quantizer(
+              self.maybe_ac_qi_max.unwrap_or(255),
+              bit_depth,
+              fti,
+            )
+            .1;
+          log_q = (i128::from(log_q) + (correction << 6) / exp)
+            .clamp(i128::from(lower), i128::from(upper))
+            as i64;
+        }
+      }
       // The above allocation looks only at the total rate we'll accumulate
       //  in the next reservoir_frame_delay frames.
       // However, we could overflow the bit reservoir on the very next
@@ -1264,9 +1276,17 @@ impl RCState {
         }
       }
       let log_scale_q24 = q57_to_q24(log_scale);
+      // Match the two pass measurements before advancing the first-pass cursor.
+      let mut pass2_delta = None;
       // Special two-pass processing.
       if self.twopass_state == PASS_2 || self.twopass_state == PASS_2_PLUS_1 {
-        // Pass 2 mode:
+        // Calibrate the first-pass scales against the bits actually produced at
+        // the second-pass quantizer. The existing first trial of each subtype
+        // supplies a measurement before committing its first real frame.
+        if fti < FRAME_NSUBTYPES && fti == self.cur_metrics.fti && bits > 0 {
+          pass2_delta =
+            Some(log_scale_q24.saturating_sub(self.cur_metrics.log_scale_q24));
+        }
         if !trial {
           // Move the current metrics back one frame.
           self.prev_metrics = self.cur_metrics;
@@ -1334,6 +1354,25 @@ impl RCState {
           self.log_scale[fti] =
             q24_to_q57(self.scalefilter[fti].update(log_scale_q24));
         }
+        // Use the same subtype filter and startup rules as the native rate model.
+        if let Some(sample) = pass2_delta {
+          let model = &self.scalefilter[fti];
+          match &mut self.pass2_scale_delta[fti] {
+            Some(filter) if !trial && self.nframes[fti] > 0 => {
+              filter.c = model.c;
+              filter.g = model.g;
+              filter.update(sample);
+            }
+            slot => {
+              *slot = Some(IIRBessel2 {
+                c: model.c,
+                g: model.g,
+                x: [sample; 2],
+                y: [sample; 2],
+              });
+            }
+          }
+        }
         // If this frame busts our budget, it must be dropped.
         if droppable && self.reservoir_fullness + self.bits_per_tu < bits {
           // TODO: Adjust VFR rate based on drop count.
@@ -1350,6 +1389,12 @@ impl RCState {
         // Increment the frame count for filter adaptation purposes.
         if !trial && self.nframes[fti] < i32::MAX {
           self.nframes[fti] += 1;
+        }
+        if self.is_second_pass() {
+          // SAH: svt_av1_twopass_postencode_update accrues target minus actual coded bits.
+          let earned = if show_frame { self.bits_per_tu } else { 0 };
+          self.pass2_balance =
+            self.pass2_balance.saturating_add(earned - bits);
         }
         self.reservoir_fullness -= bits;
         if show_frame {
@@ -1374,8 +1419,18 @@ impl RCState {
     dropped
   }
 
-  pub const fn needs_trial_encode(&self, fti: usize) -> bool {
-    self.target_bitrate > 0 && self.nframes[fti] == 0
+  pub(crate) const fn is_second_pass(&self) -> bool {
+    matches!(self.twopass_state, PASS_2 | PASS_2_PLUS_1)
+  }
+
+  pub fn needs_trial_encode(&self, fti: usize) -> bool {
+    // SAH: vbr_rate_correction assigns the remaining error to the frames left.
+    // Use the native trial measurement for the final adjustable frame, when
+    // only fixed-size show-existing packets can follow it.
+    self.target_bitrate > 0
+      && (self.nframes[fti] == 0
+        || (self.is_second_pass()
+          && self.nframes_left[..FRAME_NSUBTYPES].iter().sum::<i32>() == 1))
   }
 
   pub(crate) const fn ready(&self) -> bool {
@@ -1805,5 +1860,27 @@ impl RCState {
       }
     }
     Ok(consumed)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn twopass_final_trial_precedes_show_existing_packets() {
+    let mut rc = RCState::new(64, 64, 30, 1, 180_000, None, 0, 30, None, true);
+    rc.nframes[FRAME_SUBTYPE_P] = 2;
+    rc.nframes_left[FRAME_SUBTYPE_P] = 1;
+    rc.nframes_left[FRAME_SUBTYPE_SEF] = 3;
+    assert!(!rc.needs_trial_encode(FRAME_SUBTYPE_P));
+
+    for pass in [PASS_2, PASS_2_PLUS_1] {
+      rc.twopass_state = pass;
+      rc.nframes_left[FRAME_SUBTYPE_B4] = 1;
+      assert!(!rc.needs_trial_encode(FRAME_SUBTYPE_P));
+      rc.nframes_left[FRAME_SUBTYPE_B4] = 0;
+      assert!(rc.needs_trial_encode(FRAME_SUBTYPE_P));
+    }
   }
 }

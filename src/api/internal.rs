@@ -1553,7 +1553,7 @@ impl<T: Pixel> ContextInner<T> {
     }
 
     let fti = frame_data.fi.get_frame_subtype();
-    let qps = self.rc_state.select_qi(
+    let mut qps = self.rc_state.select_qi(
       self,
       cur_output_frameno,
       fti,
@@ -1573,14 +1573,18 @@ impl<T: Pixel> ContextInner<T> {
         true,
         false,
       );
-      let qps = self.rc_state.select_qi(
+      let adjusted = self.rc_state.select_qi(
         self,
         cur_output_frameno,
         fti,
         self.maybe_prev_log_base_q,
         log_isqrt_mean_scale,
       );
-      frame_data.fi.set_quantizers(&qps);
+      frame_data.fi.set_quantizers(&adjusted);
+      if self.rc_state.is_second_pass() {
+        // Charge the final encode at the quantizer used after the calibration trial.
+        qps = adjusted;
+      }
     }
 
     let data =
