@@ -238,11 +238,14 @@ pub(crate) mod rust {
   fn get_filter(
     mode: FilterMode, frac: i32, length: usize,
   ) -> [i32; SUBPEL_FILTER_SIZE] {
+    // Blocks of 4 or less use the 4-tap filters: smooth keeps smooth, and
+    // regular and sharp both use regular (AV1 spec 7.11.3.4).
     let filter_idx = if mode == FilterMode::BILINEAR || length > 4 {
       mode as usize
+    } else if mode == FilterMode::SMOOTH {
+      5
     } else {
-      // Regular and sharp share the four-tap kernel on a short axis.
-      4 + (mode == FilterMode::SMOOTH) as usize
+      4
     };
     SUBPEL_FILTERS[filter_idx][frac as usize]
   }

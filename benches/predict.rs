@@ -120,6 +120,55 @@ pub fn pred_bench(c: &mut Criterion) {
   bench_pred_fn(c, "intra_paeth_4x4_u8", |b: &mut Bencher| {
     intra_bench::<u8>(b, PredictionMode::PAETH_PRED, PredictionVariant::BOTH)
   });
+  for (name, mode, angle) in [
+    ("z1", PredictionMode::D67_PRED, 64),
+    ("z2", PredictionMode::D135_PRED, 138),
+    ("z3", PredictionMode::D203_PRED, 206),
+  ] {
+    for tx_size in [TxSize::TX_8X8, TxSize::TX_16X16, TxSize::TX_32X32] {
+      let id =
+        format!("intra_{name}_{}x{}_u8", tx_size.width(), tx_size.height());
+      bench_pred_fn(c, &id, move |b: &mut Bencher| {
+        intra_directional_bench::<u8>(b, mode, angle, tx_size)
+      });
+      let id =
+        format!("intra_{name}_{}x{}", tx_size.width(), tx_size.height());
+      bench_pred_fn(c, &id, move |b: &mut Bencher| {
+        intra_directional_bench::<u16>(b, mode, angle, tx_size)
+      });
+    }
+  }
+}
+
+pub fn intra_directional_bench<T: Pixel>(
+  b: &mut Bencher, mode: PredictionMode, angle: isize, tx_size: TxSize,
+) {
+  let mut rng = ChaChaRng::from_seed([0; 32]);
+  let edge_buf = Aligned::from_fn(|_| T::cast_from(rng.random::<u8>()));
+  let edge_buf = IntraEdge::mock(&edge_buf);
+  let mut block = Plane::from_slice(
+    &vec![T::cast_from(0); tx_size.width() * tx_size.height()],
+    tx_size.width(),
+  );
+  let cpu = CpuFeatureLevel::default();
+  let bitdepth = match T::type_enum() {
+    PixelType::U8 => 8,
+    PixelType::U16 => 10,
+  };
+  b.iter(|| {
+    dispatch_predict_intra::<T>(
+      mode,
+      PredictionVariant::BOTH,
+      &mut block.as_region_mut(),
+      tx_size,
+      bitdepth,
+      &[],
+      angle,
+      Some(IntraEdgeFilterParameters::default()),
+      &edge_buf,
+      cpu,
+    );
+  })
 }
 
 pub fn intra_bench<T: Pixel>(
