@@ -1,6 +1,7 @@
 use super::*;
 use crate::rdo::frame_loop_plane_error;
 use rayon::prelude::*;
+use std::cmp::Reverse;
 
 const STRENGTHS: usize = 64;
 const DAMPINGS: usize = 4;
@@ -138,51 +139,76 @@ fn best_addition(
   if existing.is_empty() {
     // With one pair all blocks use the same two strengths. The two sums
     // separate exactly, without evaluating 4096 combinations.
-    let y = (0..STRENGTHS)
-      .min_by_key(|&i| blocks.iter().map(|b| b.y[i]).sum::<u64>())
+    let (_, y) = (0..STRENGTHS)
+      .into_par_iter()
+      .map(|i| (blocks.iter().map(|b| b.y[i]).sum::<u64>(), i))
+      .min()
       .unwrap();
-    let uv = (0..uv_count)
-      .min_by_key(|&i| blocks.iter().map(|b| b.uv[i]).sum::<u64>())
+    let (_, uv) = (0..uv_count)
+      .into_par_iter()
+      .map(|i| (blocks.iter().map(|b| b.uv[i]).sum::<u64>(), i))
+      .min()
       .unwrap();
     return (y as u8, uv as u8);
   }
 
-  let mut gains = [[0u64; STRENGTHS]; STRENGTHS];
-  for block in blocks {
-    let (_, current) = block.closest(existing);
-    let uv_min = *block.uv[..uv_count].iter().min().unwrap();
-    for (&y, row) in block.y.iter().zip(&mut gains) {
-      if y + uv_min < current {
-        let threshold = current - y;
-        for (gain, &uv) in row.iter_mut().zip(&block.uv[..uv_count]) {
-          *gain += threshold.saturating_sub(uv);
+  let bounds: Vec<_> = blocks
+    .iter()
+    .map(|&block| {
+      let (_, current) = block.closest(existing);
+      let uv_min = *block.uv[..uv_count].iter().min().unwrap();
+      (block, current, current.saturating_sub(uv_min))
+    })
+    .collect();
+
+  // Each job owns contiguous luma rows. Keep the chroma loop contiguous so
+  // every candidate in a row reuses the same per-block bounds and UV errors.
+  const ROWS: usize = 4;
+  let (_, y, uv) = (0..STRENGTHS / ROWS)
+    .into_par_iter()
+    .map(|group| {
+      let first = group * ROWS;
+      let mut gains = [[0u64; STRENGTHS]; ROWS];
+      for &(block, current, max_y) in &bounds {
+        for (row, &y) in gains.iter_mut().zip(&block.y[first..first + ROWS]) {
+          if y < max_y {
+            let threshold = current - y;
+            for (gain, &uv) in row[..uv_count].iter_mut().zip(&block.uv) {
+              *gain += threshold.saturating_sub(uv);
+            }
+          }
         }
       }
-    }
-  }
-  let mut best = (0, 0);
-  let mut max_gain = 0;
-  for (y, row) in gains.iter().enumerate() {
-    for (uv, &gain) in row[..uv_count].iter().enumerate() {
-      if gain > max_gain {
-        max_gain = gain;
-        best = (y as u8, uv as u8);
-      }
-    }
-  }
-  best
+      gains
+        .iter()
+        .enumerate()
+        .flat_map(|(row, gains)| {
+          gains[..uv_count].iter().enumerate().map(move |(uv, &gain)| {
+            (Reverse(gain), (first + row) as u8, uv as u8)
+          })
+        })
+        .min()
+        .unwrap()
+    })
+    .min()
+    .unwrap();
+  (y, uv)
 }
 
 fn select_table(
   blocks: &[&StrengthErrors], lambda: f64, chroma: bool,
 ) -> (f64, u8, [Pair; 8]) {
   let mut best = (f64::INFINITY, 0, [(0, 0); 8]);
+  // Every size starts with the same greedy prefix before its refinement.
+  let mut seed = [(0, 0); 8];
+  let mut seed_len = 0;
   for bits in 0..=3 {
     let n = 1 << bits;
-    let mut pairs = [(0, 0); 8];
-    for i in 0..n {
-      pairs[i] = best_addition(blocks, &pairs[..i], chroma);
+    for i in seed_len..n {
+      seed[i] = best_addition(blocks, &seed[..i], chroma);
     }
+    seed_len = n;
+    let mut pairs = seed;
     // Full joint search cycles through the table four times. An unchanged
     // pass is a fixed point since every replacement has a deterministic tie.
     if n > 1 {
@@ -208,10 +234,27 @@ fn select_table(
   best
 }
 
+fn select_damping(
+  measured: &[MeasuredBlock], lambda: f64, chroma: bool,
+) -> (f64, usize, u8, [Pair; 8]) {
+  (0..DAMPINGS)
+    .into_par_iter()
+    .map(|d| {
+      let errors: Vec<_> = measured.iter().map(|b| &b.errors[d]).collect();
+      let (cost, bits, pairs) = select_table(&errors, lambda, chroma);
+      (cost, d, bits, pairs)
+    })
+    .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+    .unwrap()
+}
+
 pub(crate) fn search_frame_cdef<T: Pixel>(
   fi: &FrameInvariants<T>, deblocked: &Frame<T>, source: &Frame<T>,
   blocks: &mut FrameBlocks,
 ) -> CdefDecision {
+  // A 128×128 superblock signals an index for each of its four 64×64 units.
+  // Split measurement, index storage and filter application by unit before enabling it.
+  debug_assert!(!fi.sequence.use_128x128_superblock);
   let sb_cols = blocks.cols.div_ceil(MIB_SIZE);
   let sb_rows = blocks.rows.div_ceil(MIB_SIZE);
   let measured: Vec<_> = (0..sb_cols * sb_rows)
@@ -225,15 +268,7 @@ pub(crate) fn search_frame_cdef<T: Pixel>(
     })
     .collect();
   let chroma = fi.sequence.chroma_sampling != Cs400;
-  let mut best = (f64::INFINITY, 0, 0, [(0, 0); 8]);
-  for d in 0..DAMPINGS {
-    let errors: Vec<_> = measured.iter().map(|b| &b.errors[d]).collect();
-    let (cost, bits, pairs) = select_table(&errors, fi.lambda, chroma);
-    if cost < best.0 {
-      best = (cost, d, bits, pairs);
-    }
-  }
-  let (_, d, bits, pairs) = best;
+  let (_, d, bits, pairs) = select_damping(&measured, fi.lambda, chroma);
   let mut tb = blocks.as_tile_blocks_mut();
   let mut directions = Vec::with_capacity(measured.len());
   for block in measured {
@@ -288,6 +323,75 @@ mod tests {
     }
     let (_, bits, _) = select_table(&blocks, 1000.0, true);
     assert_eq!(bits, 0);
+  }
+
+  #[test]
+  fn cdef_table_rate_matches_header_and_index_literals() {
+    for chroma in [false, true] {
+      for bits in 0..=3 {
+        let n = 1 << bits;
+        let blocks: Vec<_> =
+          (0..n).map(|i| preferred(i, if chroma { i } else { 0 })).collect();
+        let blocks: Vec<_> = blocks.iter().collect();
+        let (cost, chosen, _) = select_table(&blocks, 1.0, chroma);
+        assert_eq!(chosen, bits as u8);
+        // Every block can reach zero distortion, so only literal bits remain.
+        let header = 2 + 2 + n * 6 * if chroma { 2 } else { 1 };
+        assert_eq!(cost, (header + blocks.len() * bits) as f64);
+      }
+    }
+  }
+
+  #[test]
+  fn cdef_parallel_selection_matches_serial_candidates() {
+    // Nonuniform errors with repeated minima across row groups and UV indices.
+    let measured: Vec<_> = (0..21)
+      .map(|i| MeasuredBlock {
+        sbo: ZERO_SB,
+        directions: CdefDirections { dir: [[0; 8]; 8], var: [[0; 8]; 8] },
+        errors: std::array::from_fn(|d| StrengthErrors {
+          y: std::array::from_fn(|y| {
+            ((i * 3 + y % 23) % 17 * 3 + usize::from(d == 0)) as u64
+          }),
+          uv: std::array::from_fn(|uv| ((i * 7 + uv % 29) % 19 * 2) as u64),
+        }),
+      })
+      .collect();
+    let blocks: Vec<_> = measured.iter().map(|b| &b.errors[1]).collect();
+    let existing = [(11, 14), (22, 7)];
+    let expected = |chroma: bool| {
+      let uv_count = if chroma { STRENGTHS } else { 1 };
+      (0..STRENGTHS)
+        .flat_map(|y| (0..uv_count).map(move |uv| (y, uv)))
+        .map(|(y, uv)| {
+          let distortion = blocks
+            .iter()
+            .map(|b| {
+              let next = b.y[y] + b.uv[uv];
+              existing
+                .iter()
+                .map(|&(a, c)| b.y[a as usize] + b.uv[c as usize])
+                .fold(next, u64::min)
+            })
+            .sum::<u64>();
+          (distortion, (y as u8, uv as u8))
+        })
+        .min()
+        .unwrap()
+        .1
+    };
+    let mut first_table = None;
+    for threads in [1, 2, 4] {
+      let pool =
+        rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+      for chroma in [false, true] {
+        let pair = pool.install(|| best_addition(&blocks, &existing, chroma));
+        assert_eq!(pair, expected(chroma));
+      }
+      let table = pool.install(|| select_damping(&measured, 0.25, true));
+      assert_eq!(table.1, 1); // Dampings 4, 5 and 6 have identical error.
+      assert_eq!(*first_table.get_or_insert(table), table);
+    }
   }
 
   #[test]

@@ -5,11 +5,23 @@ use crate::api::SceneDetectionSpeed;
 const WIDTH: usize = 176;
 const HEIGHT: usize = 152;
 
+#[derive(Copy, Clone)]
+enum Clip {
+  Keyframe,
+  Reordered,
+  LowLatency,
+  TwoRegions,
+}
+
 fn cdef_packets<T: Pixel>(
   enabled: bool, q: usize, depth: usize, sampling: ChromaSampling,
-  tiles: usize, restoration: bool, frames: usize,
+  tiles: usize, restoration: bool, speed: u8, clip: Clip,
 ) -> Vec<Packet<T>> {
-  let mut enc = EncoderConfig::with_speed_preset(9);
+  let frames = match clip {
+    Clip::Keyframe | Clip::TwoRegions => 1,
+    Clip::Reordered | Clip::LowLatency => 5,
+  };
+  let mut enc = EncoderConfig::with_speed_preset(speed);
   enc.width = WIDTH;
   enc.height = HEIGHT;
   enc.bit_depth = depth;
@@ -17,7 +29,7 @@ fn cdef_packets<T: Pixel>(
   enc.quantizer = q;
   enc.tile_cols = tiles;
   enc.tile_rows = tiles;
-  enc.low_latency = frames == 1;
+  enc.low_latency = !matches!(clip, Clip::Reordered);
   enc.speed_settings.scene_detection_mode = SceneDetectionSpeed::None;
   enc.speed_settings.cdef = true;
   enc.speed_settings.lrf = restoration;
@@ -40,7 +52,12 @@ fn cdef_packets<T: Pixel>(
         for (x, pixel) in row[..w].iter_mut().enumerate() {
           let bx = (x << xd) / 64;
           let by = (y << yd) / 64;
-          let v = match (bx + 2 * by) % 3 {
+          let region = if matches!(clip, Clip::TwoRegions) {
+            usize::from(bx >= 1)
+          } else {
+            (bx + 2 * by) % 3
+          };
+          let v = match region {
             0 => 24 + 200 * ((x + 2 * y + 3 * t + pli) / 9 % 2),
             1 => {
               16 + ((x + 3 * y + t + 5 * pli) % 64) + rng.random_range(0..128)
@@ -65,7 +82,7 @@ fn cdef_packets<T: Pixel>(
     }
   }
   assert_eq!(packets.len(), frames);
-  assert_eq!(encoded_hidden, frames > 1);
+  assert_eq!(encoded_hidden, matches!(clip, Clip::Reordered));
   packets
 }
 
@@ -95,29 +112,27 @@ fn verify<T: Pixel>(
 fn reconstruction<T: Pixel>(
   decoder: &str, depth: usize, sampling: ChromaSampling,
 ) {
-  let mut used_multiple = false;
   for q in [32, 128, 224] {
     for tiles in [1, 2] {
       for restoration in [false, true] {
-        // A complete four-frame prediction group following the keyframe.
-        let frames = if q == 128 && tiles == 2 && restoration { 5 } else { 1 };
-        let packets = cdef_packets::<T>(
-          true,
-          q,
-          depth,
-          sampling,
-          tiles,
-          restoration,
-          frames,
-        );
-        used_multiple |= packets
-          .iter()
-          .any(|p| p.enc_stats.cdef_indices_used.count_ones() > 1);
-        verify(decoder, &packets, sampling, depth);
+        let speeds: &[u8] = if q == 128 { &[2, 6, 9] } else { &[9] };
+        for &speed in speeds {
+          let clip = if speed == 9 { Clip::Keyframe } else { Clip::Reordered };
+          let packets = cdef_packets::<T>(
+            true,
+            q,
+            depth,
+            sampling,
+            tiles,
+            restoration,
+            speed,
+            clip,
+          );
+          verify(decoder, &packets, sampling, depth);
+        }
       }
     }
   }
-  assert!(used_multiple, "expected multiple CDEF indices in one frame");
 }
 
 macro_rules! test_cdef_search {
@@ -139,15 +154,49 @@ test_cdef_search!(cdef_search_10b_420, u16, 10, Cs420);
 test_cdef_search!(cdef_search_10b_444, u16, 10, Cs444);
 
 #[test]
+fn cdef_two_regions_use_distinct_indices() {
+  // Sharp diagonal stripes on the left and grain over a ramp on the right.
+  let packets = cdef_packets::<u8>(
+    true,
+    128,
+    8,
+    ChromaSampling::Cs420,
+    1,
+    false,
+    6,
+    Clip::TwoRegions,
+  );
+  let used = packets[0].enc_stats.cdef_indices_used;
+  assert!(used.count_ones() >= 2, "selected CDEF index mask {used:#010b}");
+}
+
+#[test]
 fn cdef_textured_frame_distortion() {
-  let error = |enabled| {
-    let packets =
-      cdef_packets::<u8>(enabled, 128, 8, ChromaSampling::Cs420, 1, false, 1);
-    packets[0].enc_stats.perceptual_distortion
-  };
-  let fixed = error(false);
-  let searched = error(true);
-  eprintln!("Q128 perceptual distortion: fixed={fixed}, searched={searched}");
-  assert!(searched > 0 && fixed > 0);
-  assert!(searched <= fixed, "searched {searched}, fixed {fixed}");
+  for q in [32, 128, 224] {
+    let error = |enabled| {
+      let packets = cdef_packets::<u8>(
+        enabled,
+        q,
+        8,
+        ChromaSampling::Cs420,
+        1,
+        false,
+        6,
+        Clip::LowLatency,
+      );
+      // Each packet corresponds to a newly coded frame with measured output.
+      assert!(packets.iter().all(|p| p.enc_stats.perceptual_distortion > 0));
+      packets
+        .iter()
+        .map(|pkt| pkt.enc_stats.perceptual_distortion)
+        .sum::<u64>()
+    };
+    let fixed = error(false);
+    let searched = error(true);
+    eprintln!(
+      "Q{q} clip perceptual distortion: fixed={fixed}, searched={searched}"
+    );
+    assert!(searched > 0 && fixed > 0);
+    assert!(searched <= fixed, "Q{q}: searched {searched}, fixed {fixed}");
+  }
 }
