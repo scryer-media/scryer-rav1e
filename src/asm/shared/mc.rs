@@ -13,6 +13,7 @@ mod test {
   use crate::frame::{AsRegion, Plane, PlaneOffset};
   use crate::mc::FilterMode::{self, *};
   use crate::mc::{mc_avg, prep_8tap, put_8tap};
+  use crate::util::Aligned;
   use crate::Pixel;
 
   const MODES: [FilterMode; 4] = [REGULAR, SMOOTH, SHARP, BILINEAR];
@@ -105,15 +106,25 @@ mod test {
                     if !compound_size(w, h) {
                       continue;
                     }
-                    // The tail past the block must stay untouched.
-                    let mut got = vec![i16::MIN; 128 * 128];
-                    let mut want = got.clone();
+                    // The tail past the block must stay untouched. The
+                    // assembly stores to aligned intermediate buffers, as
+                    // the encoder's are.
+                    let mut got = Aligned::new([i16::MIN; 128 * 128]);
+                    let mut want = Aligned::new([i16::MIN; 128 * 128]);
                     prep_8tap(
-                      &mut got, src, w, h, col_frac, row_frac, mode_x, mode_y,
-                      bit_depth, cpu,
+                      &mut got.data,
+                      src,
+                      w,
+                      h,
+                      col_frac,
+                      row_frac,
+                      mode_x,
+                      mode_y,
+                      bit_depth,
+                      cpu,
                     );
                     prep_8tap(
-                      &mut want,
+                      &mut want.data,
                       src,
                       w,
                       h,
@@ -124,7 +135,7 @@ mod test {
                       bit_depth,
                       CpuFeatureLevel::RUST,
                     );
-                    assert!(got == want, "prep {cpu:?} {bit_depth}-bit {w}x{h} {mode_x:?}/{mode_y:?} frac {col_frac}/{row_frac}");
+                    assert!(got.data == want.data, "prep {cpu:?} {bit_depth}-bit {w}x{h} {mode_x:?}/{mode_y:?} frac {col_frac}/{row_frac}");
                   }
                 }
               }
@@ -132,10 +143,10 @@ mod test {
             if !compound_size(w, h) {
               continue;
             }
-            let mut tmp1 = vec![0i16; w * h];
-            let mut tmp2 = vec![0i16; w * h];
+            let mut tmp1 = Aligned::new([0i16; 128 * 128]);
+            let mut tmp2 = Aligned::new([0i16; 128 * 128]);
             prep_8tap(
-              &mut tmp1,
+              &mut tmp1.data,
               src,
               w,
               h,
@@ -147,7 +158,7 @@ mod test {
               CpuFeatureLevel::RUST,
             );
             prep_8tap(
-              &mut tmp2,
+              &mut tmp2.data,
               src,
               w,
               h,
@@ -163,8 +174,8 @@ mod test {
             let mut want = got.clone();
             mc_avg(
               &mut got.as_region_mut(),
-              &tmp1,
-              &tmp2,
+              &tmp1.data,
+              &tmp2.data,
               w,
               h,
               bit_depth,
@@ -172,8 +183,8 @@ mod test {
             );
             mc_avg(
               &mut want.as_region_mut(),
-              &tmp1,
-              &tmp2,
+              &tmp1.data,
+              &tmp2.data,
               w,
               h,
               bit_depth,

@@ -123,6 +123,7 @@ fn build_nasm_files() {
     "src/x86/mc16_avx512.asm",
     "src/x86/mc16_sse.asm",
     "src/x86/me.asm",
+    "src/x86/pal.asm",
     "src/x86/sad_avx.asm",
     "src/x86/sad_sse2.asm",
     "src/x86/satd.asm",
