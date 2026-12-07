@@ -905,29 +905,15 @@ impl<T: Pixel> FrameInvariants<T> {
       is_motion_mode_switchable: false, // 0: only the SIMPLE motion mode will be used.
       disable_frame_end_update_cdf: sequence.reduced_still_picture_hdr,
       allow_warped_motion: false,
-      cdef_search_method: CDEFSearchMethod::PickFromQ,
+      cdef_search_method: if config.cdef_search && sequence.enable_cdef {
+        CDEFSearchMethod::FullSearch
+      } else {
+        CDEFSearchMethod::PickFromQ
+      },
       cdef_damping: 3,
       cdef_bits: 0,
-      cdef_y_strengths: [
-        0 * 4 + 0,
-        1 * 4 + 0,
-        2 * 4 + 1,
-        3 * 4 + 1,
-        5 * 4 + 2,
-        7 * 4 + 3,
-        10 * 4 + 3,
-        13 * 4 + 3,
-      ],
-      cdef_uv_strengths: [
-        0 * 4 + 0,
-        1 * 4 + 0,
-        2 * 4 + 1,
-        3 * 4 + 1,
-        5 * 4 + 2,
-        7 * 4 + 3,
-        10 * 4 + 3,
-        13 * 4 + 3,
-      ],
+      cdef_y_strengths: [0; 8],
+      cdef_uv_strengths: [0; 8],
       delta_q_present: false,
       ref_frames: [0; INTER_REFS_PER_FRAME],
       ref_frame_sign_bias: [false; INTER_REFS_PER_FRAME],
@@ -1271,8 +1257,11 @@ impl<T: Pixel> FrameInvariants<T> {
       CDEFSearchMethod::PickFromQ => {
         self.pick_strength_from_q(qps);
       }
-      // TODO: implement FastSearch and FullSearch
-      _ => unreachable!(),
+      CDEFSearchMethod::FullSearch => {
+        // Recompute after the final block decisions, including on recodes.
+        self.cdef_bits = 0;
+      }
+      CDEFSearchMethod::FastSearch => unreachable!(),
     }
   }
 
@@ -3249,26 +3238,48 @@ fn get_initial_cdfcontext<T: Pixel>(fi: &FrameInvariants<T>) -> CDFContext {
 
 #[profiling::function]
 fn encode_tile_group<T: Pixel>(
-  fi: &FrameInvariants<T>, fs: &mut FrameState<T>, inter_cfg: &InterConfig,
+  fi: &mut FrameInvariants<T>, fs: &mut FrameState<T>, inter_cfg: &InterConfig,
 ) -> Vec<u8> {
   let planes =
     if fi.sequence.chroma_sampling == ChromaSampling::Cs400 { 1 } else { 3 };
   let mut blocks = FrameBlocks::new(fi.w_in_b, fi.h_in_b);
-  let ti = &fi.sequence.tiling;
+  let ti = fi.sequence.tiling;
+  let full_search = fi.cdef_search_method == CDEFSearchMethod::FullSearch;
 
   let initial_cdf = get_initial_cdfcontext(fi);
   // dynamic allocation: once per frame
   let mut cdfs = vec![initial_cdf; ti.tile_count()];
 
-  let (raw_tiles, stats): (Vec<_>, Vec<_>) = ti
+  let tile_contexts = ti
     .tile_iter_mut(fs, &mut blocks)
     .zip(cdfs.iter_mut())
     .collect::<Vec<_>>()
-    .into_par_iter()
-    .map(|(mut ctx, cdf)| {
-      encode_tile(fi, &mut ctx.ts, cdf, &mut ctx.tb, inter_cfg)
-    })
-    .unzip();
+    .into_par_iter();
+  let mut recordings = Vec::new();
+  let (mut raw_tiles, stats): (Vec<_>, Vec<_>) = if full_search {
+    let (queues, stats) = tile_contexts
+      .map(|(mut ctx, cdf)| {
+        let mut queue = VecDeque::new();
+        let (_, stats) = encode_tile(
+          fi,
+          &mut ctx.ts,
+          cdf,
+          &mut ctx.tb,
+          inter_cfg,
+          Some(&mut queue),
+        );
+        (queue, stats)
+      })
+      .unzip();
+    recordings = queues;
+    (Vec::new(), stats)
+  } else {
+    tile_contexts
+      .map(|(mut ctx, cdf)| {
+        encode_tile(fi, &mut ctx.ts, cdf, &mut ctx.tb, inter_cfg, None)
+      })
+      .unzip()
+  };
 
   for tile_stats in stats {
     fs.enc_stats += &tile_stats;
@@ -3306,7 +3317,16 @@ fn encode_tile_group<T: Pixel>(
     });
   }
 
-  if fi.sequence.enable_restoration {
+  let decision = full_search
+    .then(|| search_frame_cdef(fi, &fs.rec, &fs.input, &mut blocks));
+  if let Some(decision) = &decision {
+    fi.cdef_bits = decision.bits;
+    fi.cdef_damping = decision.damping;
+    fi.cdef_y_strengths = decision.y_strengths;
+    fi.cdef_uv_strengths = decision.uv_strengths;
+  }
+
+  if fi.sequence.enable_cdef || fi.sequence.enable_restoration {
     // Until the loop filters are better pipelined, we'll need to keep
     // around a copy of both the deblocked and cdeffed frame.
     let deblocked_frame = (*fs.rec).clone();
@@ -3315,23 +3335,93 @@ fn encode_tile_group<T: Pixel>(
     if fi.sequence.enable_cdef {
       fs.apply_tile_state_mut(|ts| {
         let rec = &mut ts.rec;
-        cdef_filter_tile(fi, &deblocked_frame, &blocks.as_tile_blocks(), rec);
+        let tb = blocks.as_tile_blocks();
+        if let Some(decision) = decision {
+          decision.filter_frame(fi, &deblocked_frame, &tb, rec);
+        } else {
+          cdef_filter_tile(fi, &deblocked_frame, &tb, rec);
+        }
       });
     }
     /* TODO: Don't apply if lossless */
-    fs.restoration.lrf_filter_frame(
-      Arc::get_mut(&mut fs.rec).unwrap(),
-      &deblocked_frame,
-      fi,
-    );
-  } else {
-    /* TODO: Don't apply if lossless */
-    if fi.sequence.enable_cdef {
-      let deblocked_frame = (*fs.rec).clone();
-      fs.apply_tile_state_mut(|ts| {
-        let rec = &mut ts.rec;
-        cdef_filter_tile(fi, &deblocked_frame, &blocks.as_tile_blocks(), rec);
-      });
+    if full_search && fi.sequence.enable_restoration {
+      // The counting pass sees the same symbol order and restoration CDFs
+      // as the final writer. Only its chosen restoration units persist.
+      ti.tile_iter_mut(fs, &mut blocks)
+        .zip(&cdfs)
+        .zip(&recordings)
+        .collect::<Vec<_>>()
+        .into_par_iter()
+        .for_each(|((mut ctx, cdf), queue)| {
+          let mut trial_cdf = *cdf;
+          ctx.ts.integral_buffer =
+            IntegralImageBuffer::zeroed(SOLVE_IMAGE_SIZE);
+          replay_tile(
+            fi,
+            &mut ctx.ts,
+            &mut ctx.tb,
+            &mut trial_cdf,
+            queue,
+            &mut WriterCounter::new(),
+            true,
+          );
+        });
+    }
+    if fi.sequence.enable_restoration {
+      fs.restoration.lrf_filter_frame(
+        Arc::get_mut(&mut fs.rec).unwrap(),
+        &deblocked_frame,
+        fi,
+      );
+    }
+  }
+
+  if full_search {
+    raw_tiles = ti
+      .tile_iter_mut(fs, &mut blocks)
+      .zip(&mut cdfs)
+      .zip(recordings)
+      .collect::<Vec<_>>()
+      .into_par_iter()
+      .map(|((mut ctx, cdf), queue)| {
+        let mut w = WriterEncoder::new();
+        replay_tile(fi, &mut ctx.ts, &mut ctx.tb, cdf, &queue, &mut w, false);
+        w.done()
+      })
+      .collect();
+  }
+
+  #[cfg(test)]
+  {
+    let origin = TileSuperBlockOffset(SuperBlockOffset { x: 0, y: 0 });
+    let tb = blocks.as_tile_blocks();
+    fs.enc_stats.perceptual_distortion = (0..planes)
+      .map(|pli| {
+        frame_loop_plane_error(
+          PlaneBlockOffset(BlockOffset::default()),
+          origin,
+          fi.sb_width,
+          fi.sb_height,
+          fi,
+          &tb,
+          &fs.rec,
+          &fs.input.as_tile(),
+          pli,
+        )
+      })
+      .sum();
+    if full_search {
+      for y in 0..tb.rows() {
+        for x in 0..tb.cols() {
+          if !tb[y][x].skip {
+            let sbo = TileSuperBlockOffset(SuperBlockOffset {
+              x: x / MIB_SIZE,
+              y: y / MIB_SIZE,
+            });
+            fs.enc_stats.cdef_indices_used |= 1 << tb.get_cdef(sbo);
+          }
+        }
+      }
     }
   }
 
@@ -3353,7 +3443,7 @@ fn encode_tile_group<T: Pixel>(
   debug_assert!(max_tile_size_bytes > 0 && max_tile_size_bytes <= 4);
   fs.max_tile_size_bytes = max_tile_size_bytes;
 
-  build_raw_tile_group(ti, &raw_tiles, max_tile_size_bytes)
+  build_raw_tile_group(&ti, &raw_tiles, max_tile_size_bytes)
 }
 
 fn build_raw_tile_group(
@@ -3394,87 +3484,91 @@ fn check_lf_queue<T: Pixel>(
   last_lru_rdoed: &mut [i32; 3], last_lru_coded: &mut [i32; 3],
   deblock_p: bool,
 ) {
-  let mut check_queue = true;
   let planes = if fi.sequence.chroma_sampling == ChromaSampling::Cs400 {
     1
   } else {
     MAX_PLANES
   };
-
-  // Walk queue from the head, see if anything is ready for RDO and flush
-  while check_queue {
-    if let Some(qe) = sbs_q.front_mut() {
-      for pli in 0..planes {
-        if qe.lru_index[pli] > last_lru_ready[pli] {
-          check_queue = false;
-          break;
-        }
-      }
-      if check_queue {
-        // yes, this entry is ready
-        if qe.cdef_coded || fi.sequence.enable_restoration {
-          // only RDO once for a given LRU.
-
-          // One quirk worth noting: LRUs in different planes
-          // may be different sizes; eg, one chroma LRU may
-          // cover four luma LRUs. However, we won't get here
-          // until all are ready for RDO because the smaller
-          // ones all fit inside the biggest, and the biggest
-          // doesn't trigger until everything is done.
-
-          // RDO happens on all LRUs within the confines of the
-          // biggest, all together.  If any of this SB's planes'
-          // LRUs are RDOed, in actuality they all are.
-
-          // SBs tagged with a lru index of -1 are ignored in
-          // LRU coding/rdoing decisions (but still need to rdo
-          // for cdef).
-          let mut already_rdoed = false;
-          for pli in 0..planes {
-            if qe.lru_index[pli] != -1
-              && qe.lru_index[pli] <= last_lru_rdoed[pli]
-            {
-              already_rdoed = true;
-              break;
-            }
-          }
-          if !already_rdoed {
-            rdo_loop_decision(qe.sbo, fi, ts, cw, w, deblock_p);
-            for pli in 0..planes {
-              if qe.lru_index[pli] != -1
-                && last_lru_rdoed[pli] < qe.lru_index[pli]
-              {
-                last_lru_rdoed[pli] = qe.lru_index[pli];
-              }
-            }
-          }
-        }
-        // write LRF information
-        if !fi.allow_intrabc && fi.sequence.enable_restoration {
-          // TODO: also disallow if lossless
-          for pli in 0..planes {
-            if qe.lru_index[pli] != -1
-              && last_lru_coded[pli] < qe.lru_index[pli]
-            {
-              last_lru_coded[pli] = qe.lru_index[pli];
-              cw.write_lrf(w, &mut ts.restoration, qe.sbo, pli);
-            }
-          }
-        }
-        // Now that loop restoration is coded, we can replay the initial block bits
-        qe.w_pre_cdef.replay(w);
-        // Now code CDEF into the middle of the block
-        if qe.cdef_coded {
-          let cdef_index = cw.bc.blocks.get_cdef(qe.sbo);
-          cw.write_cdef(w, cdef_index, fi.cdef_bits);
-          // Code queued symbols that come after the CDEF index
-          qe.w_post_cdef.replay(w);
-        }
-        sbs_q.pop_front();
-      }
-    } else {
-      check_queue = false;
+  while let Some(entry) = sbs_q.front() {
+    if (0..planes).any(|pli| entry.lru_index[pli] > last_lru_ready[pli]) {
+      break;
     }
+    process_recorded_superblock(
+      fi,
+      ts,
+      cw,
+      w,
+      entry,
+      last_lru_rdoed,
+      last_lru_coded,
+      true,
+      deblock_p,
+    );
+    sbs_q.pop_front();
+  }
+}
+
+fn process_recorded_superblock<T: Pixel, W: Writer + StorageBackend>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
+  cw: &mut ContextWriter, w: &mut W, entry: &SBSQueueEntry,
+  last_rdo: &mut [i32; 3], last_coded: &mut [i32; 3], decide: bool,
+  deblock_p: bool,
+) {
+  let planes = if fi.sequence.chroma_sampling == ChromaSampling::Cs400 {
+    1
+  } else {
+    MAX_PLANES
+  };
+  if decide && (entry.cdef_coded || fi.sequence.enable_restoration) {
+    // The largest restoration unit encloses the smaller units in other
+    // planes. Deciding any of its planes decides that whole area once.
+    let decided = (0..planes)
+      .any(|p| entry.lru_index[p] >= 0 && entry.lru_index[p] <= last_rdo[p]);
+    if !decided {
+      rdo_loop_decision(entry.sbo, fi, ts, cw, w, deblock_p);
+      for p in 0..planes {
+        last_rdo[p] = last_rdo[p].max(entry.lru_index[p]);
+      }
+    }
+  }
+  if !fi.allow_intrabc && fi.sequence.enable_restoration {
+    for p in 0..planes {
+      if entry.lru_index[p] > last_coded[p] {
+        cw.write_lrf(w, &mut ts.restoration, entry.sbo, p);
+        last_coded[p] = entry.lru_index[p];
+      }
+    }
+  }
+  entry.w_pre_cdef.replay_to(w);
+  if entry.cdef_coded {
+    cw.write_cdef(w, cw.bc.blocks.get_cdef(entry.sbo), fi.cdef_bits);
+    entry.w_post_cdef.replay_to(w);
+  }
+}
+
+// Counting and final coding start with the same end-of-block CDF state.
+// Restoration predictors are tile-local and reinitialized by tile_iter_mut.
+fn replay_tile<'a, T: Pixel, W: Writer + StorageBackend>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
+  blocks: &'a mut TileBlocksMut<'a>, fc: &'a mut CDFContext,
+  queue: &VecDeque<SBSQueueEntry>, w: &mut W, decide_restoration: bool,
+) {
+  let mut cw = ContextWriter::new(fc, BlockContext::new(blocks));
+  let mut last_rdo = [-1; 3];
+  let mut last_coded = [-1; 3];
+  for entry in queue {
+    cw.fc_log.clear();
+    process_recorded_superblock(
+      fi,
+      ts,
+      &mut cw,
+      w,
+      entry,
+      &mut last_rdo,
+      &mut last_coded,
+      decide_restoration,
+      false,
+    );
   }
 }
 
@@ -3482,11 +3576,13 @@ fn check_lf_queue<T: Pixel>(
 fn encode_tile<'a, T: Pixel>(
   fi: &FrameInvariants<T>, ts: &'a mut TileStateMut<'_, T>,
   fc: &'a mut CDFContext, blocks: &'a mut TileBlocksMut<'a>,
-  inter_cfg: &InterConfig,
+  inter_cfg: &InterConfig, deferred: Option<&mut VecDeque<SBSQueueEntry>>,
 ) -> (Vec<u8>, EncoderStats) {
   // The tile's working buffers live only while it encodes, so tiles that
   // wait for a thread hold none.
-  ts.integral_buffer = IntegralImageBuffer::zeroed(SOLVE_IMAGE_SIZE);
+  if deferred.is_none() {
+    ts.integral_buffer = IntegralImageBuffer::zeroed(SOLVE_IMAGE_SIZE);
+  }
   ts.inter_compound_buffers = InterCompoundBuffers::default();
   let mut enc_stats = EncoderStats::default();
   let mut w = WriterEncoder::new();
@@ -3584,7 +3680,10 @@ fn encode_tile<'a, T: Pixel>(
         }
         sbs_q.push_back(sbs_qe);
 
-        if check_queue && !fi.sequence.enable_delayed_loopfilter_rdo {
+        if check_queue
+          && !fi.sequence.enable_delayed_loopfilter_rdo
+          && deferred.is_none()
+        {
           check_lf_queue(
             fi,
             ts,
@@ -3601,6 +3700,10 @@ fn encode_tile<'a, T: Pixel>(
     }
   }
 
+  if let Some(queue) = deferred {
+    *queue = sbs_q;
+    return (Vec::new(), enc_stats);
+  }
   if fi.sequence.enable_delayed_loopfilter_rdo {
     // Solve deblocking for just this tile
     /* TODO: Don't apply if lossless */
@@ -3786,7 +3889,7 @@ fn get_initial_segmentation<T: Pixel>(
 /// - If the frame packets cannot be written
 #[profiling::function]
 pub fn encode_frame<T: Pixel>(
-  fi: &FrameInvariants<T>, fs: &mut FrameState<T>, inter_cfg: &InterConfig,
+  fi: &mut FrameInvariants<T>, fs: &mut FrameState<T>, inter_cfg: &InterConfig,
 ) -> Vec<u8> {
   debug_assert!(!fi.is_show_existing_frame());
   let obu_extension = 0;

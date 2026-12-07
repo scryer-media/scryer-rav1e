@@ -415,14 +415,20 @@ impl WriterBase<WriterRecorder> {
   /// Replays the partially-computed range tokens out of the Recorder's
   /// storage and into the passed in Writer, which may be an Encoder
   /// or another Recorder.  Clears the Recorder after replay.
+  #[cfg(feature = "bench")]
   pub fn replay(&mut self, dest: &mut dyn StorageBackend) {
-    for &(fl, fh, nms) in &self.s.storage {
-      dest.store(fl, fh, nms);
-    }
+    self.replay_to(dest);
     self.rng = 0x8000;
     self.cnt = -9;
     self.s.storage.truncate(0);
     self.s.bits = 0;
+  }
+
+  /// Replay without consuming the tokens, e.g. to count a deferred tile.
+  pub(crate) fn replay_to(&self, dest: &mut dyn StorageBackend) {
+    for &(fl, fh, nms) in &self.s.storage {
+      dest.store(fl, fh, nms);
+    }
   }
 }
 
@@ -570,7 +576,6 @@ where
   ///   must be greater than 32704. There should be at most 16 values.
   ///   The lower 6 bits of the last value hold the count.
   fn symbol_bits(&self, s: u32, cdf: &[u16]) -> u32 {
-    let mut bits = 0;
     debug_assert!(cdf[cdf.len() - 1] < (1 << EC_PROB_SHIFT));
     debug_assert!(32768 <= self.rng);
     let rng = (self.rng >> 8) as u32;
@@ -586,22 +591,11 @@ where
         - nms1 * EC_MIN_PROB
     };
 
-    // The 9 here counteracts the offset of -9 baked into cnt.  Don't include a termination bit.
-    let pre = Self::frac_compute((self.cnt + 9) as u32, self.rng as u32);
+    // The whole bits already written cancel in the difference. Start at one
+    // so both fractional costs are representable for any normalized range.
+    let pre = Self::frac_compute(1, u32::from(self.rng));
     let d = r.leading_zeros() - 16;
-    let mut c = self.cnt;
-    let mut sh = c + (d as i16);
-    if sh >= 0 {
-      c += 16;
-      if sh >= 8 {
-        bits += 8;
-        c -= 8;
-      }
-      bits += 8;
-      sh = c + (d as i16) - 24;
-    }
-    // The 9 here counteracts the offset of -9 baked into cnt.  Don't include a termination bit.
-    Self::frac_compute((bits + sh + 9) as u32, r << d) - pre
+    Self::frac_compute(1 + d, r << d) - pre
   }
   /// Encode a golomb to the bitstream.
   ///

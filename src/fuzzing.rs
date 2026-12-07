@@ -227,6 +227,7 @@ impl Arbitrary<'_> for ArbitraryEncoder {
       max_key_frame_interval: u.int_in_range(1..=4)?,
       low_latency: Arbitrary::arbitrary(u)?,
       quantizer: Arbitrary::arbitrary(u)?,
+      cdef_search: false,
       min_quantizer: Arbitrary::arbitrary(u)?,
       bitrate: Arbitrary::arbitrary(u)?,
       tile_cols: u.int_in_range(0..=2)?,

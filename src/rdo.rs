@@ -24,7 +24,9 @@ use crate::deblock::*;
 use crate::dist::*;
 use crate::ec::{Writer, WriterCounter, OD_BITRES};
 use crate::encode_block_with_modes;
-use crate::encoder::{FrameInvariants, IMPORTANCE_BLOCK_SIZE};
+use crate::encoder::{
+  CDEFSearchMethod, FrameInvariants, IMPORTANCE_BLOCK_SIZE,
+};
 use crate::frame::*;
 use crate::header::ReferenceMode;
 use crate::lrf::*;
@@ -2029,6 +2031,17 @@ fn rdo_loop_plane_error<T: Pixel>(
   sb_w: usize, sb_h: usize, fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>,
   blocks: &TileBlocks<'_>, test: &Frame<T>, src: &Tile<'_, T>, pli: usize,
 ) -> ScaledDistortion {
+  let base = ts.to_frame_block_offset(base_sbo.block_offset(0, 0));
+  ScaledDistortion(frame_loop_plane_error(
+    base, offset_sbo, sb_w, sb_h, fi, blocks, test, src, pli,
+  ))
+}
+
+pub(crate) fn frame_loop_plane_error<T: Pixel>(
+  base: PlaneBlockOffset, offset_sbo: TileSuperBlockOffset, sb_w: usize,
+  sb_h: usize, fi: &FrameInvariants<T>, blocks: &TileBlocks<'_>,
+  test: &Frame<T>, src: &Tile<'_, T>, pli: usize,
+) -> u64 {
   let sb_w_blocks =
     if fi.sequence.use_128x128_superblock { 16 } else { 8 } * sb_w;
   let sb_h_blocks =
@@ -2050,12 +2063,9 @@ fn rdo_loop_plane_error<T: Pixel>(
         // Frame-absolute addressing, so we need a block offset
         // relative to the full frame origin (not the tile or analysis
         // area)
-        let frame_bo = (base_sbo + offset_sbo).block_offset(bx << 1, by << 1);
-        let bias = distortion_scale(
-          fi,
-          ts.to_frame_block_offset(frame_bo),
-          BlockSize::BLOCK_8X8,
-        );
+        let frame_bo =
+          base.with_offset(loop_bo.0.x as isize, loop_bo.0.y as isize);
+        let bias = distortion_scale(fi, frame_bo, BlockSize::BLOCK_8X8);
 
         let src_region =
           src_plane.subregion(Area::BlockStartingAt { bo: loop_bo.0 });
@@ -2089,7 +2099,7 @@ fn rdo_loop_plane_error<T: Pixel>(
       }
     }
   }
-  err * fi.dist_scale[pli]
+  (err * fi.dist_scale[pli]).0
 }
 
 /// Passed in a superblock offset representing the upper left corner of
@@ -2188,7 +2198,9 @@ pub fn rdo_loop_decision<T: Pixel, W: Writer>(
   // to setting up for cdef.
   let mut cdef_skip = [true; MAX_SB_SIZE * MAX_SB_SIZE];
   let mut cdef_skip_all = true;
-  if fi.sequence.enable_cdef {
+  if fi.sequence.enable_cdef
+    && fi.cdef_search_method != CDEFSearchMethod::FullSearch
+  {
     for sby in 0..sb_h {
       for sbx in 0..sb_w {
         let blocks = tileblocks_subset.subregion(16 * sbx, 16 * sby, 16, 16);

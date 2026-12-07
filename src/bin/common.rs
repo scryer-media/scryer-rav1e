@@ -113,6 +113,9 @@ pub struct CliOptions {
   /// Quantizer (0-255), smaller values are higher quality [default: 100]
   #[clap(long, value_parser, help_heading = "ENCODE SETTINGS")]
   pub quantizer: Option<u8>,
+  /// Search frame-level CDEF strengths and damping
+  #[clap(long, help_heading = "ENCODE SETTINGS")]
+  pub cdef_search: bool,
   /// Minimum quantizer (0-255) to use in bitrate mode [default: 0]
   #[clap(long, value_parser, help_heading = "ENCODE SETTINGS")]
   pub min_quantizer: Option<u8>,
@@ -464,7 +467,8 @@ pub fn parse_cli() -> Result<ParsedCliOptions, CliError> {
     rec,
   };
 
-  let enc = enc.map_or_else(|| parse_config(&matches), Ok)?;
+  let mut enc = enc.map_or_else(|| parse_config(&matches), Ok)?;
+  enc.cdef_search |= matches.cdef_search;
 
   let verbose = if matches.quiet {
     Verboseness::Quiet

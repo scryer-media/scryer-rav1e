@@ -25,6 +25,8 @@ use std::collections::VecDeque;
 
 #[cfg(feature = "decode_test")]
 mod aom;
+#[cfg(test)]
+mod cdef;
 #[cfg(feature = "decode_test_dav1d")]
 mod dav1d;
 
