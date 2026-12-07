@@ -579,6 +579,16 @@ pub fn dispatch_predict_intra<T: Pixel>(
         PredictionMode::H_PRED if angle == 180 => {
           rav1e_ipred_h_8bpc_neon(dst_ptr, stride, edge_ptr, w, h, angle);
         }
+        PredictionMode::H_PRED
+        | PredictionMode::V_PRED
+        | PredictionMode::D45_PRED
+        | PredictionMode::D135_PRED
+        | PredictionMode::D113_PRED
+        | PredictionMode::D157_PRED
+        | PredictionMode::D203_PRED
+        | PredictionMode::D67_PRED => ipred_directional(
+          dst, stride, edge_buf, angle, w, h, bd_max, ief_params,
+        ),
         PredictionMode::SMOOTH_PRED => {
           rav1e_ipred_smooth_8bpc_neon(dst_ptr, stride, edge_ptr, w, h, angle);
         }
