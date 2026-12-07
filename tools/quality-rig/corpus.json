@@ -1,0 +1,56 @@
+{
+  "clips": [
+    {
+      "bitdepth": 8,
+      "blake3": "5d4d776079dd90a0817cb916ef18e3282b352a7239d251baaa1de541814c0013",
+      "category": "film grain, 35 mm, SDR",
+      "frames": 48,
+      "hdr": false,
+      "name": "grain-01"
+    },
+    {
+      "bitdepth": 8,
+      "blake3": "e81fd0fede69a91e74cd50410410169df389f3d05ee459c5e2adb916a887e836",
+      "category": "dark scene, SDR",
+      "frames": 48,
+      "hdr": false,
+      "name": "dark-01"
+    },
+    {
+      "bitdepth": 10,
+      "blake3": "2a0620b254a9a2acc4c40bb8df3aea48d6f78c48790a77361b3d15ce5a2d31e1",
+      "category": "2D animation, SDR",
+      "frames": 48,
+      "hdr": false,
+      "name": "anim-01"
+    },
+    {
+      "bitdepth": 10,
+      "blake3": "cde0158053c1e4fff97bae07fa71452db53e12148e6651d20f2f74f9587ab3d0",
+      "category": "high motion, HDR10 PQ",
+      "frames": 48,
+      "hdr": true,
+      "name": "motion-01"
+    },
+    {
+      "bitdepth": 10,
+      "blake3": "a7da36e3c2638eabce4820d65995c9cb4ea5a3c46ecb80a98fad184dc1b956f5",
+      "category": "HDR10 PQ, low key",
+      "frames": 48,
+      "hdr": true,
+      "name": "hdr-01"
+    },
+    {
+      "bitdepth": 10,
+      "blake3": "c8566efd960939ba9f005afbe66bd87e8ff960c916a69aec124c40ea981b957d",
+      "category": "synthetic pattern with temporal noise",
+      "frames": 48,
+      "hdr": false,
+      "name": "synth-01",
+      "source": {
+        "lavfi": "testsrc2=size=960x540:rate=24000/1001",
+        "vf": "format=yuv420p10le,noise=alls=6:allf=t:all_seed=1234"
+      }
+    }
+  ]
+}
