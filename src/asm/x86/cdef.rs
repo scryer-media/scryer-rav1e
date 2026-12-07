@@ -253,7 +253,15 @@ extern {
     tmp: *const u8, tmp_stride: isize, var: *mut u32,
   ) -> i32;
 
+  fn rav1e_cdef_dir_8bpc_sse4(
+    tmp: *const u8, tmp_stride: isize, var: *mut u32,
+  ) -> i32;
+
   fn rav1e_cdef_dir_8bpc_avx2(
+    tmp: *const u8, tmp_stride: isize, var: *mut u32,
+  ) -> i32;
+
+  fn rav1e_cdef_dir_8bpc_avx512icl(
     tmp: *const u8, tmp_stride: isize, var: *mut u32,
   ) -> i32;
 
@@ -268,6 +276,10 @@ extern {
   fn rav1e_cdef_dir_16bpc_avx2(
     tmp: *const u16, tmp_stride: isize, var: *mut u32, bitdepth_max: i32,
   ) -> i32;
+
+  fn rav1e_cdef_dir_16bpc_avx512icl(
+    tmp: *const u16, tmp_stride: isize, var: *mut u32, bitdepth_max: i32,
+  ) -> i32;
 }
 
 cpu_function_lookup_table!(
@@ -275,7 +287,9 @@ cpu_function_lookup_table!(
   default: None,
   [
     (SSSE3, Some(rav1e_cdef_dir_8bpc_ssse3)),
-    (AVX2, Some(rav1e_cdef_dir_8bpc_avx2))
+    (SSE4_1, Some(rav1e_cdef_dir_8bpc_sse4)),
+    (AVX2, Some(rav1e_cdef_dir_8bpc_avx2)),
+    (AVX512ICL, Some(rav1e_cdef_dir_8bpc_avx512icl))
   ]
 );
 
@@ -285,7 +299,8 @@ cpu_function_lookup_table!(
   [
     (SSSE3, Some(rav1e_cdef_dir_16bpc_ssse3)),
     (SSE4_1, Some(rav1e_cdef_dir_16bpc_sse4)),
-    (AVX2, Some(rav1e_cdef_dir_16bpc_avx2))
+    (AVX2, Some(rav1e_cdef_dir_16bpc_avx2)),
+    (AVX512ICL, Some(rav1e_cdef_dir_16bpc_avx512icl))
   ]
 );
 
@@ -498,4 +513,65 @@ mod test {
   test_cdef_dir_hbd!(ssse3, "ssse3");
   test_cdef_dir_hbd!(sse4, "sse4.1");
   test_cdef_dir_hbd!(avx2, "avx2");
+
+  /// Every tier this machine runs, against Rust, over many blocks at each
+  /// bit depth, including blocks of only the extreme values.
+  fn cdef_dir_all_tiers<T: Pixel>(bit_depth: usize) {
+    let max = (1u32 << bit_depth) - 1;
+    let mut state = 0x2545_f491_u32;
+    for block in 0..2000 {
+      let data: Vec<T> = (0..64)
+        .map(|_| {
+          state ^= state << 13;
+          state ^= state >> 17;
+          state ^= state << 5;
+          let v = if block % 4 == 3 {
+            if state & 1 == 0 {
+              0
+            } else {
+              max
+            }
+          } else {
+            state & max
+          };
+          T::cast_from(v as u16)
+        })
+        .collect();
+      let src = Plane::from_slice(&data, 8);
+      let slice = src.slice(PlaneOffset { x: 0, y: 0 });
+      let mut want_var = 0;
+      let want = cdef_find_dir::<T>(
+        &slice,
+        &mut want_var,
+        bit_depth - 8,
+        CpuFeatureLevel::RUST,
+      );
+      for &cpu in
+        &CpuFeatureLevel::all()[1..=CpuFeatureLevel::default().as_index()]
+      {
+        let mut var = 0;
+        let dir = cdef_find_dir::<T>(&slice, &mut var, bit_depth - 8, cpu);
+        assert_eq!(
+          (dir, var),
+          (want, want_var),
+          "{cpu:?} {bit_depth}-bit block {block}"
+        );
+      }
+    }
+  }
+
+  #[test]
+  fn cdef_dir_all_tiers_8bit() {
+    cdef_dir_all_tiers::<u8>(8);
+  }
+
+  #[test]
+  fn cdef_dir_all_tiers_10bit() {
+    cdef_dir_all_tiers::<u16>(10);
+  }
+
+  #[test]
+  fn cdef_dir_all_tiers_12bit() {
+    cdef_dir_all_tiers::<u16>(12);
+  }
 }

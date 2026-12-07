@@ -168,6 +168,136 @@ mod test {
     }
   }
 
+  /// Directional prediction for every transform size and angle, with
+  /// random full-range edges, at the frame corners.
+  #[test]
+  fn directional_matches_all_sizes() {
+    for cpu in
+      &CpuFeatureLevel::all()[1..=CpuFeatureLevel::default().as_index()]
+    {
+      let mut failures = Vec::new();
+      directional_matches_inner::<u8>(*cpu, 8, &mut failures);
+      directional_matches_inner::<u16>(*cpu, 10, &mut failures);
+      directional_matches_inner::<u16>(*cpu, 12, &mut failures);
+      assert!(
+        failures.is_empty(),
+        "cpu={cpu:?}: {} failures: {:?}",
+        failures.len(),
+        &failures[..failures.len().min(100000)]
+      );
+    }
+  }
+
+  fn directional_matches_inner<T: Pixel>(
+    cpu: CpuFeatureLevel, bit_depth: usize, failures: &mut Vec<String>,
+  ) {
+    use crate::tiling::Area;
+    use TxSize::*;
+    const FRAME: usize = 104;
+    let ac = [0i16; 32 * 32];
+    let ief_params_all = [
+      None,
+      Some(IntraEdgeFilterParameters::default()),
+      Some(IntraEdgeFilterParameters {
+        above_mode: Some(PredictionMode::SMOOTH_PRED),
+        left_mode: Some(PredictionMode::SMOOTH_PRED),
+        ..Default::default()
+      }),
+    ];
+    let modes = [
+      (PredictionMode::V_PRED, 90),
+      (PredictionMode::H_PRED, 180),
+      (PredictionMode::D45_PRED, 45),
+      (PredictionMode::D135_PRED, 135),
+      (PredictionMode::D113_PRED, 113),
+      (PredictionMode::D157_PRED, 157),
+      (PredictionMode::D203_PRED, 203),
+      (PredictionMode::D67_PRED, 67),
+    ];
+    let mut seed = 0x2545_f491_u32;
+    let mut next = || {
+      seed ^= seed << 13;
+      seed ^= seed >> 17;
+      seed ^= seed << 5;
+      seed
+    };
+    for tx_size in [
+      TX_4X4, TX_8X8, TX_16X16, TX_32X32, TX_64X64, TX_4X8, TX_8X4, TX_8X16,
+      TX_16X8, TX_16X32, TX_32X16, TX_32X64, TX_64X32, TX_4X16, TX_16X4,
+      TX_8X32, TX_32X8, TX_16X64, TX_64X16,
+    ] {
+      let (w, h) = (tx_size.width(), tx_size.height());
+      // Blocks are aligned to their size; the last one in a row or column
+      // may extend past the frame.
+      let (x_end, y_end) = ((FRAME - 1) / w * w, (FRAME - 1) / h * h);
+      for (x, y) in [(0, 0), (x_end, 0), (0, y_end), (x_end, y_end)] {
+        let mut edge_buf: Aligned<[T; 4 * MAX_TX_SIZE + 1]> =
+          Aligned::from_fn(|_| {
+            T::cast_from(next() as u16 >> (16 - bit_depth))
+          });
+        // Replicate past the available pixels as get_intra_edges does: at
+        // most one block size beyond the block, and never past the frame.
+        let above_avail =
+          (w + (next() as usize % (w + 1))).min(FRAME - x).max(1);
+        let left_avail =
+          (h + (next() as usize % (h + 1))).min(FRAME - y).max(1);
+        let (left, above) = edge_buf.data.split_at_mut(2 * MAX_TX_SIZE);
+        let above = &mut above[1..];
+        let v = above[above_avail - 1];
+        above[above_avail..].fill(v);
+        let v = left[2 * MAX_TX_SIZE - left_avail];
+        left[..2 * MAX_TX_SIZE - left_avail].fill(v);
+        let edge_buf = IntraEdge::mock(&edge_buf);
+        for &(mode, base) in modes.iter() {
+          for delta in -3..=3 {
+            let angle = base + 3 * delta;
+            for ief_params in ief_params_all.iter() {
+              let area = Area::Rect {
+                x: x as isize,
+                y: y as isize,
+                width: w,
+                height: h,
+              };
+              let mut expected = Plane::new(FRAME, FRAME, 0, 0, 64, 64);
+              rust::dispatch_predict_intra(
+                mode,
+                PredictionVariant::BOTH,
+                &mut expected.region_mut(area),
+                tx_size,
+                bit_depth,
+                &ac,
+                angle,
+                *ief_params,
+                &edge_buf,
+                cpu,
+              );
+              let mut output = Plane::new(FRAME, FRAME, 0, 0, 64, 64);
+              dispatch_predict_intra(
+                mode,
+                PredictionVariant::BOTH,
+                &mut output.region_mut(area),
+                tx_size,
+                bit_depth,
+                &ac,
+                angle,
+                *ief_params,
+                &edge_buf,
+                cpu,
+              );
+              let (e, o) = (expected.region(area), output.region(area));
+              if (0..h).any(|row| e[row][..w] != o[row][..w]) {
+                failures.push(format!(
+                  "{bit_depth}|{tx_size:?}|{x},{y}|{mode:?}|{angle}|{:?}",
+                  ief_params.map(|p| p.use_smooth_filter()),
+                ));
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   #[interpolate_test(444, 0, 0)]
   #[interpolate_test(422, 1, 0)]
   #[interpolate_test(420, 1, 1)]
