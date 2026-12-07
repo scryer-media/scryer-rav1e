@@ -296,7 +296,8 @@ L(sad_hbd_w64):
         uabal           v0.4s,   v24.4h,  v25.4h
         uabal2          v1.4s,   v24.8h,  v25.8h
         bne             L(sad_hbd_w64)
-        horizontal_long_add_16x8
+        add             v0.4s,   v0.4s,   v1.4s
+        horizontal_add_32x4
 endfunc
 
 function sad64x64_hbd_neon, export=1

@@ -346,8 +346,11 @@ unsafe fn ipred_z1<T: Pixel>(
     dx <<= 1;
     2 * (w + h) - 2
   } else {
-    let strength =
-      select_ief_strength(w as _, h as _, smooth_filter, 90 - angle) as c_int;
+    let strength = if edge_filter {
+      select_ief_strength(w as _, h as _, smooth_filter, 90 - angle) as c_int
+    } else {
+      0
+    };
     if strength != 0 {
       ipred_z1_filter_edge(out, w + h, src, w + w.min(h), strength);
       w + h - 1
@@ -456,15 +459,18 @@ unsafe fn ipred_z3<T: Pixel>(
     dy <<= 1;
     2 * (w + h) - 2
   } else {
-    let strength =
-      select_ief_strength(w as _, h as _, smooth_filter, angle - 180) as c_int;
+    let strength = if edge_filter {
+      select_ief_strength(w as _, h as _, smooth_filter, angle - 180) as c_int
+    } else {
+      0
+    };
     if strength != 0 {
       tmp.write(src.read());
       ipred_reverse(tmp.add(1), src, h + w.max(h));
       ipred_z1_filter_edge(out, w + h, tmp, h + w.min(h), strength);
       w + h - 1
     } else {
-      let n = w + w.min(h);
+      let n = h + w.min(h);
       ipred_reverse(out, src, n);
       n - 1
     }
@@ -479,6 +485,54 @@ unsafe fn ipred_z3<T: Pixel>(
   }
 
   Z3.ipred_fill(dst, stride, out, w, h, dy, max_base_y, upsample_left);
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn ipred_directional<T: Pixel>(
+  dst: &mut PlaneRegionMut<'_, T>, stride: ptrdiff_t, edge_buf: &IntraEdge<T>,
+  angle: c_int, w: c_int, h: c_int, bd_max: c_int,
+  ief_params: Option<IntraEdgeFilterParameters>,
+) {
+  let edge_filter = ief_params.is_some();
+  let smooth_filter = ief_params
+    .map(IntraEdgeFilterParameters::use_smooth_filter)
+    .unwrap_or_default();
+  if (90..=180).contains(&angle) {
+    // From dav1d, bw and bh are the frame width and height rounded to 8px units
+    let (bw, bh) = (
+      ((dst.plane_cfg.width + 7) >> 3) << 3,
+      ((dst.plane_cfg.height + 7) >> 3) << 3,
+    );
+    // From dav1d, dx and dy are the distance from the predicted block to the frame edge
+    let (dx, dy) = (
+      (bw as isize - dst.rect().x) as c_int,
+      (bh as isize - dst.rect().y) as c_int,
+    );
+    return ipred_z2(
+      dst.data_ptr_mut(),
+      stride,
+      edge_buf.top_left_ptr(),
+      angle as isize,
+      w,
+      h,
+      dx,
+      dy,
+      bd_max,
+      edge_filter,
+      smooth_filter,
+    );
+  }
+  (if angle < 90 { ipred_z1 } else { ipred_z3 })(
+    dst.data_ptr_mut(),
+    stride,
+    edge_buf.top_left_ptr(),
+    angle as isize,
+    w,
+    h,
+    bd_max,
+    edge_filter,
+    smooth_filter,
+  );
 }
 
 #[inline(always)]
@@ -578,48 +632,9 @@ pub fn dispatch_predict_intra<T: Pixel>(
         | PredictionMode::D113_PRED
         | PredictionMode::D157_PRED
         | PredictionMode::D203_PRED
-        | PredictionMode::D67_PRED => {
-          let edge_filter = ief_params.is_some();
-          let smooth_filter = ief_params
-            .map(IntraEdgeFilterParameters::use_smooth_filter)
-            .unwrap_or_default();
-          if (90..=180).contains(&angle) {
-            // From dav1d, bw and bh are the frame width and height rounded to 8px units
-            let (bw, bh) = (
-              ((dst.plane_cfg.width + 7) >> 3) << 3,
-              ((dst.plane_cfg.height + 7) >> 3) << 3,
-            );
-            // From dav1d, dx and dy are the distance from the predicted block to the frame edge
-            let (dx, dy) = (
-              (bw as isize - dst.rect().x) as libc::c_int,
-              (bh as isize - dst.rect().y) as libc::c_int,
-            );
-            return ipred_z2(
-              dst.data_ptr_mut(),
-              stride,
-              edge_buf.top_left_ptr(),
-              angle as isize,
-              w,
-              h,
-              dx,
-              dy,
-              bd_max,
-              edge_filter,
-              smooth_filter,
-            );
-          }
-          (if angle < 90 { ipred_z1 } else { ipred_z3 })(
-            dst.data_ptr_mut(),
-            stride,
-            edge_buf.top_left_ptr(),
-            angle as isize,
-            w,
-            h,
-            bd_max,
-            edge_filter,
-            smooth_filter,
-          );
-        }
+        | PredictionMode::D67_PRED => ipred_directional(
+          dst, stride, edge_buf, angle, w, h, bd_max, ief_params,
+        ),
         PredictionMode::SMOOTH_PRED => {
           rav1e_ipred_smooth_16bpc_neon(
             dst_u16, stride, edge_u16, w, h, angle, 0, 0, bd_max,
