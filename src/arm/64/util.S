@@ -32,6 +32,27 @@
 #include "config.h"
 #include "src/arm/asm.S"
 
+#ifndef __has_feature
+#define __has_feature(x) 0
+#endif
+
+.macro  ldrel rd, raddr, val, offset=0
+#if defined(__APPLE__)
+        adrp            \raddr, \val+(\offset)@PAGE
+        ldr             \rd, [\raddr, \val+(\offset)@PAGEOFF]
+#elif defined(_MSC_VER)
+        movrel          \raddr, \val, \offset
+        ldr             \rd, [\raddr]
+#elif __has_feature(hwaddress_sanitizer)
+        adrp            \raddr, :pg_hi21_nc:\val+(\offset)
+        movk            \raddr, #:prel_g3:\val+0x100000000
+        ldr             \rd, [\raddr, :lo12:\val+(\offset)]
+#else
+        adrp            \raddr, \val+(\offset)
+        ldr             \rd, [\raddr, :lo12:\val+(\offset)]
+#endif
+.endm
+
 .macro  movrel rd, val, offset=0
 #if defined(__APPLE__)
   .if \offset < 0
@@ -42,7 +63,7 @@
         adrp            \rd, \val+(\offset)@PAGE
         add             \rd, \rd, \val+(\offset)@PAGEOFF
   .endif
-#elif defined(PIC) && defined(_WIN32)
+#elif defined(_WIN32)
   .if \offset < 0
         adrp            \rd, \val
         add             \rd, \rd, :lo12:\val
@@ -51,11 +72,13 @@
         adrp            \rd, \val+(\offset)
         add             \rd, \rd, :lo12:\val+(\offset)
   .endif
-#elif defined(PIC)
-        adrp            \rd, \val+(\offset)
+#elif __has_feature(hwaddress_sanitizer)
+        adrp            \rd, :pg_hi21_nc:\val+(\offset)
+        movk            \rd, #:prel_g3:\val+0x100000000
         add             \rd, \rd, :lo12:\val+(\offset)
 #else
-        ldr             \rd, =\val+\offset
+        adrp            \rd, \val+(\offset)
+        add             \rd, \rd, :lo12:\val+(\offset)
 #endif
 .endm
 
@@ -64,7 +87,7 @@
 .if \space > 8192
         // Here, we'd need to touch two (or more) pages while decrementing
         // the stack pointer.
-        .error          "sub_sp_align doesn't support values over 8K at the moment"
+        .error          "sub_sp doesn't support values over 8K at the moment"
 .elseif \space > 4096
         sub             x16, sp,  #4096
         ldr             xzr, [x16]
@@ -149,6 +172,35 @@
         trn2            \r7\().2d,  \t9\().2d,  \r7\().2d
 .endm
 
+.macro transpose_8x8h_mov r0, r1, r2, r3, r4, r5, r6, r7, t8, t9, o0, o1, o2, o3, o4, o5, o6, o7
+        trn1            \t8\().8h,  \r0\().8h,  \r1\().8h
+        trn2            \t9\().8h,  \r0\().8h,  \r1\().8h
+        trn1            \r1\().8h,  \r2\().8h,  \r3\().8h
+        trn2            \r3\().8h,  \r2\().8h,  \r3\().8h
+        trn1            \r0\().8h,  \r4\().8h,  \r5\().8h
+        trn2            \r5\().8h,  \r4\().8h,  \r5\().8h
+        trn1            \r2\().8h,  \r6\().8h,  \r7\().8h
+        trn2            \r7\().8h,  \r6\().8h,  \r7\().8h
+
+        trn1            \r4\().4s,  \r0\().4s,  \r2\().4s
+        trn2            \r2\().4s,  \r0\().4s,  \r2\().4s
+        trn1            \r6\().4s,  \r5\().4s,  \r7\().4s
+        trn2            \r7\().4s,  \r5\().4s,  \r7\().4s
+        trn1            \r5\().4s,  \t9\().4s,  \r3\().4s
+        trn2            \t9\().4s,  \t9\().4s,  \r3\().4s
+        trn1            \r3\().4s,  \t8\().4s,  \r1\().4s
+        trn2            \t8\().4s,  \t8\().4s,  \r1\().4s
+
+        trn1            \o0\().2d,  \r3\().2d,  \r4\().2d
+        trn2            \o4\().2d,  \r3\().2d,  \r4\().2d
+        trn1            \o1\().2d,  \r5\().2d,  \r6\().2d
+        trn2            \o5\().2d,  \r5\().2d,  \r6\().2d
+        trn2            \o6\().2d,  \t8\().2d,  \r2\().2d
+        trn1            \o2\().2d,  \t8\().2d,  \r2\().2d
+        trn1            \o3\().2d,  \t9\().2d,  \r7\().2d
+        trn2            \o7\().2d,  \t9\().2d,  \r7\().2d
+.endm
+
 .macro transpose_8x16b r0, r1, r2, r3, r4, r5, r6, r7, t8, t9
         trn1            \t8\().16b, \r0\().16b, \r1\().16b
         trn2            \t9\().16b, \r0\().16b, \r1\().16b
@@ -225,5 +277,137 @@
         trn1            \r1\().4s,  \t5\().4s,  \t7\().4s
         trn2            \r3\().4s,  \t5\().4s,  \t7\().4s
 .endm
+
+.macro  transpose_4x8h_mov r0, r1, r2, r3, t4, t5, t6, t7, o0, o1, o2, o3
+        trn1            \t4\().8h,  \r0\().8h,  \r1\().8h
+        trn2            \t5\().8h,  \r0\().8h,  \r1\().8h
+        trn1            \t6\().8h,  \r2\().8h,  \r3\().8h
+        trn2            \t7\().8h,  \r2\().8h,  \r3\().8h
+
+        trn1            \o0\().4s,  \t4\().4s,  \t6\().4s
+        trn2            \o2\().4s,  \t4\().4s,  \t6\().4s
+        trn1            \o1\().4s,  \t5\().4s,  \t7\().4s
+        trn2            \o3\().4s,  \t5\().4s,  \t7\().4s
+.endm
+
+
+#if CONFIG_ASM_DEBUG
+#undef x18
+.macro call_c func, line, msg, first, last, ptr, offset
+        stp             x29, x30, [sp, #-16]!
+        stp             x27, x28, [sp, #-16]!
+        stp             x25, x26, [sp, #-16]!
+        stp             x23, x24, [sp, #-16]!
+        stp             x21, x22, [sp, #-16]!
+        stp             x19, x20, [sp, #-16]!
+        stp             x17, x18, [sp, #-16]!
+        stp             x15, x16, [sp, #-16]!
+        stp             x13, x14, [sp, #-16]!
+        stp             x11, x12, [sp, #-16]!
+        stp             x9,  x10, [sp, #-16]!
+        stp             x7,  x8,  [sp, #-16]!
+        stp             x5,  x6,  [sp, #-16]!
+        stp             x3,  x4,  [sp, #-16]!
+        stp             x1,  x2,  [sp, #-16]!
+        mrs             x30, nzcv
+        stp             x30, x0,  [sp, #-16]!
+
+        stp             q30, q31, [sp, #-32]!
+        stp             q28, q29, [sp, #-32]!
+        stp             q26, q27, [sp, #-32]!
+        stp             q24, q25, [sp, #-32]!
+        stp             q22, q23, [sp, #-32]!
+        stp             q20, q21, [sp, #-32]!
+        stp             q18, q19, [sp, #-32]!
+        stp             q16, q17, [sp, #-32]!
+        stp             q14, q15, [sp, #-32]!
+        stp             q12, q13, [sp, #-32]!
+        stp             q10, q11, [sp, #-32]!
+        stp             q8,  q9,  [sp, #-32]!
+        stp             q6,  q7,  [sp, #-32]!
+        stp             q4,  q5,  [sp, #-32]!
+        stp             q2,  q3,  [sp, #-32]!
+        stp             q0,  q1,  [sp, #-32]!
+
+        add             x4,  \ptr, #\offset
+        ldr             x0,  =\line
+        adr             x1,  777f
+        mov             x2,  \first
+        mov             x3,  \last
+        bl              X(\func)
+
+        ldp             q0,  q1,  [sp], #32
+        ldp             q2,  q3,  [sp], #32
+        ldp             q4,  q5,  [sp], #32
+        ldp             q6,  q7,  [sp], #32
+        ldp             q8,  q9,  [sp], #32
+        ldp             q10, q11, [sp], #32
+        ldp             q12, q13, [sp], #32
+        ldp             q14, q15, [sp], #32
+        ldp             q16, q17, [sp], #32
+        ldp             q18, q19, [sp], #32
+        ldp             q20, q21, [sp], #32
+        ldp             q22, q23, [sp], #32
+        ldp             q24, q25, [sp], #32
+        ldp             q26, q27, [sp], #32
+        ldp             q28, q29, [sp], #32
+        ldp             q30, q31, [sp], #32
+
+        ldp             x30, x0,  [sp], #16
+        msr             nzcv, x30
+        ldp             x1,  x2,  [sp], #16
+        ldp             x3,  x4,  [sp], #16
+        ldp             x5,  x6,  [sp], #16
+        ldp             x7,  x8,  [sp], #16
+        ldp             x9,  x10, [sp], #16
+        ldp             x11, x12, [sp], #16
+        ldp             x13, x14, [sp], #16
+        ldp             x15, x16, [sp], #16
+        ldp             x17, x18, [sp], #16
+        ldp             x19, x20, [sp], #16
+        ldp             x21, x22, [sp], #16
+        ldp             x23, x24, [sp], #16
+        ldp             x25, x26, [sp], #16
+        ldp             x27, x28, [sp], #16
+        ldp             x29, x30, [sp], #16
+.endm
+
+#ifdef __APPLE__
+#define SEP %%
+#else
+#define SEP ;
+#endif
+
+#define CALL_C(func, msg, first, last, ptr, offset) \
+        call_c          func, __LINE__, msg, first, last, ptr, offset SEP \
+        b               778f SEP \
+    777: \
+        .asciz msg SEP \
+        .align 2 SEP \
+    778:
+
+#define DUMP_SIMD_S8(msg, first, last)  CALL_C(dump_simd_s8,  msg, first, last, sp, 0)
+#define DUMP_SIMD_U8(msg, first, last)  CALL_C(dump_simd_u8,  msg, first, last, sp, 0)
+#define DUMP_SIMD_S16(msg, first, last) CALL_C(dump_simd_s16, msg, first, last, sp, 0)
+#define DUMP_SIMD_U16(msg, first, last) CALL_C(dump_simd_u16, msg, first, last, sp, 0)
+#define DUMP_SIMD_S32(msg, first, last) CALL_C(dump_simd_s32, msg, first, last, sp, 0)
+#define DUMP_SIMD_U32(msg, first, last) CALL_C(dump_simd_u32, msg, first, last, sp, 0)
+#define DUMP_SIMD_S64(msg, first, last) CALL_C(dump_simd_s64, msg, first, last, sp, 0)
+#define DUMP_SIMD_U64(msg, first, last) CALL_C(dump_simd_u64, msg, first, last, sp, 0)
+#define DUMP_SIMD_F32(msg, first, last) CALL_C(dump_simd_f32, msg, first, last, sp, 0)
+#define DUMP_SIMD_F64(msg, first, last) CALL_C(dump_simd_f64, msg, first, last, sp, 0)
+#define DUMP_MEM_S8(msg, reg, n)        CALL_C(dump_simd_s8,  msg, 0, n-1, reg, 0)
+#define DUMP_MEM_U8(msg, reg, n)        CALL_C(dump_simd_u8,  msg, 0, n-1, reg, 0)
+#define DUMP_MEM_S16(msg, reg, n)       CALL_C(dump_simd_s16, msg, 0, n-1, reg, 0)
+#define DUMP_MEM_U16(msg, reg, n)       CALL_C(dump_simd_u16, msg, 0, n-1, reg, 0)
+#define DUMP_MEM_S32(msg, reg, n)       CALL_C(dump_simd_s32, msg, 0, n-1, reg, 0)
+#define DUMP_MEM_U32(msg, reg, n)       CALL_C(dump_simd_u32, msg, 0, n-1, reg, 0)
+#define DUMP_MEM_S64(msg, reg, n)       CALL_C(dump_simd_s64, msg, 0, n-1, reg, 0)
+#define DUMP_MEM_U64(msg, reg, n)       CALL_C(dump_simd_u64, msg, 0, n-1, reg, 0)
+#define DUMP_MEM_F32(msg, reg, n)       CALL_C(dump_simd_f32, msg, 0, n-1, reg, 0)
+#define DUMP_MEM_F64(msg, reg, n)       CALL_C(dump_simd_f64, msg, 0, n-1, reg, 0)
+#define DUMP_GPR(msg, first, last)      CALL_C(dump_gpr,      msg, first, last, sp, 520)
+
+#endif /* CONFIG_ASM_DEBUG */
 
 #endif /* DAV1D_SRC_ARM_64_UTIL_S */

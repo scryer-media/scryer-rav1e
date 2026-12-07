@@ -1303,7 +1303,7 @@ L(satd_w4_hbd):
     sub  v2.8h, v2.8h, v3.8h
 
     ldr  d3, [src, src_stride]
-    ldr  d4, [dst, src_stride]
+    ldr  d4, [dst, dst_stride]
     sub  v3.8h, v3.8h, v4.8h
 
     add  src, src, src_stride, lsl 1
