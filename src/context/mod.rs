@@ -177,70 +177,241 @@ pub fn get_mv_class(z: u32) -> (usize, u32) {
   (c, offset)
 }
 
+impl MvSubpelPrecision {
+  // libaom: lower_mv_precision.
+  pub(crate) fn lower(self, mv: MotionVector) -> MotionVector {
+    let round = |v: i16| match self {
+      Self::MV_SUBPEL_HIGH_PRECISION => v,
+      Self::MV_SUBPEL_LOW_PRECISION => v / 2 * 2,
+      Self::MV_SUBPEL_NONE => {
+        ((i32::from(v) + 3 * i32::from(v.signum())) / 8 * 8) as i16
+      }
+    };
+    MotionVector { row: round(mv.row), col: round(mv.col) }
+  }
+}
+
+// SAH: svt_av1_encode_mv, encode_mv_component.
+// Both entropy coding and motion estimation visit the same CDFs in coding
+// order. Each component uses each CDF at most once per vector.
+macro_rules! mv_component_symbols {
+  ($comp:expr, $precision:expr, $model:expr, $emit:ident) => {{
+    let comp = $comp;
+    assert!(comp != 0 && (MV_LOW..=MV_UPP).contains(&comp));
+    let (class, offset) = get_mv_class(comp.unsigned_abs() - 1);
+    let integer = offset >> 3;
+    $emit!(u32::from(comp < 0), &$model.sign_cdf);
+    $emit!(class as u32, &$model.classes_cdf);
+    if class == MV_CLASS_0 {
+      $emit!(integer, &$model.class0_cdf);
+    } else {
+      for bit in 0..class + CLASS0_BITS - 1 {
+        $emit!((integer >> bit) & 1, &$model.bits_cdf[bit]);
+      }
+    }
+    if $precision > MvSubpelPrecision::MV_SUBPEL_NONE {
+      let cdf = if class == MV_CLASS_0 {
+        &$model.class0_fp_cdf[integer as usize]
+      } else {
+        &$model.fp_cdf
+      };
+      $emit!((offset >> 1) & 3, cdf);
+    }
+    if $precision == MvSubpelPrecision::MV_SUBPEL_HIGH_PRECISION {
+      let cdf = if class == MV_CLASS_0 {
+        &$model.class0_hp_cdf
+      } else {
+        &$model.hp_cdf
+      };
+      $emit!(offset & 1, cdf);
+    }
+  }};
+}
+
 impl ContextWriter<'_> {
-  /// # Panics
-  ///
-  /// - If the `comp` is 0
-  /// - If the `comp` is outside the bounds of `MV_LOW` and `MV_UPP`
   pub fn encode_mv_component<W: Writer>(
     &mut self, w: &mut W, comp: i32, axis: usize, precision: MvSubpelPrecision,
   ) {
-    assert!(comp != 0);
-    assert!((MV_LOW..=MV_UPP).contains(&comp));
-    let sign: u32 = u32::from(comp < 0);
-    let mag: u32 = if sign == 1 { -comp as u32 } else { comp as u32 };
-    let (mv_class, offset) = get_mv_class(mag - 1);
-    let d = offset >> 3; // int mv data
-    let fr = (offset >> 1) & 3; // fractional mv data
-    let hp = offset & 1; // high precision mv data
-
-    // Sign
-    {
-      let mvcomp = &self.fc.nmv_context.comps[axis];
-      let cdf = &mvcomp.sign_cdf;
-      symbol_with_update!(self, w, sign, cdf);
+    macro_rules! emit {
+      ($value:expr, $cdf:expr) => {{
+        let cdf = $cdf;
+        symbol_with_update!(self, w, $value, cdf);
+      }};
     }
+    mv_component_symbols!(
+      comp,
+      precision,
+      self.fc.nmv_context.comps[axis],
+      emit
+    );
+  }
+}
 
-    // Class
+// SAH: av1_cost_symbol, svt_aom_get_syntax_rate_from_cdf.
+const MV_PROB_COST: [u16; 128] = [
+  512, 506, 501, 495, 489, 484, 478, 473, 467, 462, 456, 451, 446, 441, 435,
+  430, 425, 420, 415, 410, 405, 400, 395, 390, 385, 380, 375, 371, 366, 361,
+  356, 352, 347, 343, 338, 333, 329, 324, 320, 316, 311, 307, 302, 298, 294,
+  289, 285, 281, 277, 273, 268, 264, 260, 256, 252, 248, 244, 240, 236, 232,
+  228, 224, 220, 216, 212, 209, 205, 201, 197, 194, 190, 186, 182, 179, 175,
+  171, 168, 164, 161, 157, 153, 150, 146, 143, 139, 136, 132, 129, 125, 122,
+  119, 115, 112, 109, 105, 102, 99, 95, 92, 89, 86, 82, 79, 76, 73, 70, 66,
+  63, 60, 57, 54, 51, 48, 45, 42, 38, 35, 32, 29, 26, 23, 20, 18, 15, 12, 9,
+  6, 3,
+];
+
+fn mv_symbol_cost(cdf: &[u16], symbol: usize) -> u32 {
+  let upper = if symbol == 0 { 32768 } else { cdf[symbol - 1] };
+  let lower = if symbol + 1 == cdf.len() { 0 } else { cdf[symbol] };
+  let probability = u32::from(upper - lower).clamp(4, 32767);
+  let shift = 14 - probability.ilog2();
+  let normalized = (((probability << shift) + 64) >> 7).min(255);
+  (shift << 9) + u32::from(MV_PROB_COST[(normalized - 128) as usize])
+}
+
+impl NMVContext {
+  pub(crate) fn mv_rate(
+    &self, mv: MotionVector, predictor: MotionVector,
+    precision: MvSubpelPrecision,
+  ) -> Option<u32> {
+    let row = i32::from(mv.row) - i32::from(predictor.row);
+    let col = i32::from(mv.col) - i32::from(predictor.col);
+    if !mv.is_valid()
+      || !(MV_LOW..=MV_UPP).contains(&row)
+      || !(MV_LOW..=MV_UPP).contains(&col)
     {
-      let mvcomp = &self.fc.nmv_context.comps[axis];
-      let cdf = &mvcomp.classes_cdf;
-      symbol_with_update!(self, w, mv_class as u32, cdf);
+      return None;
     }
-
-    // Integer bits
-    if mv_class == MV_CLASS_0 {
-      let mvcomp = &self.fc.nmv_context.comps[axis];
-      let cdf = &mvcomp.class0_cdf;
-      symbol_with_update!(self, w, d, cdf);
-    } else {
-      let n = mv_class + CLASS0_BITS - 1; // number of bits
-      for i in 0..n {
-        let mvcomp = &self.fc.nmv_context.comps[axis];
-        let cdf = &mvcomp.bits_cdf[i];
-        symbol_with_update!(self, w, (d >> i) & 1, cdf);
+    let diff = MotionVector { row: row as i16, col: col as i16 };
+    let mut w = crate::ec::WriterCounter::new();
+    let start = w.tell_frac();
+    w.symbol(av1_get_mv_joint(diff) as u32, &self.joints_cdf);
+    for (axis, comp) in [row, col].into_iter().enumerate() {
+      if comp != 0 {
+        macro_rules! emit {
+          ($value:expr, $cdf:expr) => {
+            w.symbol($value, $cdf)
+          };
+        }
+        mv_component_symbols!(comp, precision, self.comps[axis], emit);
       }
     }
-    // Fractional bits
-    if precision > MvSubpelPrecision::MV_SUBPEL_NONE {
-      let mvcomp = &self.fc.nmv_context.comps[axis];
-      let cdf = if mv_class == MV_CLASS_0 {
-        &mvcomp.class0_fp_cdf[d as usize]
-      } else {
-        &mvcomp.fp_cdf
-      };
-      symbol_with_update!(self, w, fr, cdf);
-    }
+    Some(w.tell_frac() - start)
+  }
 
-    // High precision bit
-    if precision > MvSubpelPrecision::MV_SUBPEL_LOW_PRECISION {
-      let mvcomp = &self.fc.nmv_context.comps[axis];
-      let cdf = if mv_class == MV_CLASS_0 {
-        &mvcomp.class0_hp_cdf
-      } else {
-        &mvcomp.hp_cdf
-      };
-      symbol_with_update!(self, w, hp, cdf);
+  pub(crate) fn mv_cost_q9(
+    &self, mv: MotionVector, predictor: MotionVector,
+    precision: MvSubpelPrecision,
+  ) -> Option<u32> {
+    let row = i32::from(mv.row) - i32::from(predictor.row);
+    let col = i32::from(mv.col) - i32::from(predictor.col);
+    if !mv.is_valid()
+      || !(MV_LOW..=MV_UPP).contains(&row)
+      || !(MV_LOW..=MV_UPP).contains(&col)
+    {
+      return None;
+    }
+    let diff = MotionVector { row: row as i16, col: col as i16 };
+    // SAH: svt_mv_cost, svt_aom_estimate_mv_rate.
+    let mut rate =
+      mv_symbol_cost(&self.joints_cdf, av1_get_mv_joint(diff) as usize);
+    for (axis, comp) in [row, col].into_iter().enumerate() {
+      if comp != 0 {
+        macro_rules! emit {
+          ($value:expr, $cdf:expr) => {
+            rate += mv_symbol_cost($cdf, $value as usize)
+          };
+        }
+        mv_component_symbols!(comp, precision, self.comps[axis], emit);
+      }
+    }
+    Some(rate)
+  }
+}
+
+#[cfg(test)]
+mod mv_tests {
+  use super::{
+    BlockContext, CDFContext, ContextWriter, FrameBlocks, MotionVector,
+    MvSubpelPrecision, Writer,
+  };
+  use crate::ec::WriterEncoder;
+  use MvSubpelPrecision::*;
+
+  #[test]
+  fn lower_mv_precision_signed_ties() {
+    let mv = MotionVector { row: -7, col: 5 };
+    assert_eq!(MV_SUBPEL_HIGH_PRECISION.lower(mv), mv);
+    assert_eq!(
+      MV_SUBPEL_LOW_PRECISION.lower(mv),
+      MotionVector { row: -6, col: 4 }
+    );
+    assert_eq!(MV_SUBPEL_NONE.lower(mv), MotionVector { row: -8, col: 8 });
+    assert_eq!(
+      MV_SUBPEL_NONE.lower(MotionVector { row: -4, col: 4 }),
+      MotionVector::default()
+    );
+    assert_eq!(
+      MV_SUBPEL_LOW_PRECISION.lower(MotionVector { row: -1, col: 1 }),
+      MotionVector::default()
+    );
+  }
+
+  #[test]
+  fn mv_coding_symbols_and_rate() {
+    for (row, col, precision) in [
+      (0, 0, MV_SUBPEL_LOW_PRECISION),
+      (-4, 0, MV_SUBPEL_LOW_PRECISION),
+      (0, 18, MV_SUBPEL_LOW_PRECISION),
+      (-4, 18, MV_SUBPEL_LOW_PRECISION),
+      (-3, 18, MV_SUBPEL_HIGH_PRECISION),
+      (-4, 18, MV_SUBPEL_HIGH_PRECISION),
+      (0, 0, MV_SUBPEL_HIGH_PRECISION),
+    ] {
+      let mut fc = CDFContext::new(8);
+      let model = fc.nmv_context;
+      let mut storage = FrameBlocks::new(16, 16);
+      let mut blocks = storage.as_tile_blocks_mut();
+      let mut cw = ContextWriter::new(&mut fc, BlockContext::new(&mut blocks));
+      let base = MotionVector { row: 2, col: -8 };
+      let mv = MotionVector { row: base.row + row, col: base.col + col };
+      let mut actual = WriterEncoder::new();
+      let start = actual.tell_frac();
+      cw.write_mv(&mut actual, mv, base, precision);
+      let mut expected = WriterEncoder::new();
+      // read_mv joint: zero, horizontal only, vertical only, both.
+      expected.symbol(
+        u32::from(col != 0) + 2 * u32::from(row != 0),
+        &model.joints_cdf,
+      );
+      if row != 0 {
+        let m = &model.comps[0];
+        // -3 and -4 are negative class 0 with integer 0 and fraction 1.
+        expected.symbol(1, &m.sign_cdf);
+        expected.symbol(0, &m.classes_cdf);
+        expected.symbol(0, &m.class0_cdf);
+        expected.symbol(1, &m.class0_fp_cdf[0]);
+        if precision == MV_SUBPEL_HIGH_PRECISION {
+          expected.symbol(u32::from(row == -4), &m.class0_hp_cdf);
+        }
+      }
+      if col != 0 {
+        let m = &model.comps[1];
+        // +18 is class 1 with integer bit 0, fraction 0 and hp 1.
+        expected.symbol(0, &m.sign_cdf);
+        expected.symbol(1, &m.classes_cdf);
+        expected.symbol(0, &m.bits_cdf[0]);
+        expected.symbol(0, &m.fp_cdf);
+        if precision == MV_SUBPEL_HIGH_PRECISION {
+          expected.symbol(1, &m.hp_cdf);
+        }
+      }
+      assert_eq!(actual.tell_frac(), expected.tell_frac());
+      assert_eq!(
+        model.mv_rate(mv, base, precision),
+        Some(expected.tell_frac() - start)
+      );
+      assert_eq!(actual.done(), expected.done());
     }
   }
 }

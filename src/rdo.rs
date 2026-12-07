@@ -31,7 +31,7 @@ use crate::lrf::*;
 use crate::mc::MotionVector;
 use crate::me::estimate_motion;
 use crate::me::MVSamplingMode;
-use crate::me::MotionSearchResult;
+use crate::me::{MotionPredictors, MotionSearchResult};
 use crate::motion_compensate;
 use crate::partition::PartitionType::*;
 use crate::partition::RefType::*;
@@ -1187,7 +1187,10 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
       bsize.height(),
       tile_bo,
       ref_frames[0],
-      Some(pmv),
+      Some(MotionPredictors {
+        vectors: pmv,
+        cdf: fi.config.eighth_pel.then_some(&cw.fc.nmv_context),
+      }),
       MVSamplingMode::CORNER { right: true, bottom: true },
       false,
       0,

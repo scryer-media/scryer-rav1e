@@ -19,7 +19,6 @@ use std::{mem::MaybeUninit, ptr, slice};
 
 pub(crate) struct AomDecoder<T: Pixel> {
   dec: aom_codec_ctx,
-  iter: aom_codec_iter_t,
   pixel: PhantomData<T>,
 }
 
@@ -48,7 +47,7 @@ impl<T: Pixel> TestDecoder<T> for AomDecoder<T> {
 
       // Was initialized by aom_codec_dec_init_ver().
       let dec = dec.assume_init();
-      AomDecoder { dec, iter: ptr::null_mut(), pixel: PhantomData }
+      AomDecoder { dec, pixel: PhantomData }
     }
   }
 
@@ -60,7 +59,7 @@ impl<T: Pixel> TestDecoder<T> for AomDecoder<T> {
     unsafe {
       let ret = aom_codec_decode(
         &mut self.dec,
-        packet.as_ptr(),
+        if packet.is_empty() { ptr::null() } else { packet.as_ptr() },
         packet.len(),
         ptr::null_mut(),
       );
@@ -83,14 +82,20 @@ impl<T: Pixel> TestDecoder<T> for AomDecoder<T> {
       }
 
       if ret == 0 {
+        // libaom starts a new output iterator for every submitted packet.
+        let mut iter = ptr::null();
         loop {
           debug!("Retrieving frame");
-          let img = aom_codec_get_frame(&mut self.dec, &mut self.iter);
+          let img = aom_codec_get_frame(&mut self.dec, &mut iter);
           debug!("Retrieved.");
           if img.is_null() {
-            return DecodeResult::Done;
+            return if corrupted_count == 0 {
+              DecodeResult::Done
+            } else {
+              DecodeResult::Corrupted(corrupted_count)
+            };
           }
-          let mut corrupted = 0;
+          let mut corrupted = 0i32;
           let ret = aom_codec_control(
             &mut self.dec,
             aom_dec_control_id::AOMD_GET_FRAME_CORRUPTED as i32,
@@ -103,7 +108,7 @@ impl<T: Pixel> TestDecoder<T> for AomDecoder<T> {
               CStr::from_ptr(detail).to_string_lossy()
             );
           }
-          corrupted_count += corrupted;
+          corrupted_count += usize::from(corrupted != 0);
 
           if verify {
             let rec = rec_fifo.pop_front().unwrap();
@@ -137,8 +142,8 @@ fn compare_img<T: Pixel>(
   for (pli, (img_plane, frame_plane)) in
     img_iter.zip(frame.planes.iter()).enumerate().take(planes)
   {
-    let w = width >> frame_plane.cfg.xdec;
-    let h = height >> frame_plane.cfg.ydec;
+    let w = width.div_ceil(1 << frame_plane.cfg.xdec);
+    let h = height.div_ceil(1 << frame_plane.cfg.ydec);
     let rec_stride = frame_plane.cfg.stride;
 
     if bit_depth > 8 {

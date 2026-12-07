@@ -19,6 +19,18 @@ use std::ops::{Add, AddAssign};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncoderStats {
+  #[cfg(test)]
+  #[serde(skip)]
+  pub(crate) high_precision_mv: Option<bool>,
+  #[cfg(test)]
+  #[serde(skip)]
+  pub(crate) reference_hp_areas: [Option<u8>; 2],
+  #[cfg(test)]
+  #[serde(skip)]
+  pub(crate) coded_mv_counts: [usize; 2],
+  #[cfg(test)]
+  #[serde(skip)]
+  pub(crate) compound_mv_blocks: usize,
   /// Stores count of pixels belonging to each block size in this frame
   pub block_size_counts: [usize; BlockSize::BLOCK_SIZES_ALL],
   /// Stores count of pixels belonging to skip blocks in this frame
@@ -38,6 +50,14 @@ impl Default for EncoderStats {
     let luma_pred_mode_counts = [0; PREDICTION_MODES];
     let chroma_pred_mode_counts = [0; PREDICTION_MODES];
     EncoderStats {
+      #[cfg(test)]
+      high_precision_mv: None,
+      #[cfg(test)]
+      reference_hp_areas: [None; 2],
+      #[cfg(test)]
+      coded_mv_counts: [0; 2],
+      #[cfg(test)]
+      compound_mv_blocks: 0,
       block_size_counts: [0; BlockSize::BLOCK_SIZES_ALL],
       skip_block_count: 0,
       tx_type_counts: [0; TX_TYPES],

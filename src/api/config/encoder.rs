@@ -81,6 +81,12 @@ pub struct EncoderConfig {
   ///
   /// In this mode the frame reordering is disabled.
   pub low_latency: bool,
+  /// Use eighth-pixel motion vectors on fine-quantizer inter frames.
+  #[serde(default)]
+  pub eighth_pel: bool,
+  #[cfg(test)]
+  #[serde(skip)]
+  pub(crate) forced_eighth_pel: Option<[bool; 2]>,
   /// The base quantizer to use.
   pub quantizer: usize,
   /// The minimum allowed base quantizer to use in bitrate mode.
@@ -163,6 +169,9 @@ impl EncoderConfig {
       min_quantizer: 0,
       reservoir_frame_delay: None,
       low_latency: false,
+      eighth_pel: false,
+      #[cfg(test)]
+      forced_eighth_pel: None,
       quantizer: 100,
       bitrate: 0,
       tune: Tune::default(),
@@ -268,6 +277,7 @@ impl fmt::Display for EncoderConfig {
       ("bitrate", self.bitrate.to_string()),
       ("min_quantizer", self.min_quantizer.to_string()),
       ("low_latency", self.low_latency.to_string()),
+      ("eighth_pel", self.eighth_pel.to_string()),
       ("tune", self.tune.to_string()),
       (
         "rdo_lookahead_frames",

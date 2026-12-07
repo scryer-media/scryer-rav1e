@@ -639,7 +639,7 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
       }
 
       if fi.force_integer_mv == 0 {
-        self.write_bit(fi.allow_high_precision_mv);
+        self.write_bit(fi.allow_high_precision_mv)?;
       }
 
       self.write_bit(fi.is_filter_switchable)?;
@@ -814,7 +814,7 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
             let mv_y = 0;
             let mv_y_ref = 0;
             let bits = 12 - 6 + 3 - !fi.allow_high_precision_mv as u8;
-            let bits_diff = 12 - 3 + fi.allow_high_precision_mv as u8;
+            let bits_diff = 16 - 3 + !fi.allow_high_precision_mv as u8;
             BCodeWriter::write_s_refsubexpfin(
               self,
               (1 << bits) + 1,

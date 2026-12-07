@@ -525,7 +525,7 @@ impl<T: Pixel> FrameState<T> {
       self.sb_size_log2,
       width,
       height,
-      frame_me_stats,
+      &mut frame_me_stats[..],
     );
 
     f(ts)
@@ -837,6 +837,26 @@ pub(crate) const fn pos_to_lvl(pos: u64, pyramid_depth: u64) -> u64 {
   // 10 -> 1
   // 11 -> 2
   pyramid_depth - (pos | (1 << pyramid_depth)).trailing_zeros() as u64
+}
+
+fn allows_eighth_pel(
+  qidx: u8, pixels: u64, reference_areas: impl FnOnce() -> [Option<u8>; 2],
+) -> bool {
+  // SAH: svt_aom_derive_input_resolution, svt_aom_sig_deriv_mode_decision_config_default.
+  const INPUT_SIZE_480P_THRESHOLD: u64 = 0xa1400;
+  const HIGH_PRECISION_Q0: u8 = 128;
+  const HIGH_PRECISION_Q1: u8 = 196;
+  const HIGH_PRECISION_REF_PERCENT: u8 = 50;
+  pixels < INPUT_SIZE_480P_THRESHOLD
+    && (qidx < HIGH_PRECISION_Q0
+      || qidx < HIGH_PRECISION_Q1 && {
+        // SAH: get_ref_hp_percentage. Omit intra references from the rounded-down mean.
+        let percentage = match reference_areas() {
+          [Some(a), Some(b)] => (a + b) / 2,
+          [a, b] => a.or(b).unwrap_or(0),
+        };
+        percentage > HIGH_PRECISION_REF_PERCENT
+      })
 }
 
 impl<T: Pixel> FrameInvariants<T> {
@@ -1255,8 +1275,53 @@ impl<T: Pixel> FrameInvariants<T> {
       (uv_f1 * CDEF_SEC_STRENGTHS as i32 + uv_f2) as u8;
   }
 
+  pub(crate) fn mv_precision(&self) -> MvSubpelPrecision {
+    if self.force_integer_mv != 0 {
+      MvSubpelPrecision::MV_SUBPEL_NONE
+    } else if self.allow_high_precision_mv {
+      MvSubpelPrecision::MV_SUBPEL_HIGH_PRECISION
+    } else {
+      MvSubpelPrecision::MV_SUBPEL_LOW_PRECISION
+    }
+  }
+
+  fn reference_hp_areas(&self) -> [Option<u8>; 2] {
+    // SAH: get_ref_hp_percentage. Use the nearest past and future reference pictures.
+    let area = |rf: RefType| {
+      self.rec_buffer.frames[self.ref_frames[rf.to_index()] as usize]
+        .as_ref()
+        .and_then(|r| {
+          r.frame_me_stats
+            .read()
+            .expect("poisoned lock")
+            .high_precision_area_pct
+        })
+    };
+    [
+      area(LAST_FRAME),
+      if self.pyramid_level != 0 { area(ALTREF_FRAME) } else { None },
+    ]
+  }
+
   pub fn set_quantizers(&mut self, qps: &QuantizerParameters) {
     self.base_q_idx = qps.ac_qi[0];
+    let fine = self.config.eighth_pel
+      && self.frame_type.has_inter()
+      && allows_eighth_pel(
+        self.base_q_idx,
+        u64::from(self.sequence.max_frame_width)
+          * u64::from(self.sequence.max_frame_height),
+        || self.reference_hp_areas(),
+      );
+    #[cfg(test)]
+    let fine = self
+      .config
+      .forced_eighth_pel
+      .map_or(fine, |p| p[(self.input_frameno & 1) as usize]);
+    self.allow_high_precision_mv = self.config.eighth_pel
+      && self.frame_type.has_inter()
+      && self.force_integer_mv == 0
+      && fine;
     let base_q_idx = self.base_q_idx as i32;
     for pi in 0..3 {
       self.dc_delta_q[pi] = (qps.dc_qi[pi] as i32 - base_q_idx) as i8;
@@ -2039,13 +2104,7 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
         [MotionVector::default(); 2]
       };
 
-      let mv_precision = if fi.force_integer_mv != 0 {
-        MvSubpelPrecision::MV_SUBPEL_NONE
-      } else if fi.allow_high_precision_mv {
-        MvSubpelPrecision::MV_SUBPEL_HIGH_PRECISION
-      } else {
-        MvSubpelPrecision::MV_SUBPEL_LOW_PRECISION
-      };
+      let mv_precision = fi.mv_precision();
 
       if luma_mode == PredictionMode::NEWMV
         || luma_mode == PredictionMode::NEW_NEWMV
@@ -3273,6 +3332,67 @@ fn encode_tile_group<T: Pixel>(
   for tile_stats in stats {
     fs.enc_stats += &tile_stats;
   }
+  if fi.config.eighth_pel && fi.frame_type.has_inter() {
+    // SAH: update_b, svt_aom_rest_kernel_iter. Count the aligned luma area using either reference.
+    let grid = blocks.as_tile_blocks();
+    let mut odd = 0u64;
+    if fi.allow_high_precision_mv {
+      for y in 0..grid.rows() {
+        for b in &grid[y][..grid.cols()] {
+          let odd_mv = |mv: MotionVector| (mv.row | mv.col) & 1 != 0;
+          if !b.mode.is_intra()
+            && (odd_mv(b.mv[0]) || b.mode.is_compound() && odd_mv(b.mv[1]))
+          {
+            odd += 1;
+          }
+        }
+      }
+    }
+    fs.frame_me_stats
+      .write()
+      .expect("poisoned lock")
+      .high_precision_area_pct =
+      Some((100 * odd / (grid.cols() * grid.rows()) as u64) as u8);
+  }
+  #[cfg(test)]
+  if fi.frame_type.has_inter() {
+    fs.enc_stats.high_precision_mv = Some(fi.allow_high_precision_mv);
+    fs.enc_stats.reference_hp_areas = fi.reference_hp_areas();
+    let grid = blocks.as_tile_blocks();
+    for y in 0..grid.rows() {
+      let mut x = 0;
+      while x < grid.cols() {
+        let b = &grid[y][x];
+        if y % b.bsize.height_mi() == 0 && !b.mode.is_intra() {
+          if b.mode.is_compound() {
+            fs.enc_stats.compound_mv_blocks += 1;
+          }
+          for i in 0..if b.mode.is_compound() { 2 } else { 1 } {
+            let mv = b.mv[i];
+            assert_eq!(fi.mv_precision().lower(mv), mv);
+            let coded = if i == 0 {
+              matches!(
+                b.mode,
+                PredictionMode::NEWMV
+                  | PredictionMode::NEW_NEWMV
+                  | PredictionMode::NEW_NEARESTMV
+              )
+            } else {
+              matches!(
+                b.mode,
+                PredictionMode::NEW_NEWMV | PredictionMode::NEAREST_NEWMV
+              )
+            };
+            if coded {
+              fs.enc_stats.coded_mv_counts
+                [((mv.row | mv.col) & 1) as usize] += 1;
+            }
+          }
+        }
+        x += b.bsize.width_mi();
+      }
+    }
+  }
 
   /* Frame deblocking operates over a single large tile wrapping the
    * frame rather than the frame itself so that deblocking is
@@ -3867,6 +3987,72 @@ pub fn update_rec_buffer<T: Pixel>(
 #[cfg(test)]
 mod test {
   use super::*;
+
+  #[test]
+  fn eighth_pel_decision_boundaries() {
+    assert!(allows_eighth_pel(127, 0xa13ff, || panic!("unused references")));
+    assert!(!allows_eighth_pel(127, 0xa1400, || panic!("unused references")));
+    assert!(!allows_eighth_pel(196, 640 * 480, || panic!(
+      "unused references"
+    )));
+    for q in [128, 195] {
+      for (areas, expected) in [
+        ([None, None], false),
+        ([Some(50), None], false),
+        ([None, Some(51)], true),
+        ([Some(40), Some(61)], false),
+        ([Some(60), Some(42)], true),
+      ] {
+        assert_eq!(allows_eighth_pel(q, 640 * 480, || areas), expected);
+      }
+    }
+  }
+
+  #[test]
+  fn eighth_pel_uses_refreshed_reference_areas() {
+    let config = Arc::new(EncoderConfig {
+      width: 32,
+      height: 32,
+      eighth_pel: true,
+      ..Default::default()
+    });
+    let mut fi = FrameInvariants::<u8>::new(
+      config.clone(),
+      Arc::new(Sequence::new(&config)),
+    );
+    let qps = QuantizerParameters {
+      log_base_q: 0,
+      log_target_q: 0,
+      dc_qi: [170; 3],
+      ac_qi: [170; 3],
+      lambda: 1.0,
+      dist_scale: [1.0; 3],
+    };
+    let past = FrameState::new(&fi);
+    past.frame_me_stats.write().unwrap().high_precision_area_pct = Some(60);
+    let future = FrameState::new(&fi);
+    future.frame_me_stats.write().unwrap().high_precision_area_pct = Some(20);
+    fi.refresh_frame_flags = 1;
+    update_rec_buffer(0, &mut fi, &past);
+    fi.refresh_frame_flags = 2;
+    update_rec_buffer(1, &mut fi, &future);
+    fi.ref_frames[LAST_FRAME.to_index()] = 0;
+    fi.ref_frames[ALTREF_FRAME.to_index()] = 1;
+    fi.frame_type = FrameType::INTER;
+    fi.force_integer_mv = 0;
+    fi.pyramid_level = 0;
+    fi.set_quantizers(&qps);
+    assert!(fi.allow_high_precision_mv);
+    fi.pyramid_level = 1;
+    fi.set_quantizers(&qps);
+    assert!(!fi.allow_high_precision_mv);
+    future.frame_me_stats.write().unwrap().high_precision_area_pct = None;
+    fi.set_quantizers(&qps);
+    assert!(fi.allow_high_precision_mv);
+    fi.force_integer_mv = 1;
+    fi.set_quantizers(&qps);
+    assert!(!fi.allow_high_precision_mv);
+  }
 
   #[test]
   fn check_partition_types_order() {

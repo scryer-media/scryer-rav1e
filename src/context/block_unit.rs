@@ -1386,8 +1386,11 @@ impl ContextWriter<'_> {
       x: self.bc.blocks.x() + bo.0.x,
       y: self.bc.blocks.y() + bo.0.y,
     });
-    // clamp mvs
+    // libaom: setup_ref_mv_list, lower_mv_precision.
+    let precision = fi.mv_precision();
     for mv in mv_stack {
+      mv.this_mv = precision.lower(mv.this_mv);
+      mv.comp_mv = precision.lower(mv.comp_mv);
       let blk_w = bsize.width();
       let blk_h = bsize.height();
       let border_w = 128 + blk_w as isize * 8;
@@ -1726,7 +1729,7 @@ impl ContextWriter<'_> {
     &mut self, w: &mut W, mv: MotionVector, ref_mv: MotionVector,
     mv_precision: MvSubpelPrecision,
   ) {
-    // <https://aomediacodec.github.io/av1-spec/#assign-mv-semantics>
+    // SAH: svt_av1_encode_mv.
     assert!(mv.is_valid());
 
     let diff =

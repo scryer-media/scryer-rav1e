@@ -27,6 +27,8 @@ use std::collections::VecDeque;
 mod aom;
 #[cfg(feature = "decode_test_dav1d")]
 mod dav1d;
+#[cfg(test)]
+mod eighth_pel;
 
 #[cfg(feature = "decode_test")]
 use aom::AomDecoder;

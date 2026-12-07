@@ -142,8 +142,8 @@ fn compare_pic<T: Pixel>(
   use crate::frame::Plane;
 
   let cmp_plane = |data, stride, frame_plane: &Plane<T>, pli| {
-    let w = width >> frame_plane.cfg.xdec;
-    let h = height >> frame_plane.cfg.ydec;
+    let w = width.div_ceil(1 << frame_plane.cfg.xdec);
+    let h = height.div_ceil(1 << frame_plane.cfg.ydec);
     let rec_stride = frame_plane.cfg.stride;
 
     if bit_depth > 8 {
