@@ -124,20 +124,20 @@ const DQP_Q57: &[i64; FRAME_NSUBTYPES] = &[
 ];
 
 // The quantizer of each deep sub-type, as a ratio to the quantizer of the
-//  leaves: the keyframe, then pyramid levels 0 to 5.
-// These are libaom's fixed quantizer offsets for five-level hierarchies, as
-//  SVT-AV1 applies them per temporal layer in its constant quantizer mode:
-//  each level halves the distance to the leaf quantizer, as libaom does for
-//  internal ARFs, and leaves no frame references use the leaf quantizer.
-// The temporal RDO lookahead further lowers the quantizer of each frame by
-//  the importance of its blocks to later frames (see `new_from_log_q`), the
-//  counterpart of the boost those encoders derive from TPL.
+//  frames above level 0: the keyframe, then pyramid levels 0 to 5.
+// These are the per-frame weights SVT-AV1 applies to six-layer mini-GOPs
+//  when it derives each frame's quantizer from TPL: the step is scaled by
+//  sqrt(r0) and a weight of 0.75 for intra frames (whose r0 it first divides
+//  by 0.7), 0.9 for the base layer and 1 for every other layer.
+// Here the temporal RDO lookahead supplies the sqrt(r0) term: it lowers the
+//  quantizer of each frame by the importance of its blocks to later frames
+//  (see `new_from_log_q`), so only the weights remain.
 const DEEP_Q_RATIO: [f64; FRAME_NSUBTYPES] =
-  [0.24, 0.40, 0.70, 0.85, 0.92, 0.96, 1.0];
+  [0.896_421, 0.9, 1.0, 1.0, 1.0, 1.0, 1.0];
 
 // Per-sub-type quantizer offsets for deep pyramids, Q57.
-// The leaves use the offset of the deepest level of the 4-frame pyramid
-//  (FRAME_SUBTYPE_B1).
+// Frames above level 0 use the offset of the deepest level of the 4-frame
+//  pyramid (FRAME_SUBTYPE_B1).
 fn deep_dqp_q57() -> [i64; FRAME_NSUBTYPES] {
   let leaf = 2.0 * DQP_STEP;
   DEEP_Q_RATIO.map(|r| ((leaf + r.log2()) * (1i64 << 57) as f64) as i64)
