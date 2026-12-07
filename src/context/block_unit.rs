@@ -11,6 +11,7 @@ use std::mem::MaybeUninit;
 
 use super::*;
 
+#[cfg(test)]
 use crate::ec::WriterCounter;
 use crate::mc::FilterMode;
 use crate::predict::PredictionMode;
@@ -1733,12 +1734,17 @@ impl ContextWriter<'_> {
     &self, bo: TileBlockOffset, refs: [RefType; 2], filters: [FilterMode; 2],
   ) -> u32 {
     let contexts = self.interp_filter_contexts(bo, refs);
-    let mut counter = WriterCounter::new();
-    let start = counter.tell_frac();
-    for (filter, context) in filters.into_iter().zip(contexts) {
-      counter.symbol(filter as u32, &self.fc.switchable_interp_cdf[context]);
-    }
-    counter.tell_frac() - start
+    // SAH: svt_aom_get_switchable_rate sums the two contextual symbol costs.
+    filters
+      .into_iter()
+      .zip(contexts)
+      .map(|(filter, context)| {
+        crate::ec::symbol_cost_q9(
+          &self.fc.switchable_interp_cdf[context],
+          filter as usize,
+        )
+      })
+      .sum()
   }
 
   pub(crate) fn write_interp_filters<W: Writer>(
@@ -2172,7 +2178,12 @@ mod interp_tests {
         let mut writer = WriterCounter::new();
         let start = writer.tell_frac();
         cw.write_interp_filters(&mut writer, bo, refs, pair);
-        assert_eq!(writer.tell_frac() - start, costs);
+        assert!(writer.tell_frac() > start);
+        assert_eq!(
+          costs,
+          [109, 1491, 3931][vertical as usize]
+            + [132, 1353, 4073][horizontal as usize]
+        );
         assert_eq!(cw.fc.switchable_interp_cdf[3][2], 1);
         assert_eq!(cw.fc.switchable_interp_cdf[11][2], 1);
         cw.rollback(&checkpoint);

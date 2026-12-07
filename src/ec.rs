@@ -23,6 +23,30 @@ use bitstream_io::{BigEndian, BitWrite, BitWriter};
 use std::io;
 
 pub const OD_BITRES: u8 = 3;
+
+// SAH: av1_cost_symbol, av1_prob_cost (1/512 bit).
+const PROB_COST: [u16; 128] = [
+  512, 506, 501, 495, 489, 484, 478, 473, 467, 462, 456, 451, 446, 441, 435,
+  430, 425, 420, 415, 410, 405, 400, 395, 390, 385, 380, 375, 371, 366, 361,
+  356, 352, 347, 343, 338, 333, 329, 324, 320, 316, 311, 307, 302, 298, 294,
+  289, 285, 281, 277, 273, 268, 264, 260, 256, 252, 248, 244, 240, 236, 232,
+  228, 224, 220, 216, 212, 209, 205, 201, 197, 194, 190, 186, 182, 179, 175,
+  171, 168, 164, 161, 157, 153, 150, 146, 143, 139, 136, 132, 129, 125, 122,
+  119, 115, 112, 109, 105, 102, 99, 95, 92, 89, 86, 82, 79, 76, 73, 70, 66,
+  63, 60, 57, 54, 51, 48, 45, 42, 38, 35, 32, 29, 26, 23, 20, 18, 15, 12, 9,
+  6, 3,
+];
+
+pub(crate) fn symbol_cost_q9(cdf: &[u16], symbol: usize) -> u32 {
+  // SAH: svt_aom_get_syntax_rate_from_cdf. rav1e stores its adaptation
+  // counter in the last entry; the last symbol ends at zero.
+  let hi = if symbol == 0 { 32768 } else { cdf[symbol - 1] };
+  let lo = if symbol + 1 == cdf.len() { 0 } else { cdf[symbol] };
+  let probability = u32::from(hi - lo).clamp(4, 32767);
+  let shift = 14 - probability.ilog2();
+  let normalized = (((probability << shift) + 64) >> 7).min(255);
+  u32::from(PROB_COST[normalized as usize - 128]) + (shift << 9)
+}
 const EC_PROB_SHIFT: u32 = 6;
 const EC_MIN_PROB: u32 = 4;
 type ec_window = u32;

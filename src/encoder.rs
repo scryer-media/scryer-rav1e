@@ -3251,6 +3251,7 @@ enum TileBitstream {
   Recorded(WriterBase<WriterRecorder>),
 }
 
+// libaom: fix_interp_filter signals a fixed filter only for a single used value.
 fn unanimous_interp_filter(mask: u16) -> Option<FilterMode> {
   match mask {
     1 => Some(FilterMode::REGULAR),
@@ -3392,6 +3393,7 @@ fn encode_tile_group<T: Pixel>(
     }
   }
 
+  // libaom: av1_finalize_encoded_frame aggregates usage across all coded tiles.
   let fixed_filter = if defer_filters {
     let mut mask = 0;
     for tile in &tiles {
