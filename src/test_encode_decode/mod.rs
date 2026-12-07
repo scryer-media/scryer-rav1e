@@ -28,6 +28,9 @@ mod aom;
 #[cfg(feature = "decode_test_dav1d")]
 mod dav1d;
 
+#[cfg(test)]
+mod filter_intra;
+
 #[cfg(feature = "decode_test")]
 use aom::AomDecoder;
 #[cfg(feature = "decode_test_dav1d")]

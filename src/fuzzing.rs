@@ -222,6 +222,7 @@ impl Arbitrary<'_> for ArbitraryEncoder {
       width: u.int_in_range(1..=256)?,
       height: u.int_in_range(1..=256)?,
       still_picture: Arbitrary::arbitrary(u)?,
+      filter_intra: Arbitrary::arbitrary(u)?,
       time_base: arbitrary_rational(u)?,
       min_key_frame_interval: u.int_in_range(0..=3)?,
       max_key_frame_interval: u.int_in_range(1..=4)?,

@@ -33,8 +33,8 @@ use crate::partition::PartitionType::*;
 use crate::partition::RefType::*;
 use crate::partition::*;
 use crate::predict::{
-  luma_ac, AngleDelta, InterCompoundBuffers, IntraEdgeFilterParameters,
-  IntraParam, PredictionMode,
+  luma_ac, AngleDelta, FilterIntraMode, InterCompoundBuffers,
+  IntraEdgeFilterParameters, IntraParam, PredictionMode,
 };
 use crate::quantize::*;
 use crate::rate::{
@@ -300,7 +300,7 @@ impl Sequence {
       force_integer_mv: 2,
       still_picture: config.still_picture,
       reduced_still_picture_hdr: config.still_picture,
-      enable_filter_intra: false,
+      enable_filter_intra: config.filter_intra,
       enable_intra_edge_filter: true,
       enable_interintra_compound: false,
       enable_masked_compound: false,
@@ -1407,6 +1407,31 @@ fn get_qidx<T: Pixel>(
   qidx
 }
 
+fn tx_coefficient_distortion<T: Coefficient, const WIDE: bool>(
+  coeffs: &[T], reconstructed: &[T], scale_bits: usize,
+) -> u64 {
+  let square_error = |a: i32, b: i32| {
+    if WIDE {
+      u64::from(a.abs_diff(b)).pow(2)
+    } else {
+      // Preserve the signed 32-bit products used in existing bitstreams.
+      let difference = a.wrapping_sub(b);
+      difference.wrapping_mul(difference) as u64
+    }
+  };
+  let coded = coeffs
+    .iter()
+    .zip(reconstructed)
+    .map(|(&a, &b)| square_error(i32::cast_from(a), i32::cast_from(b)));
+  // The transform packs the coded rectangle first. Any remaining original
+  // coefficients lie outside the coded extent and reconstruct as zero.
+  let tail = coeffs[reconstructed.len()..]
+    .iter()
+    .map(|&a| square_error(i32::cast_from(a), 0));
+  let rounding = 1 << (scale_bits - 1);
+  coded.chain(tail).fold(rounding, u64::wrapping_add) >> scale_bits
+}
+
 /// For a transform block,
 /// predict, transform, quantize, write coefficients to a bitstream,
 /// dequantize, inverse-transform.
@@ -1585,7 +1610,10 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
       tx_bo,
       qcoeffs,
       eob,
-      mode,
+      match pred_intra_param {
+        IntraParam::Filter(filter) => filter.intra_direction(),
+        _ => mode,
+      },
       tx_size,
       tx_type,
       plane_bsize,
@@ -1630,33 +1658,12 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
 
   let tx_dist =
     if rdo_type.needs_tx_dist() && visible_tx_w != 0 && visible_tx_h != 0 {
-      // Store tx-domain distortion of this block
-      // rcoeffs above 32 rows/cols aren't held in the array, because they are
-      // always 0. The first 32x32 is stored first in coeffs so we can iterate
-      // over coeffs and rcoeffs for the first 32 rows/cols. For the
-      // coefficients above 32 rows/cols, we iterate over the rest of coeffs
-      // with the assumption that rcoeff coefficients are zero.
-      let mut raw_tx_dist = coeffs
-        .iter()
-        .zip(rcoeffs.iter())
-        .map(|(&a, &b)| {
-          let c = i32::cast_from(a) - i32::cast_from(b);
-          (c * c) as u64
-        })
-        .sum::<u64>()
-        + coeffs[rcoeffs.len()..]
-          .iter()
-          .map(|&a| {
-            let c = i32::cast_from(a);
-            (c * c) as u64
-          })
-          .sum::<u64>();
-
-      let tx_dist_scale_bits = 2 * (3 - get_log_tx_scale(tx_size));
-      let tx_dist_scale_rounding_offset = 1 << (tx_dist_scale_bits - 1);
-
-      raw_tx_dist =
-        (raw_tx_dist + tx_dist_scale_rounding_offset) >> tx_dist_scale_bits;
+      let scale_bits = 2 * (3 - get_log_tx_scale(tx_size));
+      let raw_tx_dist = if fi.config.filter_intra {
+        tx_coefficient_distortion::<_, true>(coeffs, rcoeffs, scale_bits)
+      } else {
+        tx_coefficient_distortion::<_, false>(coeffs, rcoeffs, scale_bits)
+      };
 
       if rdo_type == RDOType::TxDistEstRate {
         // look up rate and distortion in table
@@ -1952,11 +1959,11 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, w: &mut W, luma_mode: PredictionMode,
   chroma_mode: PredictionMode, angle_delta: AngleDelta,
-  ref_frames: [RefType; 2], mvs: [MotionVector; 2], bsize: BlockSize,
-  tile_bo: TileBlockOffset, skip: bool, cfl: CFLParams, tx_size: TxSize,
-  tx_type: TxType, mode_context: usize, mv_stack: &[CandidateMV],
-  rdo_type: RDOType, need_recon_pixel: bool,
-  enc_stats: Option<&mut EncoderStats>,
+  filter_intra: Option<FilterIntraMode>, ref_frames: [RefType; 2],
+  mvs: [MotionVector; 2], bsize: BlockSize, tile_bo: TileBlockOffset,
+  skip: bool, cfl: CFLParams, tx_size: TxSize, tx_type: TxType,
+  mode_context: usize, mv_stack: &[CandidateMV], rdo_type: RDOType,
+  need_recon_pixel: bool, enc_stats: Option<&mut EncoderStats>,
 ) -> (bool, ScaledDistortion) {
   let planes =
     if fi.sequence.chroma_sampling == ChromaSampling::Cs400 { 1 } else { 3 };
@@ -1980,7 +1987,7 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
     );
   }
   cw.bc.blocks.set_block_size(tile_bo, bsize);
-  cw.bc.blocks.set_mode(tile_bo, bsize, luma_mode);
+  cw.bc.blocks.set_mode(tile_bo, bsize, luma_mode, filter_intra);
   cw.bc.blocks.set_tx_size(tile_bo, bsize, tx_size);
   cw.bc.blocks.set_ref_frames(tile_bo, bsize, ref_frames);
   cw.bc.blocks.set_motion_vectors(tile_bo, bsize, mvs);
@@ -2135,10 +2142,9 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
 
     if fi.sequence.enable_filter_intra
       && luma_mode == PredictionMode::DC_PRED
-      && bsize.width() <= 32
-      && bsize.height() <= 32
+      && FilterIntraMode::allowed(bsize)
     {
-      cw.write_use_filter_intra(w, false, bsize); // turn off FILTER_INTRA
+      cw.write_filter_intra(w, filter_intra, bsize);
     }
   }
 
@@ -2238,6 +2244,7 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
       luma_mode,
       chroma_mode,
       angle_delta,
+      filter_intra,
       tile_bo,
       bsize,
       tx_size,
@@ -2258,9 +2265,9 @@ pub fn write_tx_blocks<T: Pixel, W: Writer>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, w: &mut W, luma_mode: PredictionMode,
   chroma_mode: PredictionMode, angle_delta: AngleDelta,
-  tile_bo: TileBlockOffset, bsize: BlockSize, tx_size: TxSize,
-  tx_type: TxType, skip: bool, cfl: CFLParams, luma_only: bool,
-  rdo_type: RDOType, need_recon_pixel: bool,
+  filter_intra: Option<FilterIntraMode>, tile_bo: TileBlockOffset,
+  bsize: BlockSize, tx_size: TxSize, tx_type: TxType, skip: bool,
+  cfl: CFLParams, luma_only: bool, rdo_type: RDOType, need_recon_pixel: bool,
 ) -> (bool, ScaledDistortion) {
   let bw = bsize.width_mi() / tx_size.width_mi();
   let bh = bsize.height_mi() / tx_size.height_mi();
@@ -2315,7 +2322,8 @@ pub fn write_tx_blocks<T: Pixel, W: Writer>(
         skip,
         qidx,
         &[],
-        IntraParam::AngleDelta(angle_delta.y),
+        filter_intra
+          .map_or(IntraParam::AngleDelta(angle_delta.y), IntraParam::Filter),
         rdo_type,
         need_recon_pixel,
       );
@@ -2605,7 +2613,16 @@ pub fn encode_block_with_modes<T: Pixel, W: Writer>(
   let (tx_size, tx_type) = if !mode_decision.skip && !mode_decision.has_coeff {
     skip = true;
     rdo_tx_size_type(
-      fi, ts, cw, bsize, tile_bo, mode_luma, ref_frames, mvs, skip,
+      fi,
+      ts,
+      cw,
+      bsize,
+      tile_bo,
+      mode_luma,
+      mode_decision.filter_intra,
+      ref_frames,
+      mvs,
+      skip,
     )
   } else {
     (mode_decision.tx_size, mode_decision.tx_type)
@@ -2628,6 +2645,7 @@ pub fn encode_block_with_modes<T: Pixel, W: Writer>(
     mode_luma,
     mode_chroma,
     mode_decision.angle_delta,
+    mode_decision.filter_intra,
     ref_frames,
     mvs,
     bsize,
@@ -2925,6 +2943,10 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
   if best_partition != PartitionType::PARTITION_NONE {
     rdo_output.part_modes.clear();
   }
+  #[cfg(test)]
+  if bsize == BlockSize::BLOCK_64X64 && fi.sequence.enable_filter_intra {
+    count_filter_intra_blocks(&cw.bc.blocks.as_const(), tile_bo, enc_stats);
+  }
   rdo_output
 }
 
@@ -3031,7 +3053,16 @@ fn encode_partition_topdown<T: Pixel, W: Writer>(
       // because, with top-down partition RDO, the neighboring contexts
       // of current partition can change, i.e. neighboring partitions can split down more.
       let (tx_size, tx_type) = rdo_tx_size_type(
-        fi, ts, cw, bsize, tile_bo, mode_luma, ref_frames, mvs, skip,
+        fi,
+        ts,
+        cw,
+        bsize,
+        tile_bo,
+        mode_luma,
+        part_decision.filter_intra,
+        ref_frames,
+        mvs,
+        skip,
       );
 
       let mut mv_stack = ArrayVec::<CandidateMV, 9>::new();
@@ -3146,6 +3177,7 @@ fn encode_partition_topdown<T: Pixel, W: Writer>(
         mode_luma,
         mode_chroma,
         part_decision.angle_delta,
+        part_decision.filter_intra,
         ref_frames,
         mvs,
         bsize,
@@ -3231,6 +3263,27 @@ fn encode_partition_topdown<T: Pixel, W: Writer>(
       || partition != PartitionType::PARTITION_SPLIT)
   {
     cw.bc.update_partition_context(tile_bo, subsize, bsize);
+  }
+  #[cfg(test)]
+  if bsize == BlockSize::BLOCK_64X64 && fi.sequence.enable_filter_intra {
+    count_filter_intra_blocks(&cw.bc.blocks.as_const(), tile_bo, enc_stats);
+  }
+}
+
+// Inspect each final block origin once, after all partition trials and recodes.
+#[cfg(test)]
+fn count_filter_intra_blocks(
+  blocks: &TileBlocks<'_>, bo: TileBlockOffset, stats: &mut EncoderStats,
+) {
+  for y in bo.0.y..(bo.0.y + MIB_SIZE).min(blocks.rows()) {
+    for x in bo.0.x..(bo.0.x + MIB_SIZE).min(blocks.cols()) {
+      let block = &blocks[y][x];
+      if x % block.bsize.width_mi() == 0 && y % block.bsize.height_mi() == 0 {
+        if let Some(mode) = block.filter_intra {
+          stats.filter_intra_blocks[mode as usize] += 1;
+        }
+      }
+    }
   }
 }
 
@@ -3867,6 +3920,32 @@ pub fn update_rec_buffer<T: Pixel>(
 #[cfg(test)]
 mod test {
   use super::*;
+
+  #[test]
+  fn tx_distortion_12bit_large_coefficients() {
+    let coeffs = [-42_000i32, 65_536, -60_000];
+    let reconstructed = [8_000, 0];
+    let legacy = tx_coefficient_distortion::<i32, false>;
+    let wide = tx_coefficient_distortion::<i32, true>;
+    // The coded errors are -50_000 and 65_536. The implicit tail is -60_000.
+    assert_eq!(legacy(&coeffs, &reconstructed, 2), 4_611_686_017_804_904_256);
+    assert_eq!(wide(&coeffs, &reconstructed, 2), 2_598_741_824);
+    // The signed 32-bit products sum to -1. Rounding wraps before the shift.
+    let near_wrap = [65_535, 256, 255, 22, 5];
+    assert_eq!(legacy(&near_wrap, &[0], 2), 0);
+    assert_eq!(wide(&near_wrap, &[0], 2), 1_073_741_824);
+
+    // Verify the legacy score survives both consumers of transform distortion.
+    let score = legacy(&coeffs, &reconstructed, 6);
+    assert_eq!(
+      DistortionScale::default().mul_u64(score),
+      1_125_899_867_937_396
+    );
+    assert_eq!(
+      estimate_rate(0, TxSize::TX_4X4, score),
+      15_762_600_643_825_255
+    );
+  }
 
   #[test]
   fn check_partition_types_order() {

@@ -37,8 +37,9 @@ use crate::partition::PartitionType::*;
 use crate::partition::RefType::*;
 use crate::partition::*;
 use crate::predict::{
-  luma_ac, AngleDelta, IntraEdgeFilterParameters, IntraParam, PredictionMode,
-  RAV1E_INTER_COMPOUND_MODES, RAV1E_INTER_MODES_MINIMAL, RAV1E_INTRA_MODES,
+  luma_ac, AngleDelta, FilterIntraMode, IntraEdgeFilterParameters, IntraParam,
+  PredictionMode, RAV1E_INTER_COMPOUND_MODES, RAV1E_INTER_MODES_MINIMAL,
+  RAV1E_INTRA_MODES,
 };
 use crate::rdo_tables::*;
 use crate::tiling::*;
@@ -91,6 +92,7 @@ pub struct PartitionParameters {
   pub bo: TileBlockOffset,
   pub bsize: BlockSize,
   pub pred_mode_luma: PredictionMode,
+  pub filter_intra: Option<FilterIntraMode>,
   pub pred_mode_chroma: PredictionMode,
   pub pred_cfl_params: CFLParams,
   pub angle_delta: AngleDelta,
@@ -110,6 +112,7 @@ impl Default for PartitionParameters {
       bo: TileBlockOffset::default(),
       bsize: BlockSize::BLOCK_32X32,
       pred_mode_luma: PredictionMode::default(),
+      filter_intra: None,
       pred_mode_chroma: PredictionMode::default(),
       pred_cfl_params: CFLParams::default(),
       angle_delta: AngleDelta::default(),
@@ -135,7 +138,8 @@ pub fn estimate_rate(qindex: u8, ts: TxSize, fast_distortion: u64) -> u64 {
   let y0 = RDO_RATE_TABLE[q_bin_idx][bs_index][bin_idx_down as usize] as i64;
   let y1 = RDO_RATE_TABLE[q_bin_idx][bs_index][bin_idx_up as usize] as i64;
   let slope = ((y1 - y0) << 8) / (x1 - x0);
-  (y0 + (((fast_distortion as i64 - x0) * slope) >> 8)).max(0) as u64
+  let delta = (fast_distortion as i64 - x0).wrapping_mul(slope);
+  (y0 + (delta >> 8)).max(0) as u64
 }
 
 #[allow(unused)]
@@ -611,7 +615,9 @@ impl DistortionScale {
   /// Internal implementation, so don't use multiply trait.
   #[inline]
   pub const fn mul_u64(self, dist: u64) -> u64 {
-    (self.0 as u64 * dist + (1 << Self::SHIFT >> 1)) >> Self::SHIFT
+    // Legacy 12-bit transform scores can exceed the fixed-point product range.
+    (self.0 as u64).wrapping_mul(dist).wrapping_add(1 << (Self::SHIFT - 1))
+      >> Self::SHIFT
   }
 }
 
@@ -725,8 +731,8 @@ pub fn compute_rd_cost<T: Pixel>(
 pub fn rdo_tx_size_type<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, bsize: BlockSize, tile_bo: TileBlockOffset,
-  luma_mode: PredictionMode, ref_frames: [RefType; 2], mvs: [MotionVector; 2],
-  skip: bool,
+  luma_mode: PredictionMode, filter_intra: Option<FilterIntraMode>,
+  ref_frames: [RefType; 2], mvs: [MotionVector; 2], skip: bool,
 ) -> (TxSize, TxType) {
   let is_inter = !luma_mode.is_intra();
   let mut tx_size = max_txsize_rect_lookup[bsize as usize];
@@ -767,6 +773,7 @@ pub fn rdo_tx_size_type<T: Pixel>(
       cw,
       &mut cw_checkpoint,
       luma_mode,
+      filter_intra,
       ref_frames,
       mvs,
       bsize,
@@ -811,11 +818,22 @@ const fn dmv_in_range(mv: MotionVector, ref_mv: MotionVector) -> bool {
     && diff_col <= MV_UPP
 }
 
+enum LumaCandidate {
+  Mode(PredictionMode),
+  Filter(FilterIntraMode),
+}
+
+impl From<PredictionMode> for LumaCandidate {
+  fn from(mode: PredictionMode) -> Self {
+    Self::Mode(mode)
+  }
+}
+
 #[inline]
 #[profiling::function]
 fn luma_chroma_mode_rdo<T: Pixel>(
-  luma_mode: PredictionMode, fi: &FrameInvariants<T>, bsize: BlockSize,
-  tile_bo: TileBlockOffset, ts: &mut TileStateMut<'_, T>,
+  candidate: impl Into<LumaCandidate>, fi: &FrameInvariants<T>,
+  bsize: BlockSize, tile_bo: TileBlockOffset, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, rdo_type: RDOType,
   cw_checkpoint: &ContextWriterCheckpoint, best: &mut PartitionParameters,
   mvs: [MotionVector; 2], ref_frames: [RefType; 2],
@@ -823,6 +841,10 @@ fn luma_chroma_mode_rdo<T: Pixel>(
   mode_context: usize, mv_stack: &ArrayVec<CandidateMV, 9>,
   angle_delta: AngleDelta,
 ) {
+  let (luma_mode, filter_intra) = match candidate.into() {
+    LumaCandidate::Mode(mode) => (mode, None),
+    LumaCandidate::Filter(filter) => (PredictionMode::DC_PRED, Some(filter)),
+  };
   let PlaneConfig { xdec, ydec, .. } = ts.input.planes[1].cfg;
 
   let is_chroma_block =
@@ -861,7 +883,16 @@ fn luma_chroma_mode_rdo<T: Pixel>(
       cw.bc.blocks.set_segmentation_idx(tile_bo, bsize, sidx);
 
       let (tx_size, tx_type) = rdo_tx_size_type(
-        fi, ts, cw, bsize, tile_bo, luma_mode, ref_frames, mvs, skip,
+        fi,
+        ts,
+        cw,
+        bsize,
+        tile_bo,
+        luma_mode,
+        filter_intra,
+        ref_frames,
+        mvs,
+        skip,
       );
       for &chroma_mode in mode_set_chroma.iter() {
         let wr = &mut WriterCounter::new();
@@ -877,8 +908,9 @@ fn luma_chroma_mode_rdo<T: Pixel>(
         }
 
         // TODO(yushin): luma and chroma would have different decision based on chroma format
-        let need_recon_pixel =
-          luma_mode_is_intra && tx_size.block_size() != bsize;
+        let need_recon_pixel = (fi.use_tx_domain_distortion
+          && !rdo_type.needs_tx_dist())
+          || (luma_mode_is_intra && tx_size.block_size() != bsize);
 
         encode_block_pre_cdef(&fi.sequence, ts, cw, wr, bsize, tile_bo, skip);
         let (has_coeff, tx_dist) = encode_block_post_cdef(
@@ -889,6 +921,7 @@ fn luma_chroma_mode_rdo<T: Pixel>(
           luma_mode,
           chroma_mode,
           angle_delta,
+          filter_intra,
           ref_frames,
           mvs,
           bsize,
@@ -925,6 +958,7 @@ fn luma_chroma_mode_rdo<T: Pixel>(
           //if rd < best.rd_cost || luma_mode == PredictionMode::NEW_NEWMV {
           best.rd_cost = rd;
           best.pred_mode_luma = luma_mode;
+          best.filter_intra = filter_intra;
           best.pred_mode_chroma = chroma_mode;
           best.angle_delta = angle_delta;
           best.ref_frames = ref_frames;
@@ -968,7 +1002,13 @@ pub fn rdo_mode_decision<T: Pixel>(
   let PlaneConfig { xdec, ydec, .. } = ts.input.planes[1].cfg;
   let cw_checkpoint = cw.checkpoint(&tile_bo, fi.sequence.chroma_sampling);
 
-  let rdo_type = if fi.use_tx_domain_rate {
+  let search_filter_intra =
+    fi.sequence.enable_filter_intra && FilterIntraMode::allowed(bsize);
+  // Split intra transforms and CfL need reconstructed pixels. Compare all
+  // their competitors using the same visible samples and actual syntax rate.
+  let rdo_type = if search_filter_intra {
+    RDOType::PixelDistRealRate
+  } else if fi.use_tx_domain_rate {
     RDOType::TxDistEstRate
   } else if fi.use_tx_domain_distortion {
     RDOType::TxDistRealRate
@@ -996,7 +1036,7 @@ pub fn rdo_mode_decision<T: Pixel>(
   let is_chroma_block =
     has_chroma(tile_bo, bsize, xdec, ydec, fi.sequence.chroma_sampling);
 
-  if !best.skip {
+  if !best.skip || search_filter_intra {
     best = intra_frame_rdo_mode_decision(
       fi,
       ts,
@@ -1026,6 +1066,7 @@ pub fn rdo_mode_decision<T: Pixel>(
       best.pred_mode_luma,
       best.pred_mode_luma,
       angle_delta,
+      best.filter_intra,
       tile_bo,
       bsize,
       best.tx_size,
@@ -1042,6 +1083,19 @@ pub fn rdo_mode_decision<T: Pixel>(
         let mut wr = WriterCounter::new();
         let tell = wr.tell_frac();
 
+        // Compare CfL against the searched luma modes from the same range
+        // state, including the partition symbol counted in their trials.
+        if search_filter_intra
+          && bsize.is_sqr()
+          && bsize >= BlockSize::BLOCK_8X8
+        {
+          cw.write_partition(
+            &mut wr,
+            tile_bo,
+            PartitionType::PARTITION_NONE,
+            bsize,
+          );
+        }
         encode_block_pre_cdef(
           &fi.sequence,
           ts,
@@ -1059,6 +1113,7 @@ pub fn rdo_mode_decision<T: Pixel>(
           best.pred_mode_luma,
           chroma_mode,
           angle_delta,
+          best.filter_intra,
           best.ref_frames,
           best.mvs,
           bsize,
@@ -1093,7 +1148,12 @@ pub fn rdo_mode_decision<T: Pixel>(
     }
   }
 
-  cw.bc.blocks.set_mode(tile_bo, bsize, best.pred_mode_luma);
+  cw.bc.blocks.set_mode(
+    tile_bo,
+    bsize,
+    best.pred_mode_luma,
+    best.filter_intra,
+  );
   cw.bc.blocks.set_ref_frames(tile_bo, bsize, best.ref_frames);
   cw.bc.blocks.set_motion_vectors(tile_bo, bsize, best.mvs);
 
@@ -1103,6 +1163,7 @@ pub fn rdo_mode_decision<T: Pixel>(
     bo: tile_bo,
     bsize,
     pred_mode_luma: best.pred_mode_luma,
+    filter_intra: best.filter_intra,
     pred_mode_chroma: best.pred_mode_chroma,
     pred_cfl_params: best.pred_cfl_params,
     angle_delta: best.angle_delta,
@@ -1583,6 +1644,29 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
     }
   }
 
+  if fi.sequence.enable_filter_intra && FilterIntraMode::allowed(bsize) {
+    for filter in FilterIntraMode::ALL {
+      luma_chroma_mode_rdo(
+        LumaCandidate::Filter(filter),
+        fi,
+        bsize,
+        tile_bo,
+        ts,
+        cw,
+        rdo_type,
+        cw_checkpoint,
+        &mut best,
+        [MotionVector::default(); 2],
+        [INTRA_FRAME, NONE_FRAME],
+        &[PredictionMode::DC_PRED],
+        true,
+        0,
+        &ArrayVec::new(),
+        AngleDelta::default(),
+      );
+    }
+  }
+
   best
 }
 
@@ -1701,8 +1785,9 @@ pub fn rdo_cfl_alpha<T: Pixel>(
 pub fn rdo_tx_type_decision<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, cw_checkpoint: &mut Option<ContextWriterCheckpoint>,
-  mode: PredictionMode, ref_frames: [RefType; 2], mvs: [MotionVector; 2],
-  bsize: BlockSize, tile_bo: TileBlockOffset, tx_size: TxSize, tx_set: TxSet,
+  mode: PredictionMode, filter_intra: Option<FilterIntraMode>,
+  ref_frames: [RefType; 2], mvs: [MotionVector; 2], bsize: BlockSize,
+  tile_bo: TileBlockOffset, tx_size: TxSize, tx_set: TxSet,
   tx_types: &[TxType], cur_best_rd: f64,
 ) -> (TxType, f64) {
   let mut best_type = TxType::DCT_DCT;
@@ -1769,6 +1854,7 @@ pub fn rdo_tx_type_decision<T: Pixel>(
         mode,
         mode,
         AngleDelta::default(),
+        filter_intra,
         tile_bo,
         bsize,
         tx_size,

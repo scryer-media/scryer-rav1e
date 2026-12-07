@@ -52,8 +52,11 @@ impl<T: Pixel> TestDecoder<T> for Dav1dDecoder<T> {
     h: usize, chroma_sampling: ChromaSampling, bit_depth: usize, verify: bool,
   ) -> DecodeResult {
     let mut corrupted_count = 0;
-    let mut data = SafeDav1dData::new(packet);
-    let ret = data.send(self.dec);
+    let ret = if packet.is_empty() {
+      0 // Drain any pictures delayed by frame threading.
+    } else {
+      SafeDav1dData::new(packet).send(self.dec)
+    };
     debug!("Decoded. -> {}", ret);
     if ret != 0 {
       corrupted_count += 1;

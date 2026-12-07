@@ -178,6 +178,9 @@ pub struct CliOptions {
   /// Still picture mode
   #[clap(long, help_heading = "ENCODE SETTINGS")]
   pub still_picture: bool,
+  /// Search filter-intra luma prediction modes
+  #[clap(long, help_heading = "ENCODE SETTINGS")]
+  pub filter_intra: bool,
   /// Uses grain synthesis to add photon noise to the resulting encode.
   /// Takes a strength value 0-64.
   #[clap(
@@ -464,7 +467,8 @@ pub fn parse_cli() -> Result<ParsedCliOptions, CliError> {
     rec,
   };
 
-  let enc = enc.map_or_else(|| parse_config(&matches), Ok)?;
+  let mut enc = enc.map_or_else(|| parse_config(&matches), Ok)?;
+  enc.filter_intra |= matches.filter_intra;
 
   let verbose = if matches.quiet {
     Verboseness::Quiet

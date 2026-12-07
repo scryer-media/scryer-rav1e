@@ -209,6 +209,11 @@ impl PredictionMode {
     cpu: CpuFeatureLevel,
   ) {
     assert!(self.is_intra());
+    if let IntraParam::Filter(filter) = intra_param {
+      debug_assert_eq!(self, PredictionMode::DC_PRED);
+      filter.predict(dst, tx_size, bit_depth, edge_buf);
+      return;
+    }
     let &Rect { x: frame_x, y: frame_y, .. } = dst.rect();
     debug_assert!(frame_x >= 0 && frame_y >= 0);
     // x and y are expressed relative to the tile
@@ -522,11 +527,126 @@ pub enum FilterIntraMode {
   FILTER_H_PRED,
   FILTER_D157_PRED,
   FILTER_PAETH_PRED,
-  FILTER_INTRA_MODES,
 }
+
+impl FilterIntraMode {
+  pub const ALL: [Self; 5] = [
+    Self::FILTER_DC_PRED,
+    Self::FILTER_V_PRED,
+    Self::FILTER_H_PRED,
+    Self::FILTER_D157_PRED,
+    Self::FILTER_PAETH_PRED,
+  ];
+
+  pub const fn allowed(bsize: BlockSize) -> bool {
+    bsize.width() <= 32 && bsize.height() <= 32
+  }
+
+  pub const fn intra_direction(self) -> PredictionMode {
+    match self {
+      Self::FILTER_DC_PRED | Self::FILTER_PAETH_PRED => {
+        PredictionMode::DC_PRED
+      }
+      Self::FILTER_V_PRED => PredictionMode::V_PRED,
+      Self::FILTER_H_PRED => PredictionMode::H_PRED,
+      Self::FILTER_D157_PRED => PredictionMode::D157_PRED,
+    }
+  }
+
+  // AV1 7.11.2.3. Each 4x2 patch samples the completed row above and
+  // two pixels immediately to its left, before any patch outputs are written.
+  fn predict<T: Pixel>(
+    self, dst: &mut PlaneRegionMut<'_, T>, tx_size: TxSize, bit_depth: usize,
+    edges: &IntraEdge<T>,
+  ) {
+    let (left, corner, above) = edges.as_slices();
+    let width = tx_size.width();
+    let height = tx_size.height();
+    debug_assert!(width <= 32 && height <= 32);
+    let taps = &FILTER_INTRA_TAPS[self as usize];
+    for y in (0..height).step_by(2) {
+      let mut top_left = if y == 0 { corner[0] } else { left[left.len() - y] };
+      let mut left0 = left[left.len() - 1 - y];
+      let mut left1 = left[left.len() - 2 - y];
+      for x in (0..width).step_by(4) {
+        let top = if y == 0 { above } else { &dst[y - 1] };
+        let samples =
+          [top_left, top[x], top[x + 1], top[x + 2], top[x + 3], left0, left1]
+            .map(i32::cast_from);
+        top_left = top[x + 3];
+        for (i, weights) in taps.iter().enumerate() {
+          let sum = weights
+            .iter()
+            .zip(samples)
+            .map(|(&w, p)| i32::from(w) * p)
+            .sum::<i32>();
+          dst[y + i / 4][x + i % 4] =
+            T::cast_from(((sum + 8) >> 4).clamp(0, (1 << bit_depth) - 1));
+        }
+        left0 = dst[y][x + 3];
+        left1 = dst[y + 1][x + 3];
+      }
+    }
+  }
+}
+
+#[rustfmt::skip]
+const FILTER_INTRA_TAPS: [[[i8; 7]; 8]; 5] = [
+  [
+    [-6, 10, 0, 0, 0, 12, 0],
+    [-5, 2, 10, 0, 0, 9, 0],
+    [-3, 1, 1, 10, 0, 7, 0],
+    [-3, 1, 1, 2, 10, 5, 0],
+    [-4, 6, 0, 0, 0, 2, 12],
+    [-3, 2, 6, 0, 0, 2, 9],
+    [-3, 2, 2, 6, 0, 2, 7],
+    [-3, 1, 2, 2, 6, 3, 5],
+  ],
+  [
+    [-10, 16, 0, 0, 0, 10, 0],
+    [-6, 0, 16, 0, 0, 6, 0],
+    [-4, 0, 0, 16, 0, 4, 0],
+    [-2, 0, 0, 0, 16, 2, 0],
+    [-10, 16, 0, 0, 0, 0, 10],
+    [-6, 0, 16, 0, 0, 0, 6],
+    [-4, 0, 0, 16, 0, 0, 4],
+    [-2, 0, 0, 0, 16, 0, 2],
+  ],
+  [
+    [-8, 8, 0, 0, 0, 16, 0],
+    [-8, 0, 8, 0, 0, 16, 0],
+    [-8, 0, 0, 8, 0, 16, 0],
+    [-8, 0, 0, 0, 8, 16, 0],
+    [-4, 4, 0, 0, 0, 0, 16],
+    [-4, 0, 4, 0, 0, 0, 16],
+    [-4, 0, 0, 4, 0, 0, 16],
+    [-4, 0, 0, 0, 4, 0, 16],
+  ],
+  [
+    [-2, 8, 0, 0, 0, 10, 0],
+    [-1, 3, 8, 0, 0, 6, 0],
+    [-1, 2, 3, 8, 0, 4, 0],
+    [0, 1, 2, 3, 8, 2, 0],
+    [-1, 4, 0, 0, 0, 3, 10],
+    [-1, 3, 4, 0, 0, 4, 6],
+    [-1, 2, 3, 4, 0, 4, 4],
+    [-1, 2, 2, 3, 4, 3, 3],
+  ],
+  [
+    [-12, 14, 0, 0, 0, 14, 0],
+    [-10, 0, 14, 0, 0, 12, 0],
+    [-9, 0, 0, 14, 0, 11, 0],
+    [-8, 0, 0, 0, 14, 10, 0],
+    [-10, 12, 0, 0, 0, 0, 14],
+    [-9, 1, 12, 0, 0, 0, 12],
+    [-8, 0, 0, 12, 0, 1, 11],
+    [-7, 0, 0, 1, 12, 1, 9],
+  ],
+];
 
 #[derive(Copy, Clone, Debug)]
 pub enum IntraParam {
+  Filter(FilterIntraMode),
   AngleDelta(i8),
   Alpha(i16),
   None,
@@ -1517,6 +1637,76 @@ mod test {
   use super::*;
   use crate::predict::rust::*;
   use num_traits::*;
+
+  #[test]
+  fn filter_intra_matches_reference() {
+    use TxSize::*;
+    fn check<T: Pixel>(depth: usize) {
+      let max = (1 << depth) - 1;
+      let edge_buf = Aligned::from_fn(|i| {
+        T::cast_from(((i * i * 29 + i * 101 + 17) >> 2) & max)
+      });
+      let edges = IntraEdge::mock(&edge_buf);
+      let (left, corner, top) = edges.as_slices();
+      for size in [
+        TX_4X4, TX_4X8, TX_4X16, TX_8X4, TX_8X8, TX_8X16, TX_8X32, TX_16X4,
+        TX_16X8, TX_16X16, TX_16X32, TX_32X8, TX_32X16, TX_32X32,
+      ] {
+        let (w, h) = (size.width(), size.height());
+        for mode in FilterIntraMode::ALL {
+          // Scalar reference with the explicit top row and left column used by libaom.
+          let mut reference = [[0i32; 33]; 33];
+          reference[0][0] = corner[0].into();
+          for x in 0..w {
+            reference[0][1 + x] = top[x].into();
+          }
+          for y in 0..h {
+            reference[y + 1][0] = left[left.len() - 1 - y].into();
+          }
+          for r in (0..h).step_by(2) {
+            for c in (0..w).step_by(4) {
+              for k in 0..8 {
+                let weights = FILTER_INTRA_TAPS[mode as usize][k];
+                let top_sum = (0..5)
+                  .map(|i| weights[i] as i32 * reference[r][c + i])
+                  .sum::<i32>();
+                let sum = top_sum
+                  + weights[5] as i32 * reference[r + 1][c]
+                  + weights[6] as i32 * reference[r + 2][c];
+                reference[r + 1 + k / 4][c + 1 + k % 4] =
+                  ((sum + 8) >> 4).clamp(0, max as i32);
+              }
+            }
+          }
+          let mut output = Plane::from_slice(&vec![T::cast_from(0); w * h], w);
+          mode.predict(&mut output.as_region_mut(), size, depth, &edges);
+          for (y, row) in output.data.chunks_exact(w).enumerate() {
+            for (x, &sample) in row.iter().enumerate() {
+              assert_eq!(
+                i32::cast_from(sample),
+                reference[y + 1][x + 1],
+                "{mode:?} {size:?} depth {depth} at {x},{y}"
+              );
+            }
+          }
+          // Golden vectors derived independently with the reference tap table.
+          if depth == 8 && size == TX_32X32 {
+            let digest = output.data.iter().fold(0u32, |acc, &p| {
+              acc.wrapping_mul(31).wrapping_add(u32::cast_from(p))
+            });
+            assert_eq!(
+              digest,
+              [0x52e62c51, 0xc18f502d, 0x7d84c4c0, 0x6d585374, 0x46b22d76]
+                [mode as usize]
+            );
+          }
+        }
+      }
+    }
+    check::<u8>(8);
+    check::<u16>(10);
+    check::<u16>(12);
+  }
 
   #[test]
   fn pred_matches_u8() {
