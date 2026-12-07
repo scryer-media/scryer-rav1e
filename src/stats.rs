@@ -19,6 +19,9 @@ use std::ops::{Add, AddAssign};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncoderStats {
+  #[cfg(test)]
+  #[serde(skip)]
+  pub(crate) partition_counts: [usize; 10],
   /// Stores count of pixels belonging to each block size in this frame
   pub block_size_counts: [usize; BlockSize::BLOCK_SIZES_ALL],
   /// Stores count of pixels belonging to skip blocks in this frame
@@ -38,6 +41,8 @@ impl Default for EncoderStats {
     let luma_pred_mode_counts = [0; PREDICTION_MODES];
     let chroma_pred_mode_counts = [0; PREDICTION_MODES];
     EncoderStats {
+      #[cfg(test)]
+      partition_counts: [0; 10],
       block_size_counts: [0; BlockSize::BLOCK_SIZES_ALL],
       skip_block_count: 0,
       tx_type_counts: [0; TX_TYPES],
@@ -59,6 +64,12 @@ impl Add<&Self> for EncoderStats {
 
 impl AddAssign<&Self> for EncoderStats {
   fn add_assign(&mut self, rhs: &EncoderStats) {
+    #[cfg(test)]
+    for (sum, count) in
+      self.partition_counts.iter_mut().zip(rhs.partition_counts)
+    {
+      *sum += count;
+    }
     for (s, v) in
       self.block_size_counts.iter_mut().zip(rhs.block_size_counts.iter())
     {

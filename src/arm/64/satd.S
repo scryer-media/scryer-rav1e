@@ -293,7 +293,7 @@ function satd4x8_neon, export=1
     add         dst, dst, dst_stride, lsl 1
 
     load_row    6, 7, src, dst, src_stride, dst_stride, 0
-    load_row2   7, 8, src, dst, src_stride, dst_stride
+    load_row2   7, 16, src, dst, src_stride, dst_stride
 
     // pack rows
     mov   v0.d[1], v2.d[0]

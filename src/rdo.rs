@@ -251,7 +251,7 @@ pub const fn clip_visible_bsize(
 }
 
 // Compute the pixel-domain distortion for an encode
-fn compute_distortion<T: Pixel>(
+pub(crate) fn compute_distortion<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, bsize: BlockSize,
   is_chroma_block: bool, tile_bo: TileBlockOffset, luma_only: bool,
 ) -> ScaledDistortion {

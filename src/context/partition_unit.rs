@@ -128,8 +128,9 @@ impl CFLParams {
 }
 
 impl ContextWriter<'_> {
+  // libaom: partition_gather_horz_alike combines the horizontal-like symbols.
   fn partition_gather_horz_alike(
-    out: &mut [u16; 2], cdf_in: &[u16], _bsize: BlockSize,
+    out: &mut [u16; 2], cdf_in: &[u16], bsize: BlockSize,
   ) {
     out[0] = 32768;
     out[0] -= ContextWriter::cdf_element_prob(
@@ -152,16 +153,19 @@ impl ContextWriter<'_> {
       cdf_in,
       PartitionType::PARTITION_VERT_A as usize,
     );
-    out[0] -= ContextWriter::cdf_element_prob(
-      cdf_in,
-      PartitionType::PARTITION_HORZ_4 as usize,
-    );
+    if bsize != BlockSize::BLOCK_128X128 {
+      out[0] -= ContextWriter::cdf_element_prob(
+        cdf_in,
+        PartitionType::PARTITION_HORZ_4 as usize,
+      );
+    }
     out[0] = 32768 - out[0];
     out[1] = 0;
   }
 
+  // libaom: partition_gather_vert_alike combines the vertical-like symbols.
   fn partition_gather_vert_alike(
-    out: &mut [u16; 2], cdf_in: &[u16], _bsize: BlockSize,
+    out: &mut [u16; 2], cdf_in: &[u16], bsize: BlockSize,
   ) {
     out[0] = 32768;
     out[0] -= ContextWriter::cdf_element_prob(
@@ -184,10 +188,12 @@ impl ContextWriter<'_> {
       cdf_in,
       PartitionType::PARTITION_VERT_B as usize,
     );
-    out[0] -= ContextWriter::cdf_element_prob(
-      cdf_in,
-      PartitionType::PARTITION_VERT_4 as usize,
-    );
+    if bsize != BlockSize::BLOCK_128X128 {
+      out[0] -= ContextWriter::cdf_element_prob(
+        cdf_in,
+        PartitionType::PARTITION_VERT_4 as usize,
+      );
+    }
     out[0] = 32768 - out[0];
     out[1] = 0;
   }
@@ -268,8 +274,15 @@ impl ContextWriter<'_> {
     &mut self, w: &mut impl Writer, bo: TileBlockOffset, p: PartitionType,
     bsize: BlockSize,
   ) {
+    // Mode RDO normally charges a square leaf for NONE. An extended
+    // partition trial has already written the enclosing node's full syntax.
+    if self.bc.partition_already_coded {
+      debug_assert_eq!(p, PartitionType::PARTITION_NONE);
+      return;
+    }
     debug_assert!(bsize.is_sqr());
     assert!(bsize >= BlockSize::BLOCK_8X8);
+    // SAH: encode_partition_av1 selects full, binary or implicit edge syntax.
     let hbs = bsize.width_mi() / 2;
     let has_cols = (bo.0.x + hbs) < self.bc.blocks.cols();
     let has_rows = (bo.0.y + hbs) < self.bc.blocks.rows();
@@ -474,6 +487,28 @@ impl BlockContext<'_> {
     above_skip as usize + left_skip as usize
   }
 
+  pub(crate) fn update_partition_layout(
+    &mut self, bo: TileBlockOffset, size: BlockSize, shape: PartitionType,
+  ) {
+    // libaom: update_ext_partition_context leaves recursive SPLIT contexts intact.
+    if size == BLOCK_4X4
+      || (shape == PartitionType::PARTITION_SPLIT && size != BLOCK_8X8)
+    {
+      return;
+    }
+    // The context seen below and to the right comes from the final leaf
+    // along each segment of the parent boundary. Slots span two MI units.
+    for (child, bs) in shape.layout(bo, size) {
+      let ctx = partition_context_lookup[bs as usize];
+      let x = child.0.x;
+      let y = child.y_in_sb();
+      self.above_partition_context[x / 2..(x + bs.width_mi()).div_ceil(2)]
+        .fill(ctx[0]);
+      self.left_partition_context[y / 2..(y + bs.height_mi()).div_ceil(2)]
+        .fill(ctx[1]);
+    }
+  }
+
   /// # Panics
   ///
   /// - If called with a non-square `bsize`
@@ -505,6 +540,62 @@ impl BlockContext<'_> {
 
 #[cfg(test)]
 mod test {
+  #[test]
+  fn partition_edge_gather_uses_only_present_symbols() {
+    use super::{BlockSize, ContextWriter};
+    let full: [u16; 10] = std::array::from_fn(|i| (9 - i) as u16 * 3072);
+    let short: [u16; 8] = std::array::from_fn(|i| (7 - i) as u16 * 4096);
+    for (size, cdf, split) in [
+      (BlockSize::BLOCK_64X64, &full[..], 6 * 3072),
+      (BlockSize::BLOCK_128X128, &short[..], 5 * 4096),
+    ] {
+      let mut out = [0; 2];
+      ContextWriter::partition_gather_horz_alike(&mut out, cdf, size);
+      assert_eq!(out, [split, 0]);
+      ContextWriter::partition_gather_vert_alike(&mut out, cdf, size);
+      assert_eq!(out, [split, 0]);
+    }
+  }
+
+  #[test]
+  fn partition_boundary_contexts() {
+    use super::PartitionType::*;
+    use super::{
+      BlockContext, BlockOffset, FrameBlocks, TileBlockOffset, BLOCK_32X32,
+      BLOCK_8X8,
+    };
+    let mut frame = FrameBlocks::new(16, 16);
+    let mut tile = frame.as_tile_blocks_mut();
+    let mut bc = BlockContext::new(&mut tile);
+    let bo = TileBlockOffset(BlockOffset { x: 8, y: 8 });
+    for (shape, above, left) in [
+      (PARTITION_NONE, 24, 24),
+      (PARTITION_HORZ, 24, 28),
+      (PARTITION_VERT, 28, 24),
+      (PARTITION_HORZ_A, 24, 28),
+      (PARTITION_HORZ_B, 28, 28),
+      (PARTITION_VERT_A, 28, 24),
+      (PARTITION_VERT_B, 28, 28),
+      (PARTITION_HORZ_4, 24, 30),
+      (PARTITION_VERT_4, 30, 24),
+      // Each recursive child has already updated its own visible boundary.
+      (PARTITION_SPLIT, 7, 7),
+    ] {
+      bc.above_partition_context.fill(7);
+      bc.left_partition_context.fill(7);
+      bc.update_partition_layout(bo, BLOCK_32X32, shape);
+      assert_eq!(bc.above_partition_context[4..8], [above; 4], "{shape:?}");
+      assert_eq!(bc.left_partition_context[4..8], [left; 4], "{shape:?}");
+      assert_eq!(bc.above_partition_context[3], 7);
+      assert_eq!(bc.left_partition_context[3], 7);
+    }
+    bc.update_partition_layout(bo, BLOCK_8X8, PARTITION_SPLIT);
+    assert_eq!(
+      (bc.above_partition_context[4], bc.left_partition_context[4]),
+      (31, 31)
+    );
+  }
+
   #[test]
   fn cdf_map() {
     use super::*;

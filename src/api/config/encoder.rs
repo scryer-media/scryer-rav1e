@@ -81,6 +81,13 @@ pub struct EncoderConfig {
   ///
   /// In this mode the frame reordering is disabled.
   pub low_latency: bool,
+  /// Search extended AV1 partition shapes.
+  #[cfg_attr(feature = "serialize", serde(default))]
+  pub ext_partitions: bool,
+  #[cfg(test)]
+  #[cfg_attr(feature = "serialize", serde(skip))]
+  pub(crate) forced_partition:
+    Option<(crate::partition::BlockSize, crate::partition::PartitionType)>,
   /// The base quantizer to use.
   pub quantizer: usize,
   /// The minimum allowed base quantizer to use in bitrate mode.
@@ -163,6 +170,9 @@ impl EncoderConfig {
       min_quantizer: 0,
       reservoir_frame_delay: None,
       low_latency: false,
+      ext_partitions: false,
+      #[cfg(test)]
+      forced_partition: None,
       quantizer: 100,
       bitrate: 0,
       tune: Tune::default(),
@@ -268,6 +278,7 @@ impl fmt::Display for EncoderConfig {
       ("bitrate", self.bitrate.to_string()),
       ("min_quantizer", self.min_quantizer.to_string()),
       ("low_latency", self.low_latency.to_string()),
+      ("ext_partitions", self.ext_partitions.to_string()),
       ("tune", self.tune.to_string()),
       (
         "rdo_lookahead_frames",

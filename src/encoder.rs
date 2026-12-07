@@ -49,6 +49,8 @@ use crate::transform::*;
 use crate::util::*;
 use crate::wasm_bindgen::*;
 
+mod partition_search;
+
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CDEFSearchMethod {
@@ -1719,7 +1721,62 @@ pub fn motion_compensate<T: Pixel>(
     let tile_rect = luma_tile_rect.decimated(xdec, ydec);
 
     let area = Area::BlockStartingAt { bo: tile_bo.0 };
-    if p > 0 && bsize < BlockSize::BLOCK_8X8 {
+    if fi.config.ext_partitions && p > 0 && bsize.is_sub8x8(xdec, ydec) {
+      let dx = isize::from(bsize.width() == 4 && xdec == 1);
+      let dy = isize::from(bsize.height() == 4 && ydec == 1);
+      let mut parts = ArrayVec::<_, 4>::new();
+      for y in -dy..=0 {
+        for x in -dx..=0 {
+          let (refs, vectors) = if x == 0 && y == 0 {
+            (ref_frames, mvs)
+          } else {
+            let neighbor = &cw.bc.blocks[tile_bo.with_offset(x, y)];
+            if neighbor.mode.is_intra() {
+              continue;
+            }
+            (neighbor.ref_frames, neighbor.mv)
+          };
+          parts.push((x + dx, y + dy, refs, vectors));
+        }
+      }
+      if parts.len() == ((1 + dx) * (1 + dy)) as usize {
+        let w = bsize.width() >> xdec;
+        let h = bsize.height() >> ydec;
+        for (x, y, refs, vectors) in parts {
+          let offset =
+            PlaneOffset { x: po.x + x * w as isize, y: po.y + y * h as isize };
+          luma_mode.predict_inter(
+            fi,
+            tile_rect,
+            p,
+            offset,
+            &mut rec
+              .subregion_mut(Area::StartingAt { x: offset.x, y: offset.y }),
+            w,
+            h,
+            refs,
+            vectors,
+            compound_buffer,
+          );
+        }
+      } else {
+        luma_mode.predict_inter(
+          fi,
+          tile_rect,
+          p,
+          po,
+          &mut rec.subregion_mut(area),
+          plane_bsize.width(),
+          plane_bsize.height(),
+          ref_frames,
+          mvs,
+          compound_buffer,
+        );
+      }
+    } else if !fi.config.ext_partitions
+      && p > 0
+      && bsize < BlockSize::BLOCK_8X8
+    {
       let mut some_use_intra = false;
       if bsize == BlockSize::BLOCK_4X4 || bsize == BlockSize::BLOCK_4X8 {
         some_use_intra |=
@@ -2101,7 +2158,9 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
   }
 
   if !is_inter {
-    if luma_mode.is_directional() && bsize >= BlockSize::BLOCK_8X8 {
+    // AV1 includes four-by-sixteen and sixteen-by-four in this size group.
+    let at_least_64_samples = bsize.area() >= 64;
+    if luma_mode.is_directional() && at_least_64_samples {
       cw.write_angle_delta(w, angle_delta.y, luma_mode);
     }
     if has_chroma(tile_bo, bsize, xdec, ydec, fi.sequence.chroma_sampling) {
@@ -2110,13 +2169,13 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
         assert!(bsize.cfl_allowed());
         cw.write_cfl_alphas(w, cfl);
       }
-      if chroma_mode.is_directional() && bsize >= BlockSize::BLOCK_8X8 {
+      if chroma_mode.is_directional() && at_least_64_samples {
         cw.write_angle_delta(w, angle_delta.uv, chroma_mode);
       }
     }
 
     if fi.allow_screen_content_tools > 0
-      && bsize >= BlockSize::BLOCK_8X8
+      && at_least_64_samples
       && bsize.width() <= 64
       && bsize.height() <= 64
     {
@@ -2340,16 +2399,10 @@ pub fn write_tx_blocks<T: Pixel, W: Writer>(
 
   let uv_tx_size = bsize.largest_chroma_tx_size(xdec, ydec);
 
-  let mut bw_uv = (bw * tx_size.width_mi()) >> xdec;
-  let mut bh_uv = (bh * tx_size.height_mi()) >> ydec;
-
-  if bw_uv == 0 || bh_uv == 0 {
-    bw_uv = 1;
-    bh_uv = 1;
-  }
-
-  bw_uv /= uv_tx_size.width_mi();
-  bh_uv /= uv_tx_size.height_mi();
+  let bw_uv =
+    ((bw * tx_size.width_mi()) >> xdec).max(1) / uv_tx_size.width_mi();
+  let bh_uv =
+    ((bh * tx_size.height_mi()) >> ydec).max(1) / uv_tx_size.height_mi();
 
   let ac_data = if chroma_mode.is_cfl() {
     luma_ac(&mut ac.data, ts, tile_bo, bsize, tx_size, fi)
@@ -2507,16 +2560,9 @@ pub fn write_tx_tree<T: Pixel, W: Writer>(
   debug_assert!(max_tx_size.block_size() <= BlockSize::BLOCK_64X64);
   let uv_tx_size = bsize.largest_chroma_tx_size(xdec, ydec);
 
-  let mut bw_uv = max_tx_size.width_mi() >> xdec;
-  let mut bh_uv = max_tx_size.height_mi() >> ydec;
-
-  if bw_uv == 0 || bh_uv == 0 {
-    bw_uv = 1;
-    bh_uv = 1;
-  }
-
-  bw_uv /= uv_tx_size.width_mi();
-  bh_uv /= uv_tx_size.height_mi();
+  let bw_uv = (max_tx_size.width_mi() >> xdec).max(1) / uv_tx_size.width_mi();
+  let bh_uv =
+    (max_tx_size.height_mi() >> ydec).max(1) / uv_tx_size.height_mi();
 
   let uv_tx_type = if partition_has_coeff {
     tx_type.uv_inter(uv_tx_size)
@@ -2651,6 +2697,20 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
   bsize: BlockSize, tile_bo: TileBlockOffset, ref_rd_cost: f64,
   inter_cfg: &InterConfig, enc_stats: &mut EncoderStats,
 ) -> PartitionGroupParameters {
+  if fi.config.ext_partitions {
+    return partition_search::encode(
+      fi,
+      ts,
+      cw,
+      w_pre_cdef,
+      w_post_cdef,
+      bsize,
+      tile_bo,
+      inter_cfg,
+      enc_stats,
+      true,
+    );
+  }
   let rdo_type = RDOType::PixelDistRealRate;
   let mut rd_cost = f64::MAX;
   let mut best_rd = f64::MAX;
@@ -2935,6 +2995,21 @@ fn encode_partition_topdown<T: Pixel, W: Writer>(
   block_output: &Option<PartitionGroupParameters>, inter_cfg: &InterConfig,
   enc_stats: &mut EncoderStats,
 ) {
+  if fi.config.ext_partitions {
+    partition_search::encode(
+      fi,
+      ts,
+      cw,
+      w_pre_cdef,
+      w_post_cdef,
+      bsize,
+      tile_bo,
+      inter_cfg,
+      enc_stats,
+      false,
+    );
+    return;
+  }
   if tile_bo.0.x >= ts.mi_width || tile_bo.0.y >= ts.mi_height {
     return;
   }

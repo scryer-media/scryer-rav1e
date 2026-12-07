@@ -1253,8 +1253,23 @@ fn sse_h_edge<T: Pixel>(
   if tx_edge {
     let prev_block = deblock_up(blocks, bo, rec_plane);
     let block_edge = bo.0.y & (block.n4_h as usize - 1) == 0;
-    let filter_size =
-      deblock_size(block, prev_block, rec_plane, pli, true, block_edge);
+    // Four-strip leaves can be only four pixels tall. Score their
+    // horizontal edge with the same tap length that filter_h_edge applies.
+    let strips = |b: &Block| {
+      matches!(
+        b.partition,
+        crate::partition::PartitionType::PARTITION_HORZ_4
+          | crate::partition::PartitionType::PARTITION_VERT_4
+      )
+    };
+    let filter_size = deblock_size(
+      block,
+      prev_block,
+      rec_plane,
+      pli,
+      !(strips(block) || strips(prev_block)),
+      block_edge,
+    );
     if filter_size > 0 {
       let po = bo.plane_offset(rec_plane.plane_cfg); // rec and src have identical subsampling
       let rec_region = rec_plane.subregion(Area::Rect {

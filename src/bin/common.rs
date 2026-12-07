@@ -163,6 +163,9 @@ pub struct CliOptions {
   /// Has a significant speed-to-quality trade-off
   #[clap(long, help_heading = "ENCODE SETTINGS")]
   pub low_latency: bool,
+  /// Search extended AV1 partition shapes.
+  #[clap(long, help_heading = "ENCODE SETTINGS")]
+  pub ext_partitions: bool,
   /// Disables scene detection entirely.
   /// Has a significant speed-to-quality trade-off in full encodes.
   /// Useful for chunked encoding.
@@ -464,7 +467,8 @@ pub fn parse_cli() -> Result<ParsedCliOptions, CliError> {
     rec,
   };
 
-  let enc = enc.map_or_else(|| parse_config(&matches), Ok)?;
+  let mut enc = enc.map_or_else(|| parse_config(&matches), Ok)?;
+  enc.ext_partitions |= matches.ext_partitions;
 
   let verbose = if matches.quiet {
     Verboseness::Quiet
