@@ -492,6 +492,11 @@ impl<T: Pixel, W: Writer> PartitionSearch<'_, '_, '_, T, W> {
       }
       total
     } else {
+      let mode = match tree {
+        Decision::Leaf(mode)
+        | Decision::ProbedNone(NoneProbe { mode, .. }) => mode,
+        Decision::Node(..) => unreachable!(),
+      };
       let cfg = &self.ts.input.planes[1].cfg;
       let chroma = has_chroma(
         bo,
@@ -500,7 +505,15 @@ impl<T: Pixel, W: Writer> PartitionSearch<'_, '_, '_, T, W> {
         cfg.ydec,
         self.fi.sequence.chroma_sampling,
       );
-      compute_distortion(self.fi, self.ts, size, chroma, bo, false)
+      compute_distortion(
+        self.fi,
+        self.ts,
+        size,
+        chroma,
+        bo,
+        false,
+        mode.tx_size,
+      )
     }
   }
 

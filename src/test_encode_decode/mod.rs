@@ -34,6 +34,8 @@ mod cdef;
 mod dav1d;
 mod partition;
 #[cfg(test)]
+mod psy;
+#[cfg(test)]
 mod temporal;
 
 #[cfg(feature = "decode_test")]

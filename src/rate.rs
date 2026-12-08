@@ -578,6 +578,40 @@ impl QuantizerParameters {
       dist_scale,
     }
   }
+
+  /// Parameters whose luma AC quantizer index is exactly `qindex`, with the
+  /// chroma quantizers, lambda and distortion scales rav1e derives from it.
+  pub(crate) fn new_from_base_q_idx(
+    qindex: u8, bit_depth: usize, chroma_sampling: ChromaSampling,
+    is_intra: bool,
+  ) -> QuantizerParameters {
+    let qindex = qindex.max(1);
+    let ac = crate::quantize::ac_q(qindex, 0, bit_depth).get() as i64;
+    let log_q_y = blog64(ac) - q57(QSCALE + bit_depth as i32 - 8);
+    let model = |t: i64| {
+      if !is_intra && bit_depth == 8 {
+        t + (t >> 32) * Q_MODEL_MUL[chroma_sampling as usize]
+          + Q_MODEL_ADD[chroma_sampling as usize]
+      } else {
+        t
+      }
+    };
+    // The luma model is monotonic in the target; invert it by bisection.
+    let mut lo = log_q_y - q57(8);
+    let mut hi = log_q_y + q57(8);
+    for _ in 0..80 {
+      let mid = lo + (hi - lo) / 2;
+      if model(mid) < log_q_y {
+        lo = mid;
+      } else {
+        hi = mid;
+      }
+    }
+    let mut qp =
+      Self::new_from_log_q(hi, hi, bit_depth, chroma_sampling, is_intra, 0);
+    qp.ac_qi[0] = qindex;
+    qp
+  }
 }
 
 impl RCState {
@@ -717,6 +751,11 @@ impl RCState {
       fti == 0,
       0,
     )
+  }
+
+  /// Whether the frame quantizer comes from the fixed quantizer setting.
+  pub(crate) const fn quantizer_mode(&self) -> bool {
+    self.target_bitrate <= 0
   }
 
   // TODO: Separate quantizers for Cb and Cr.

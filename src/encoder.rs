@@ -621,6 +621,13 @@ pub struct FrameInvariants<T: Pixel> {
   pub cdef_y_strengths: [u8; 8],
   pub cdef_uv_strengths: [u8; 8],
   pub delta_q_present: bool,
+  /// Per-superblock quantizers when variance boost codes delta-q.
+  pub sb_quantizers: Option<Arc<crate::variance_boost::SbQuantizers>>,
+  /// Source AC energies for the psychovisual distortion term.
+  pub psy_source: Option<Arc<crate::ac_bias::SourceEnergy>>,
+  /// Superblock results of the temporal dependency model, for frames whose
+  /// superblock quantizers and lambdas follow it.
+  pub tpl_model: Option<Arc<crate::variance_boost::TplSbModel>>,
   pub ref_frames: [u8; INTER_REFS_PER_FRAME],
   pub ref_frame_sign_bias: [bool; INTER_REFS_PER_FRAME],
   pub rec_buffer: ReferenceFramesSet<T>,
@@ -818,8 +825,10 @@ impl<T: Pixel> FrameInvariants<T> {
       render_width != width || render_height != height;
 
     let use_reduced_tx_set = config.speed_settings.transform.reduced_tx_set;
+    // The psychovisual term needs the reconstruction in the pixel domain.
     let use_tx_domain_distortion = config.tune == Tune::Psnr
-      && config.speed_settings.transform.tx_domain_distortion;
+      && config.speed_settings.transform.tx_domain_distortion
+      && !config.psy_rd;
     let use_tx_domain_rate = config.speed_settings.transform.tx_domain_rate;
 
     let w_in_b = 2 * config.width.align_power_of_two_and_shift(3); // MiCols, ((width+7)/8)<<3 >> MI_SIZE_LOG2
@@ -876,6 +885,9 @@ impl<T: Pixel> FrameInvariants<T> {
       cdef_y_strengths: [0; 8],
       cdef_uv_strengths: [0; 8],
       delta_q_present: false,
+      sb_quantizers: None,
+      psy_source: None,
+      tpl_model: None,
       ref_frames: [0; INTER_REFS_PER_FRAME],
       ref_frame_sign_bias: [false; INTER_REFS_PER_FRAME],
       rec_buffer: ReferenceFramesSet::new(),
@@ -895,7 +907,10 @@ impl<T: Pixel> FrameInvariants<T> {
       default_filter: FilterMode::REGULAR,
       cpu_feature_level: Default::default(),
       enable_segmentation: config.speed_settings.segmentation
-        != SegmentationLevel::Disabled,
+        != SegmentationLevel::Disabled
+        // With variance boost the quantizer follows the reference's
+        // per-superblock derivation only.
+        && !config.variance_boost,
       enable_inter_txfm_split: config
         .speed_settings
         .transform
@@ -1146,6 +1161,9 @@ impl<T: Pixel> FrameInvariants<T> {
       cdef_y_strengths: self.cdef_y_strengths,
       cdef_uv_strengths: self.cdef_uv_strengths,
       delta_q_present: self.delta_q_present,
+      sb_quantizers: None,
+      psy_source: None,
+      tpl_model: None,
       ref_frames: self.ref_frames,
       ref_frame_sign_bias: self.ref_frame_sign_bias,
       rec_buffer: self.rec_buffer.clone(),
@@ -1215,6 +1233,15 @@ impl<T: Pixel> FrameInvariants<T> {
     self.cdef_y_strengths[0] = (y_f1 * CDEF_SEC_STRENGTHS as i32 + y_f2) as u8;
     self.cdef_uv_strengths[0] =
       (uv_f1 * CDEF_SEC_STRENGTHS as i32 + uv_f2) as u8;
+  }
+
+  /// Raster index of the 64x64 superblock containing a frame block.
+  #[inline]
+  pub fn sb_index(&self, frame_bo: PlaneBlockOffset) -> usize {
+    let x = (frame_bo.0.x >> SUPERBLOCK_TO_BLOCK_SHIFT).min(self.sb_width - 1);
+    let y =
+      (frame_bo.0.y >> SUPERBLOCK_TO_BLOCK_SHIFT).min(self.sb_height - 1);
+    y * self.sb_width + x
   }
 
   pub fn set_quantizers(&mut self, qps: &QuantizerParameters) {
@@ -1363,7 +1390,10 @@ pub(crate) fn get_qidx<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, cw: &ContextWriter,
   tile_bo: TileBlockOffset,
 ) -> u8 {
-  let mut qidx = fi.base_q_idx;
+  let mut qidx = match fi.sb_quantizers.as_deref() {
+    Some(sbq) => sbq.qidx[fi.sb_index(ts.to_frame_block_offset(tile_bo))],
+    None => fi.base_q_idx,
+  };
   let sidx = cw.bc.blocks[tile_bo].segmentation_idx as usize;
   if ts.segmentation.features[sidx][SegLvl::SEG_LVL_ALT_Q as usize] {
     let delta = ts.segmentation.data[sidx][SegLvl::SEG_LVL_ALT_Q as usize];
@@ -1909,17 +1939,21 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
   cw.bc.blocks.set_motion_vectors(tile_bo, bsize, mvs);
   cw.bc.blocks.set_interp_filters(tile_bo, bsize, filters);
 
-  //write_q_deltas();
-  if cw.bc.code_deltas
-    && ts.deblock.block_deltas_enabled
-    && (bsize < sb_size || !skip)
-  {
-    cw.write_block_deblock_deltas(
-      w,
-      tile_bo,
-      ts.deblock.block_delta_multi,
-      planes,
-    );
+  if cw.bc.code_deltas && (bsize < sb_size || !skip) {
+    if let Some(sbq) = fi.sb_quantizers.as_deref() {
+      let sb_q = sbq.qidx[fi.sb_index(ts.to_frame_block_offset(tile_bo))];
+      let delta = (sb_q as i32 - cw.bc.current_qidx as i32) >> sbq.res_log2;
+      cw.write_delta_qindex(w, delta);
+      cw.bc.current_qidx = sb_q;
+    }
+    if ts.deblock.block_deltas_enabled {
+      cw.write_block_deblock_deltas(
+        w,
+        tile_bo,
+        ts.deblock.block_delta_multi,
+        planes,
+      );
+    }
   }
   cw.bc.code_deltas = false;
 
@@ -3759,7 +3793,8 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
   let planes =
     if fi.sequence.chroma_sampling == ChromaSampling::Cs400 { 1 } else { 3 };
 
-  let bc = BlockContext::new(blocks);
+  let mut bc = BlockContext::new(blocks);
+  bc.current_qidx = fi.base_q_idx;
   let mut cw = ContextWriter::new(fc, bc);
   let mut sbs_q: VecDeque<SBSQueueEntry> = VecDeque::new();
   let mut last_lru_ready = [-1; 3];
@@ -4043,6 +4078,83 @@ pub fn encode_show_existing_frame<T: Pixel>(
   packet
 }
 
+/// Choose the per-superblock quantizers of variance boost for a frame.
+fn variance_boost_quantizers<T: Pixel>(
+  fi: &FrameInvariants<T>, fs: &FrameState<T>,
+) -> Option<crate::variance_boost::SbQuantizers> {
+  use crate::variance_boost::*;
+
+  // Coded blocks use segments min_segment..=max_segment; keep every such
+  // block above qindex 0.
+  let seg = &fs.segmentation;
+  let min_segment_delta = if fi.enable_segmentation && seg.enabled {
+    (seg.min_segment..=seg.max_segment)
+      .filter(|&i| seg.features[i as usize][SegLvl::SEG_LVL_ALT_Q as usize])
+      .map(|i| seg.data[i as usize][SegLvl::SEG_LVL_ALT_Q as usize])
+      .min()
+      .unwrap_or(0)
+      .min(0)
+  } else {
+    0
+  };
+
+  let curve = if fi.config.is_hdr() { Curve::Pq } else { Curve::Default };
+  let kind = if fi.frame_type == FrameType::KEY {
+    RdFrameKind::Key
+  } else if fi.pyramid_level == 0 {
+    RdFrameKind::AltRef
+  } else {
+    RdFrameKind::Inter
+  };
+  let stats = if fi.config.variance_boost {
+    frame_sb_stats(
+      &fs.input.planes[0],
+      fi.width,
+      fi.height,
+      fi.sequence.bit_depth,
+      fi.sb_width,
+      fi.sb_height,
+    )
+  } else {
+    Vec::new()
+  };
+  // Propagation statistics adjust the quantizers and block lambdas of the
+  // base layer only, as the reference does for a three-level hierarchy.
+  // With the temporal dependency model, the model decides which frames.
+  // SAH: svt_aom_initial_rate_control_kernel_iter (r0_delta_qp_md)
+  let temporal = fi
+    .coded_frame_data
+    .as_ref()
+    .filter(|cd| {
+      !fi.config.tpl_recon
+        && fi.pyramid_level == 0
+        && cd.lookahead_intra_costs.len() == cd.w_in_imp_b * cd.h_in_imp_b
+    })
+    .map(|cd| TemporalStats {
+      intra_costs: &cd.lookahead_intra_costs,
+      importances: &cd.block_importances,
+      w: cd.w_in_imp_b,
+      h: cd.h_in_imp_b,
+    });
+  let propagation = match (&temporal, fi.tpl_model.as_deref()) {
+    (_, Some(model)) => Some(Propagation::Model(model)),
+    (Some(t), None) => Some(Propagation::Lookahead(t)),
+    (None, None) => None,
+  };
+  crate::variance_boost::choose_sb_quantizers(
+    &stats,
+    fi.sb_width,
+    fi.base_q_idx,
+    fi.config.quantizer.min(255) as u8,
+    fi.sequence.bit_depth,
+    curve,
+    kind,
+    min_segment_delta,
+    fi.config.variance_boost,
+    propagation,
+  )
+}
+
 fn get_initial_segmentation<T: Pixel>(
   fi: &FrameInvariants<T>,
 ) -> SegmentationState {
@@ -4073,6 +4185,32 @@ pub fn encode_frame<T: Pixel>(
   if fi.enable_segmentation {
     fs.segmentation = get_initial_segmentation(fi);
     segmentation_optimize(fi, fs);
+  }
+  if fi.config.variance_boost || fi.tpl_model.is_some() {
+    fi.sb_quantizers = variance_boost_quantizers(fi, fs).map(Arc::new);
+    fi.delta_q_present =
+      fi.sb_quantizers.as_deref().is_some_and(|sbq| sbq.delta_q);
+  }
+  if fi.config.variance_boost {
+    if let Some(base) = fi.sb_quantizers.as_deref().map(|sbq| sbq.base_q_idx) {
+      // The frame lambda follows the new base quantizer.
+      // SAH: svt_av1_variance_adjust_qp, svt_aom_lambda_assign
+      fi.lambda *= crate::variance_boost::frame_rd_mult_ratio(
+        base,
+        fi.base_q_idx,
+        fi.sequence.bit_depth,
+        fi.frame_type == FrameType::KEY,
+        fi.pyramid_level,
+      );
+      fi.me_lambda = fi.lambda.sqrt();
+      fi.base_q_idx = base;
+    }
+  }
+  if fi.config.psy_rd {
+    let planes =
+      if fi.sequence.chroma_sampling == ChromaSampling::Cs400 { 1 } else { 3 };
+    fi.psy_source =
+      Some(Arc::new(crate::ac_bias::SourceEnergy::new(&fs.input, planes)));
   }
   let (tile_group, fixed_filter) = encode_tile_group(fi, fs, inter_cfg);
   if fi.frame_type.has_inter() {
