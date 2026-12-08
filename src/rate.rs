@@ -489,11 +489,45 @@ pub struct RCState {
   // PASS_2_PLUS_1 => 2nd pass of 2-pass encoding, but also emitting pass 1
   //  data again.
   twopass_state: i32,
-  // Observed second-to-first-pass log scale ratio by frame subtype.
-  pass2_scale_delta: [Option<IIRBessel2>; FRAME_NSUBTYPES],
+  // Second-pass rate correction factor by frame subtype: the damped ratio of
+  //  the bits coded to the model's estimate at the coded quantizer.
+  // SAH: get_rate_correction_factor keys VBR factors by temporal layer, with
+  //  key frames apart; the subtype index is that level (I, then P on the base
+  //  layer, then B0 and deeper on layers 1 and up).
+  pass2_rcf: [f64; FRAME_NSUBTYPES],
   // Target bits earned for displayed frames minus all bits actually coded.
   // Unlike virtual buffer fullness this stream balance is never clipped.
   pass2_balance: i64,
+  // Bits from large unexpected undershoots, fed back within a few frames.
+  pass2_balance_fast: i64,
+  // All bits coded so far in the second pass.
+  pass2_actual_bits: i64,
+  // Nominal bits of the frames coded since the window reached the end of
+  //  the stream, minus the targets they were given. The outstanding error
+  //  against those targets is pass2_balance - pass2_drift.
+  pass2_drift: i64,
+  // Whether a frame has been coded against a per-frame second-pass target.
+  pass2_tail: bool,
+  // SAH: extend_minq, extend_maxq and extend_minq_fast, the quantizer index
+  //  steps that widen the active quality range while the stream drifts.
+  pass2_extend_minq: i32,
+  pass2_extend_maxq: i32,
+  pass2_extend_minq_fast: i32,
+  // SAH: rolling_target_bits and rolling_actual_bits.
+  pass2_rolling_target_bits: i64,
+  pass2_rolling_actual_bits: i64,
+  // SAH: is_short_clip
+  pass2_short_clip: bool,
+  // SAH: rc_factor, the weight on the first-pass model when the section
+  //  quantizer of a group is chosen, from the drift so far.
+  pass2_rc_factor: f64,
+  // SAH: rc->active_best_quality, the last coded base quantizer index at or
+  //  above each pyramid level.
+  pass2_active_best: [i32; MAX_ARF_LAYERS + 1],
+  // SAH: hierarchical_levels, the number of pyramid levels below the base.
+  pass2_hierarchical_levels: usize,
+  // SAH: max_frame_bandwidth
+  max_frame_bandwidth: i64,
   // The log of the number of pixels in a frame in Q57 format.
   log_npixels: i64,
   // The target average bits per Temporal Unit (input frame).
@@ -608,6 +642,244 @@ pub struct QuantizerParameters {
   pub ac_qi: [u8; 3],
   pub lambda: f64,
   pub dist_scale: [f64; 3],
+  // The second-pass frame target this quantizer was chosen for, when the
+  //  remaining stream error is corrected per frame.
+  pub(crate) pass2_target: Option<Pass2Target>,
+  // The log of the model's estimate of this frame's bits at its quantizer,
+  //  before the rate correction factor, in the second pass.
+  pub(crate) pass2_log_estimate: Option<i64>,
+  // What the recode loop needs, for a frame coded against a second-pass
+  //  target.
+  pub(crate) pass2_recode: Option<Pass2Recode>,
+}
+
+/// A second-pass frame target and the parts it was built from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Pass2Target {
+  // This frame's share of the nominal budget of the remaining frames.
+  pub base: i64,
+  // The base plus the bounded correction for the outstanding error.
+  pub target: i64,
+  // The part of the correction taken from the fast undershoot pool.
+  pub fast_extra: i64,
+}
+
+// SAH: VBR_PCT_ADJUSTMENT_LIMIT
+const VBR_PCT_ADJUSTMENT_LIMIT: i64 = 50;
+// SAH: HIGH_UNDERSHOOT_RATIO
+const HIGH_UNDERSHOOT_RATIO: i64 = 2;
+// SAH: MIN_BPB_FACTOR
+const MIN_BPB_FACTOR: f64 = 0.005;
+// SAH: MAX_BPB_FACTOR
+const MAX_BPB_FACTOR: f64 = 50.0;
+// SAH: FRAME_OVERHEAD_BITS
+const FRAME_OVERHEAD_BITS: i64 = 200;
+
+// SAH: av1_rc_update_rate_correction_factors
+// Moves a rate correction factor toward the ratio of the bits a frame coded
+//  to the bits the model, scaled by that factor, expected at its quantizer.
+//  The step is damped by how far off the estimate was, in whole percent.
+fn update_rate_correction_factor(
+  rate_correction_factor: f64, estimated_bits: i64, bits: i64,
+) -> f64 {
+  // SAH: av1_estimate_bits_at_q
+  let projected = ((estimated_bits as f64 * rate_correction_factor) as i64)
+    .max(FRAME_OVERHEAD_BITS);
+  let mut correction_factor: i64 = 100;
+  if projected > FRAME_OVERHEAD_BITS {
+    correction_factor = 100 * bits / projected;
+  }
+  correction_factor = correction_factor.max(25);
+  let adjustment_limit =
+    0.25 + 0.5 * (0.01 * correction_factor as f64).log10().abs().min(1.0);
+  let mut rate_correction_factor = rate_correction_factor;
+  if correction_factor > 101 {
+    correction_factor =
+      (100.0 + (correction_factor - 100) as f64 * adjustment_limit) as i64;
+    rate_correction_factor =
+      (rate_correction_factor * correction_factor as f64 / 100.0)
+        .min(MAX_BPB_FACTOR);
+  } else if correction_factor < 99 {
+    let mut tmp_corr_fac = 100.0 / correction_factor as f64;
+    tmp_corr_fac = 1.0 + (tmp_corr_fac - 1.0) * adjustment_limit;
+    tmp_corr_fac = 1.0 / tmp_corr_fac;
+    correction_factor = (100.0 * tmp_corr_fac) as i64;
+    rate_correction_factor =
+      (rate_correction_factor * correction_factor as f64 / 100.0)
+        .max(MIN_BPB_FACTOR);
+  }
+  rate_correction_factor.clamp(MIN_BPB_FACTOR, MAX_BPB_FACTOR)
+}
+
+// The binary log of a rate correction factor in Q57, so it multiplies the
+//  model's bits the way the references multiply av1_estimate_bits_at_q.
+fn log_rate_correction_factor(rate_correction_factor: f64) -> i64 {
+  (rate_correction_factor.log2() * (1u64 << 57) as f64) as i64
+}
+
+// SAH: vbr_rate_correction
+// Moves this frame's target toward clearing the outstanding error
+//  `off_target` (positive when bits are left to spend), spread over at most
+//  the next 16 frames and capped at half the frame's own target, then adds
+//  the fast undershoot pool for frames that are not key, golden or ARF.
+fn vbr_rate_correction(
+  base: i64, off_target: i64, frames_left: i32, off_target_fast: i64,
+  avg_frame_bandwidth: i64, kf_gf_arf: bool,
+) -> Pass2Target {
+  let mut target = base;
+  let frame_window = i64::from(frames_left.min(16));
+  if frame_window > 0 {
+    let max_delta = (off_target / frame_window)
+      .saturating_abs()
+      .min(target * VBR_PCT_ADJUSTMENT_LIMIT / 100);
+    target += if off_target >= 0 { max_delta } else { -max_delta };
+  }
+  let mut fast_extra = 0;
+  if !kf_gf_arf && off_target_fast != 0 {
+    let one_frame_bits = avg_frame_bandwidth.max(target);
+    fast_extra = off_target_fast
+      .min(one_frame_bits)
+      .min((one_frame_bits / 8).max(off_target_fast / 8));
+    target += fast_extra;
+  }
+  Pass2Target { base, target, fast_extra }
+}
+
+// SAH: svt_av1_twopass_postencode_update
+// The percentage error of the outstanding balance against the bits coded so
+//  far.
+fn rate_error_estimate(off_target: i64, total_actual_bits: i64) -> i64 {
+  if total_actual_bits != 0 {
+    (off_target.saturating_mul(100) / total_actual_bits).clamp(-100, 100)
+  } else {
+    0
+  }
+}
+
+// SAH: svt_av1_twopass_postencode_update
+// Feeds a large unexpected undershoot of a frame that is not key, golden or
+//  ARF back quickly through the fast pool, bounded by four frames' bits.
+fn fast_undershoot_pool(
+  off_target_fast: i64, base: i64, projected: i64, rate_error_estimate: i64,
+  avg_frame_bandwidth: i64,
+) -> i64 {
+  let fast_extra_thresh = base / HIGH_UNDERSHOOT_RATIO;
+  if projected < fast_extra_thresh && rate_error_estimate > 0 {
+    (off_target_fast + fast_extra_thresh - projected)
+      .min(4 * avg_frame_bandwidth)
+  } else {
+    off_target_fast
+  }
+}
+
+// SAH: recode_tolerance
+const RECODE_TOLERANCE: i64 = 25;
+// SAH: MINQ_ADJ_LIMIT
+const MINQ_ADJ_LIMIT: i32 = 48;
+// SAH: MAX_MB_RATE
+const MAX_MB_RATE: i64 = 250;
+// SAH: MAXRATE_1080P
+const MAXRATE_1080P: i64 = 2_025_000;
+// SAH: vbrmax_section, the default of vbr_max_section_pct
+const VBR_MAX_SECTION_PCT: i64 = 2000;
+// SAH: under_shoot_pct, the VBR default
+const UNDER_SHOOT_PCT: i64 = 50;
+// SAH: over_shoot_pct, the default
+const OVER_SHOOT_PCT: i64 = 25;
+// SAH: is_short_clip, set when the first pass counted fewer frames than this
+const SHORT_CLIP_FRAMES: i32 = 200;
+// SAH: RC_FACTOR_MIN
+const RC_FACTOR_MIN: f64 = 0.75;
+// SAH: RC_FACTOR_MAX
+const RC_FACTOR_MAX: f64 = 2.0;
+// SAH: MAX_ARF_LAYERS
+const MAX_ARF_LAYERS: usize = 6;
+// SAH: svt_av1_non_base_qindex_weight_ref
+const NON_BASE_QINDEX_WEIGHT_REF: [i32; 6] = [100, 100, 100, 100, 100, 100];
+// SAH: svt_av1_non_base_qindex_weight_wq
+const NON_BASE_QINDEX_WEIGHT_WQ: [i32; 6] = [100, 100, 300, 100, 100, 100];
+
+// SAH: calculate_active_worst_quality
+// The weight that corrects the first-pass model of a group for the drift so
+//  far: the outstanding error in percent of one second's bits moves it, by
+//  less on undershoot than on overshoot.
+fn group_rc_factor(off_target: i64, target_bitrate: i64) -> f64 {
+  if target_bitrate <= 0 {
+    return 1.0;
+  }
+  let rate_error =
+    (off_target.saturating_mul(100) / target_bitrate).clamp(-100, 100) as f64;
+  if rate_error > 0.0 {
+    ((100.0 - rate_error) / 100.0).max(RC_FACTOR_MIN)
+  } else {
+    ((100.0 - rate_error) / 100.0).min(RC_FACTOR_MAX)
+  }
+}
+
+// SAH: av1_rc_update_framerate
+// The largest size a frame may have before it is recoded whatever its type.
+fn max_frame_bandwidth(
+  frame_width: i32, frame_height: i32, avg_frame_bandwidth: i64,
+) -> i64 {
+  let mbs =
+    i64::from((frame_width + 15) / 16) * i64::from((frame_height + 15) / 16);
+  (mbs * MAX_MB_RATE)
+    .max(MAXRATE_1080P)
+    .max(avg_frame_bandwidth.saturating_mul(VBR_MAX_SECTION_PCT) / 100)
+}
+
+// SAH: av1_rc_compute_frame_size_bounds
+// The coded sizes below and above which a frame counts as missing its
+//  target, with the zero upper limit that recode_loop_update_q lifts to 1.
+fn frame_size_bounds(
+  frame_target: i64, max_frame_bandwidth: i64,
+) -> (i64, i64) {
+  let tolerance = (RECODE_TOLERANCE * frame_target / 100).max(100);
+  let under = (frame_target - tolerance).max(0);
+  let over = (frame_target + tolerance).min(max_frame_bandwidth);
+  (under, if over == 0 { 1 } else { over })
+}
+
+// SAH: recode_loop_test
+// Whether a frame should be coded again, at the ALLOW_RECODE_KFARFGF level
+//  SAH selects for VBR at preset 2: key, golden and ARF frames recode when
+//  outside their size bounds, any other frame only when it reaches the
+//  maximum frame size.
+fn recode_loop_test(
+  projected: i64, high_limit: i64, low_limit: i64, q: i32, maxq: i32,
+  minq: i32, kf_gf_arf: bool, max_frame_bandwidth: i64,
+) -> bool {
+  if projected >= max_frame_bandwidth || kf_gf_arf {
+    (projected > high_limit && q < maxq) || (projected < low_limit && q > minq)
+  } else {
+    false
+  }
+}
+
+/// The per-frame state of the second-pass recode loop.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RecodeLoop {
+  q_low: i32,
+  q_high: i32,
+  undershoot_seen: bool,
+  overshoot_seen: bool,
+  loop_count: i32,
+}
+
+/// What a second-pass frame needs to pick a new quantizer in its recode
+///  loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Pass2Recode {
+  log_cur_scale: i64,
+  log_isqrt_mean_scale: i64,
+  bit_depth: usize,
+  chroma_sampling: ChromaSampling,
+  // SAH: rc->active_worst_quality, the section quantizer before the extension.
+  active_worst: i32,
+  // SAH: top_index, the active worst quality.
+  top_index: i32,
+  // SAH: bottom_index, the active best quality.
+  bottom_index: i32,
 }
 
 const Q57_SQUARE_EXP_SCALE: f64 =
@@ -684,7 +956,25 @@ impl QuantizerParameters {
       ],
       lambda,
       dist_scale,
+      pass2_target: None,
+      pass2_log_estimate: None,
+      pass2_recode: None,
     }
+  }
+
+  // The base quantizer index new_from_log_q picks for a log quantizer.
+  fn base_qindex(
+    log_target_q: i64, bit_depth: usize, chroma_sampling: ChromaSampling,
+    is_intra: bool, log_isqrt_mean_scale: i64,
+  ) -> u8 {
+    let scale = log_isqrt_mean_scale + q57(QSCALE + bit_depth as i32 - 8);
+    let mut log_q_y = log_target_q;
+    if !is_intra && bit_depth == 8 {
+      log_q_y = log_target_q
+        + (log_target_q >> 32) * Q_MODEL_MUL[chroma_sampling as usize]
+        + Q_MODEL_ADD[chroma_sampling as usize];
+    }
+    select_ac_qi(bexp64(log_q_y + scale), bit_depth).max(1)
   }
 }
 
@@ -787,8 +1077,27 @@ impl RCState {
       cap_underflow: false,
       pass1_log_base_q: 0,
       twopass_state: PASS_SINGLE,
-      pass2_scale_delta: std::array::from_fn(|_| None),
+      pass2_rcf: [1.0; FRAME_NSUBTYPES],
       pass2_balance: 0,
+      pass2_balance_fast: 0,
+      pass2_actual_bits: 0,
+      pass2_drift: 0,
+      pass2_tail: false,
+      pass2_extend_minq: 0,
+      pass2_extend_maxq: 0,
+      pass2_extend_minq_fast: 0,
+      pass2_rolling_target_bits: bits_per_tu,
+      pass2_rolling_actual_bits: bits_per_tu,
+      pass2_short_clip: false,
+      pass2_rc_factor: 1.0,
+      pass2_active_best: [0; MAX_ARF_LAYERS + 1],
+      // The default pyramid codes P, B0 and B1; deep groups P and B0 to B4.
+      pass2_hierarchical_levels: if deep_pyramids { 5 } else { 2 },
+      max_frame_bandwidth: max_frame_bandwidth(
+        frame_width,
+        frame_height,
+        bits_per_tu,
+      ),
       log_npixels: blog64(npixels),
       bits_per_tu,
       reservoir_fullness: reservoir_target,
@@ -896,8 +1205,6 @@ impl RCState {
       let mut reservoir_tus = self.reservoir_frame_delay.min(self.ntus_left);
       let mut reservoir_frames = 0;
       let terminal = self.is_second_pass() && reservoir_tus == self.ntus_left;
-      let mut calibration =
-        if terminal { self.pass2_scale_delta[fti].as_ref() } else { None };
       let mut log_cur_scale = (self.scalefilter[fti].y[0] as i64) << 33;
       match self.twopass_state {
         // First pass of 2-pass mode: use a fixed base quantizer.
@@ -920,7 +1227,8 @@ impl RCState {
           for ftj in 0..FRAME_NSUBTYPES {
             reservoir_frames += scale_window_nframes[ftj];
           }
-          // SAH: calculate_total_gf_group_bits budgets the final group from the remaining measured frames.
+          // Once the window reaches the end of the stream it holds exactly
+          //  the remaining frames; no padding past the end is added.
           if !self.frame_metrics.is_empty() && reservoir_tus < self.ntus_left {
             let mut fm_tail = self.frame_metrics_head + self.nframe_metrics;
             if fm_tail >= self.frame_metrics.len() {
@@ -967,8 +1275,6 @@ impl RCState {
           let current =
             self.pass2_data_ready && output_frameno == ctx.output_frameno;
           if current && self.cur_metrics.fti != fti {
-            // A replacement subtype already uses its observed second-pass scale.
-            calibration = None;
             nframes[self.cur_metrics.fti] -= 1;
             nframes[fti] += 1;
             scale_window_nframes[self.cur_metrics.fti] -= 1;
@@ -1013,16 +1319,6 @@ impl RCState {
           // TODO: Scale for VFR.
         }
       }
-      // SAH: vbr_rate_correction apportions the outstanding balance over frames actually left.
-      let balance = if terminal {
-        self.pass2_balance
-      } else {
-        let bias = (self.rate_bias / (self.nencoded_frames + 100))
-          * i64::from(reservoir_frames);
-        self.reservoir_fullness - self.reservoir_target + bias
-      };
-      let rate_total =
-        balance.saturating_add(i64::from(reservoir_tus) * self.bits_per_tu);
       // Find a target quantizer that meets our rate target for the
       //  specific mix of frame types we'll have over the next
       //  reservoir_frame frames.
@@ -1038,83 +1334,195 @@ impl RCState {
       let bit_depth = ctx.config.bit_depth;
       let chroma_sampling = ctx.config.chroma_sampling;
       // TODO: Proper handling of lossless.
-      let mut log_qlo = blog64(ac_q(self.ac_qi_min, 0, bit_depth).get() as i64)
+      let log_q_min = blog64(ac_q(self.ac_qi_min, 0, bit_depth).get() as i64)
         - q57(QSCALE + bit_depth as i32 - 8);
       // The AC quantizer tables map to values larger than the DC quantizer
       //  tables, so we use that as the upper bound to make sure we can use
       //  the full table if needed.
-      let mut log_qhi = blog64(
+      let log_q_max = blog64(
         ac_q(self.maybe_ac_qi_max.unwrap_or(255), 0, bit_depth).get() as i64,
       ) - q57(QSCALE + bit_depth as i32 - 8);
-      let mut log_base_q = (log_qlo + log_qhi) >> 1;
-      while log_qlo < log_qhi {
-        // Count bits contributed by each frame type using the model.
-        let mut bits = 0i64;
-        for ftj in 0..FRAME_NSUBTYPES {
-          // Modulate base quantizer by frame type.
-          let log_q = ((log_base_q + (1i64 << 11)) >> 12)
-            * (MQP_Q12[ftj] as i64)
-            + self.dqp[ftj];
-          // All the fields here are Q57 except for the exponent, which is
-          //  Q6.
-          bits += (nframes[ftj] as i64)
-            * bexp64(
-              log_scale[ftj] + self.log_npixels
-                - ((log_q + 32) >> 6) * (self.exp[ftj] as i64),
-            );
+      let solve = |rate_total: i64, log_bias: [i64; FRAME_NSUBTYPES]| {
+        let mut log_qlo = log_q_min;
+        let mut log_qhi = log_q_max;
+        let mut log_base_q = (log_qlo + log_qhi) >> 1;
+        while log_qlo < log_qhi {
+          // Count bits contributed by each frame type using the model.
+          let mut bits = 0i64;
+          for ftj in 0..FRAME_NSUBTYPES {
+            // Modulate base quantizer by frame type.
+            let log_q = ((log_base_q + (1i64 << 11)) >> 12)
+              * (MQP_Q12[ftj] as i64)
+              + self.dqp[ftj];
+            // All the fields here are Q57 except for the exponent, which is
+            //  Q6.
+            bits += (nframes[ftj] as i64)
+              * bexp64(
+                log_scale[ftj] + log_bias[ftj] + self.log_npixels
+                  - ((log_q + 32) >> 6) * (self.exp[ftj] as i64),
+              );
+          }
+          // The number of bits for Show Existing Frame frames is constant.
+          bits += (nframes[FRAME_SUBTYPE_SEF] as i64) * SEF_BITS;
+          let diff = bits - rate_total;
+          if diff > 0 {
+            log_qlo = log_base_q + 1;
+          } else if diff < 0 {
+            log_qhi = log_base_q - 1;
+          } else {
+            break;
+          }
+          log_base_q = (log_qlo + log_qhi) >> 1;
         }
-        // The number of bits for Show Existing Frame frames is constant.
-        bits += (nframes[FRAME_SUBTYPE_SEF] as i64) * SEF_BITS;
-        let diff = bits - rate_total;
-        if diff > 0 {
-          log_qlo = log_base_q + 1;
-        } else if diff < 0 {
-          log_qhi = log_base_q - 1;
+        log_base_q
+      };
+      let nominal = i64::from(reservoir_tus) * self.bits_per_tu;
+      let mut pass2_target = None;
+      let mut section_q = None;
+      let mut log_base_q = if terminal {
+        // Every remaining frame is in the window, so the nominal budget
+        //  apportioned by the measured first-pass scales gives this frame its
+        //  base target; the outstanding error then moves that target by a
+        //  bounded amount instead of being spent on whatever frames are left.
+        // libaom: av1_twopass_postencode_update charges bits_left with the
+        //  frame target, not the coded size, so the error stays out of the
+        //  allocation.
+        // libaom: av1_twopass_postencode_update charges bits_left with each
+        //  frame's target, so the budget left is the nominal bits of the
+        //  remaining frames plus what earlier targets left unallocated.
+        let nominal = nominal.saturating_add(self.pass2_drift);
+        // Each subtype's first-pass model is priced with the rate correction
+        //  factor its coded frames taught, so the frames share the bits by
+        //  what they cost when coded, as SAH shares them by coded first-pass
+        //  sizes.
+        let log_rcf =
+          self.pass2_rcf.map(|rcf| log_rate_correction_factor(rcf));
+        let log_base_q = solve(nominal, log_rcf);
+        let log_q = ((log_base_q + (1i64 << 11)) >> 12)
+          * (MQP_Q12[fti] as i64)
+          + self.dqp[fti];
+        // SAH: calculate_active_worst_quality finds the section quantizer
+        //  at which the bits the frames left would cost, scaled by the drift
+        //  weight of the group, fit the bits left.
+        let log_rc_factor = log_rate_correction_factor(self.pass2_rc_factor);
+        let log_section_base_q =
+          solve(nominal, log_rcf.map(|log_rcf| log_rcf + log_rc_factor));
+        // SAH keeps one worst quality for every frame of the group, the one
+        //  its least boosted frames are coded at; here that is the index the
+        //  section quantizer gives the deepest subtype left.
+        section_q = (0..FRAME_NSUBTYPES)
+          .filter(|&ftj| nframes[ftj] > 0 || ftj == fti)
+          .map(|ftj| {
+            let log_q = ((log_section_base_q + (1i64 << 11)) >> 12)
+              * (MQP_Q12[ftj] as i64)
+              + self.dqp[ftj];
+            i32::from(QuantizerParameters::base_qindex(
+              log_q,
+              bit_depth,
+              chroma_sampling,
+              ftj == FRAME_SUBTYPE_I,
+              log_isqrt_mean_scale,
+            ))
+          })
+          .max();
+        let base = bexp64(
+          log_cur_scale + log_rcf[fti] + self.log_npixels
+            - ((log_q + 32) >> 6) * (self.exp[fti] as i64),
+        )
+        .max(1);
+        let frame = vbr_rate_correction(
+          base,
+          self.pass2_balance.saturating_sub(self.pass2_drift),
+          self.ntus_left,
+          self.pass2_balance_fast,
+          self.bits_per_tu,
+          fti <= FRAME_SUBTYPE_P,
+        );
+        pass2_target = Some(frame);
+        // Pick the quantizer at which this frame's model bits, scaled by its
+        //  rate correction factor, meet its target.
+        // SAH: av1_rc_regulate_q
+        let exp = i128::from(self.exp[fti]);
+        if exp > 0 && MQP_Q12[fti] > 0 {
+          let log_q_exp = i128::from(log_cur_scale)
+            + i128::from(log_rate_correction_factor(self.pass2_rcf[fti]))
+            + i128::from(self.log_npixels)
+            - i128::from(blog64(frame.target.max(1)));
+          let log_q = ((log_q_exp + (exp >> 1)) / exp) << 6;
+          // Undo the subtype modulation to get the base quantizer.
+          let log_base_q =
+            ((log_q - i128::from(self.dqp[fti])) << 12) / MQP_Q12[fti] as i128;
+          log_base_q.clamp(i128::from(log_q_min), i128::from(log_q_max)) as i64
         } else {
-          break;
+          log_base_q
         }
-        log_base_q = (log_qlo + log_qhi) >> 1;
-      }
+      } else {
+        // If we've been missing our target, add a penalty term.
+        let rate_bias = (self.rate_bias / (self.nencoded_frames + 100))
+          * (reservoir_frames as i64);
+        // rate_total is the total bits available over the next
+        //  reservoir_tus TUs.
+        solve(
+          self.reservoir_fullness - self.reservoir_target
+            + rate_bias
+            + nominal,
+          [0; FRAME_NSUBTYPES],
+        )
+      };
       // If this was not one of the initial frames, limit the change in
       //  base quantizer to within [0.8*Q, 1.2*Q] where Q is the previous
       //  frame's base quantizer.
-      // SAH: vbr_rate_correction spends the correction on remaining frames;
-      // only show-existing packets can follow the last adjustable frame.
-      if let Some(prev_log_base_q) =
-        maybe_prev_log_base_q.filter(|_| !(terminal && reservoir_frames == 1))
-      {
-        log_base_q = clamp(
-          log_base_q,
-          prev_log_base_q - 0xA4_D3C2_5E68_DC58,
-          prev_log_base_q + 0xA4_D3C2_5E68_DC58,
-        );
+      // The second pass has no such limit: SAH: rc_pick_q_and_bounds bounds
+      //  a VBR frame's quantizer by the active best and worst quality of its
+      //  section, never by the previous frame's.
+      if let Some(prev_log_base_q) = maybe_prev_log_base_q {
+        if !self.is_second_pass() {
+          log_base_q = clamp(
+            log_base_q,
+            prev_log_base_q - 0xA4_D3C2_5E68_DC58,
+            prev_log_base_q + 0xA4_D3C2_5E68_DC58,
+          );
+        }
       }
       // Modulate base quantizer by frame type.
       let mut log_q = ((log_base_q + (1i64 << 11)) >> 12)
         * (MQP_Q12[fti] as i64)
         + self.dqp[fti];
-      // SAH: av1_gop_bit_allocation_same_pred preserves the measured first-pass
-      // proportions. Convert this frame's share to Q using its observed scale.
-      if let Some(filter) = calibration {
-        let correction = i128::from(filter.y[0]) << 33;
-        log_cur_scale = (i128::from(log_cur_scale) + correction)
-          .clamp(i128::from(i64::MIN), i128::from(q57(16)))
-          as i64;
-        let exp = i128::from(self.exp[fti]);
-        if exp > 0 {
-          let lower =
-            self.calc_flat_quantizer(self.ac_qi_min, bit_depth, fti).1;
-          let upper = self
-            .calc_flat_quantizer(
-              self.maybe_ac_qi_max.unwrap_or(255),
-              bit_depth,
-              fti,
-            )
-            .1;
-          log_q = (i128::from(log_q) + (correction << 6) / exp)
-            .clamp(i128::from(lower), i128::from(upper))
-            as i64;
+      let mut pass2_recode = None;
+      if let (Some(section_q), Some(frame)) = (section_q, pass2_target) {
+        let mut recode = self.pass2_active_quality(
+          fti,
+          section_q,
+          log_cur_scale,
+          log_isqrt_mean_scale,
+          bit_depth,
+          chroma_sampling,
+        );
+        // SAH: get_q
+        let q = i32::from(QuantizerParameters::base_qindex(
+          log_q,
+          bit_depth,
+          chroma_sampling,
+          fti == 0,
+          log_isqrt_mean_scale,
+        ));
+        let mut bounded = q;
+        if bounded > recode.top_index
+          && frame.target < self.max_frame_bandwidth
+        {
+          bounded = recode.top_index;
         }
+        bounded = bounded.max(recode.bottom_index);
+        // SAH: rc_pick_q_and_bounds lifts the worst quality to a frame
+        //  targeting the maximum frame size.
+        if frame.target >= self.max_frame_bandwidth {
+          recode.top_index = recode.top_index.max(bounded);
+        }
+        if bounded != q {
+          log_q = self.log_q_for_qindex(bounded, fti, &recode);
+          log_base_q = self.unmodulate(log_q, fti, log_base_q);
+        }
+        pass2_recode = Some(recode);
       }
       // The above allocation looks only at the total rate we'll accumulate
       //  in the next reservoir_frame_delay frames.
@@ -1151,7 +1559,10 @@ impl RCState {
       // We just checked we don't overflow the reservoir next frame, now
       //  check we don't underflow and bust the budget (when not using a
       //  soft target).
-      if self.maybe_ac_qi_max.is_none() {
+      // The second pass has no such limit: neither SAH nor libaom bounds a
+      //  VBR two-pass frame by a buffer, only by its active quality and the
+      //  maximum frame size.
+      if self.maybe_ac_qi_max.is_none() && !self.is_second_pass() {
         // Compute the maximum number of bits we can use in the next frame.
         // Allow 50% of the rate for a single frame for prediction error.
         // This may not be enough for keyframes or sudden changes in
@@ -1186,14 +1597,21 @@ impl RCState {
         log_base_q = cmp::max(log_base_q, min_log_base_q);
         log_q = cmp::max(log_q, min_log_q);
       }
-      QuantizerParameters::new_from_log_q(
+      let mut qps = QuantizerParameters::new_from_log_q(
         log_base_q,
         log_q,
         bit_depth,
         chroma_sampling,
         fti == 0,
         log_isqrt_mean_scale,
-      )
+      );
+      qps.pass2_target = pass2_target;
+      qps.pass2_recode = pass2_recode;
+      if self.is_second_pass() && fti < FRAME_NSUBTYPES {
+        qps.pass2_log_estimate =
+          Some(self.log_estimate(fti, log_cur_scale, qps.log_target_q));
+      }
+      qps
     }
   }
 
@@ -1276,17 +1694,8 @@ impl RCState {
         }
       }
       let log_scale_q24 = q57_to_q24(log_scale);
-      // Match the two pass measurements before advancing the first-pass cursor.
-      let mut pass2_delta = None;
       // Special two-pass processing.
       if self.twopass_state == PASS_2 || self.twopass_state == PASS_2_PLUS_1 {
-        // Calibrate the first-pass scales against the bits actually produced at
-        // the second-pass quantizer. The existing first trial of each subtype
-        // supplies a measurement before committing its first real frame.
-        if fti < FRAME_NSUBTYPES && fti == self.cur_metrics.fti && bits > 0 {
-          pass2_delta =
-            Some(log_scale_q24.saturating_sub(self.cur_metrics.log_scale_q24));
-        }
         if !trial {
           // Move the current metrics back one frame.
           self.prev_metrics = self.cur_metrics;
@@ -1354,25 +1763,6 @@ impl RCState {
           self.log_scale[fti] =
             q24_to_q57(self.scalefilter[fti].update(log_scale_q24));
         }
-        // Use the same subtype filter and startup rules as the native rate model.
-        if let Some(sample) = pass2_delta {
-          let model = &self.scalefilter[fti];
-          match &mut self.pass2_scale_delta[fti] {
-            Some(filter) if !trial && self.nframes[fti] > 0 => {
-              filter.c = model.c;
-              filter.g = model.g;
-              filter.update(sample);
-            }
-            slot => {
-              *slot = Some(IIRBessel2 {
-                c: model.c,
-                g: model.g,
-                x: [sample; 2],
-                y: [sample; 2],
-              });
-            }
-          }
-        }
         // If this frame busts our budget, it must be dropped.
         if droppable && self.reservoir_fullness + self.bits_per_tu < bits {
           // TODO: Adjust VFR rate based on drop count.
@@ -1391,10 +1781,18 @@ impl RCState {
           self.nframes[fti] += 1;
         }
         if self.is_second_pass() {
-          // SAH: svt_av1_twopass_postencode_update accrues target minus actual coded bits.
+          // SAH: svt_av1_twopass_postencode_update accrues target minus
+          //  actual coded bits; the target here is the nominal bits of each
+          //  displayed frame.
           let earned = if show_frame { self.bits_per_tu } else { 0 };
           self.pass2_balance =
             self.pass2_balance.saturating_add(earned - bits);
+          self.pass2_actual_bits = self.pass2_actual_bits.saturating_add(bits);
+          if fti == FRAME_SUBTYPE_SEF && self.pass2_tail {
+            // A show-existing packet is allocated its fixed size.
+            self.pass2_drift =
+              self.pass2_drift.saturating_add(earned - SEF_BITS);
+          }
         }
         self.reservoir_fullness -= bits;
         if show_frame {
@@ -1419,18 +1817,494 @@ impl RCState {
     dropped
   }
 
+  // The log of the model's bits for a frame at a log quantizer, before the
+  //  rate correction factor.
+  fn log_estimate(
+    &self, fti: usize, log_cur_scale: i64, log_target_q: i64,
+  ) -> i64 {
+    log_cur_scale + self.log_npixels
+      - ((log_target_q + 32) >> 6) * (self.exp[fti] as i64)
+  }
+
+  // SAH: rc->best_quality; a lossy frame keeps index 1 or above.
+  fn best_quality(&self) -> i32 {
+    i32::from(self.ac_qi_min.max(1))
+  }
+
+  // SAH: rc->worst_quality
+  fn worst_quality(&self) -> i32 {
+    i32::from(self.maybe_ac_qi_max.unwrap_or(255))
+  }
+
+  // The base quantizer that a subtype's modulation maps to a log quantizer.
+  fn unmodulate(&self, log_q: i64, fti: usize, fallback: i64) -> i64 {
+    if MQP_Q12[fti] > 0 {
+      (((i128::from(log_q) - i128::from(self.dqp[fti])) << 12)
+        / MQP_Q12[fti] as i128) as i64
+    } else {
+      fallback
+    }
+  }
+
+  // The middle of the range of log quantizers whose base quantizer index is
+  //  `qindex`, so a recode codes exactly the index it chose.
+  fn log_q_for_qindex(
+    &self, qindex: i32, fti: usize, recode: &Pass2Recode,
+  ) -> i64 {
+    let qindex_at = |log_q: i64| {
+      i32::from(QuantizerParameters::base_qindex(
+        log_q,
+        recode.bit_depth,
+        recode.chroma_sampling,
+        fti == 0,
+        recode.log_isqrt_mean_scale,
+      ))
+    };
+    // The smallest log quantizer whose index reaches `target`.
+    let first_reaching = |target: i32| {
+      let mut lo = q57(-16);
+      let mut hi = q57(16);
+      while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        if qindex_at(mid) >= target {
+          hi = mid;
+        } else {
+          lo = mid + 1;
+        }
+      }
+      lo
+    };
+    let lo = first_reaching(qindex);
+    let hi = first_reaching(qindex + 1);
+    if hi > lo {
+      lo + ((hi - 1 - lo) >> 1)
+    } else {
+      lo
+    }
+  }
+
+  // SAH: rc_pick_q_and_bounds
+  // The active best and worst quality of a second-pass frame. The worst is
+  //  the index at which the frames left fit the bits left, by the subtype's
+  //  modulation; a frame above the base layer takes as its best a blend of
+  //  the last index coded one pyramid level up and that worst.
+  fn pass2_active_quality(
+    &self, fti: usize, section_q: i32, log_cur_scale: i64,
+    log_isqrt_mean_scale: i64, bit_depth: usize,
+    chroma_sampling: ChromaSampling,
+  ) -> Pass2Recode {
+    let best = self.best_quality();
+    let worst = self.worst_quality();
+    let active_worst = section_q.clamp(best, worst);
+    let mut active_worst_quality = active_worst;
+    let mut active_best_quality = best;
+    // The pyramid level of a subtype is its index: I on 0, P on 1, then B0
+    //  and deeper.
+    let pyramid_level = fti;
+    if fti > FRAME_SUBTYPE_P && pyramid_level <= MAX_ARF_LAYERS {
+      let levels = self.pass2_hierarchical_levels;
+      let w1 = NON_BASE_QINDEX_WEIGHT_REF[levels];
+      let w2 = NON_BASE_QINDEX_WEIGHT_WQ[levels];
+      active_best_quality = (w1
+        * (self.pass2_active_best[pyramid_level - 1] + 1)
+        + w2 * active_worst_quality
+        + (w1 + w2) / 2)
+        / (w1 + w2);
+    }
+    // SAH: adjust_active_best_and_worst_quality_org
+    let extend_minq = self.pass2_extend_minq + self.pass2_extend_minq_fast;
+    let leaf = fti == FRAME_SUBTYPE_P + self.pass2_hierarchical_levels;
+    if fti == FRAME_SUBTYPE_I
+      || (fti <= FRAME_SUBTYPE_B0 && self.pass2_short_clip)
+      || (!leaf && !self.pass2_short_clip)
+    {
+      active_best_quality -= extend_minq;
+      active_worst_quality += self.pass2_extend_maxq / 2;
+    } else {
+      active_best_quality -= extend_minq / 2;
+      active_worst_quality += self.pass2_extend_maxq;
+    }
+    active_worst_quality = active_worst_quality.max(active_best_quality);
+    active_best_quality = active_best_quality.clamp(best, worst);
+    active_worst_quality =
+      active_worst_quality.clamp(active_best_quality, worst);
+    Pass2Recode {
+      log_cur_scale,
+      log_isqrt_mean_scale,
+      bit_depth,
+      chroma_sampling,
+      active_worst,
+      top_index: active_worst_quality,
+      bottom_index: active_best_quality,
+    }
+  }
+
+  // SAH: av1_rc_regulate_q
+  // The index in [bottom, top] at which the frame's model bits, scaled by
+  //  its rate correction factor, meet the target.
+  fn regulate_q(
+    &self, fti: usize, target: i64, recode: &Pass2Recode, bottom: i32,
+    top: i32,
+  ) -> i32 {
+    let exp = i128::from(self.exp[fti]).max(1);
+    let log_q_exp = i128::from(recode.log_cur_scale)
+      + i128::from(log_rate_correction_factor(self.pass2_rcf[fti]))
+      + i128::from(self.log_npixels)
+      - i128::from(blog64(target.max(1)));
+    let log_q = (((log_q_exp + (exp >> 1)) / exp) << 6)
+      .clamp(i128::from(q57(-16)), i128::from(q57(16))) as i64;
+    let q = i32::from(QuantizerParameters::base_qindex(
+      log_q,
+      recode.bit_depth,
+      recode.chroma_sampling,
+      fti == 0,
+      recode.log_isqrt_mean_scale,
+    ));
+    q.clamp(bottom, top.max(bottom))
+  }
+
+  // SAH: av1_rc_update_rate_correction_factors, called in the recode loop
+  // libaom: av1_rc_update_rate_correction_factors with is_encode_stage = 1
+  fn update_pass2_rcf(&mut self, fti: usize, log_estimate: i64, bits: i64) {
+    self.pass2_rcf[fti] = update_rate_correction_factor(
+      self.pass2_rcf[fti],
+      bexp64(log_estimate.min(q57(62))),
+      bits,
+    );
+  }
+
+  // SAH: get_regulated_q_overshoot
+  fn regulated_q_overshoot(
+    &mut self, fti: usize, qps: &QuantizerParameters, bits: i64, q_low: i32,
+    q_high: i32,
+  ) -> i32 {
+    let (Some(recode), Some(frame), Some(log_estimate)) =
+      (qps.pass2_recode, qps.pass2_target, qps.pass2_log_estimate)
+    else {
+      return q_low;
+    };
+    self.update_pass2_rcf(fti, log_estimate, bits);
+    let top = q_high.max(recode.top_index);
+    let mut q_regulated =
+      self.regulate_q(fti, frame.target, &recode, recode.bottom_index, top);
+    let mut retries = 0;
+    while q_regulated < q_low && retries < 10 {
+      self.update_pass2_rcf(fti, log_estimate, bits);
+      q_regulated =
+        self.regulate_q(fti, frame.target, &recode, recode.bottom_index, top);
+      retries += 1;
+    }
+    q_regulated
+  }
+
+  // SAH: get_regulated_q_undershoot
+  fn regulated_q_undershoot(
+    &mut self, fti: usize, qps: &QuantizerParameters, bits: i64, q_high: i32,
+  ) -> i32 {
+    let (Some(recode), Some(frame), Some(log_estimate)) =
+      (qps.pass2_recode, qps.pass2_target, qps.pass2_log_estimate)
+    else {
+      return q_high;
+    };
+    let (bottom, top) = (recode.bottom_index, recode.top_index);
+    self.update_pass2_rcf(fti, log_estimate, bits);
+    let mut q_regulated =
+      self.regulate_q(fti, frame.target, &recode, bottom, top);
+    let mut retries = 0;
+    while q_regulated > q_high && retries < 10 {
+      self.update_pass2_rcf(fti, log_estimate, bits);
+      q_regulated = self.regulate_q(fti, frame.target, &recode, bottom, top);
+      retries += 1;
+    }
+    q_regulated
+  }
+
+  /// Decides whether a second-pass frame coded at `qps` to `bits` bits must
+  ///  be coded again, and returns the quantizer for that attempt.
+  /// The caller codes the frame again from the same state with the returned
+  ///  quantizer and calls this again with the new size, until it returns
+  ///  `None`; the last attempt is the one kept.
+  // SAH: recode_loop_decision_maker, recode_loop_update_q
+  // libaom: encode_with_recode_loop, recode_loop_update_q
+  pub(crate) fn pass2_recode(
+    &mut self, qps: &QuantizerParameters, fti: usize, bits: i64,
+    state: &mut RecodeLoop,
+  ) -> Option<QuantizerParameters> {
+    let (recode, frame) = (qps.pass2_recode?, qps.pass2_target?);
+    if fti >= FRAME_NSUBTYPES {
+      return None;
+    }
+    let q = i32::from(qps.ac_qi[0]);
+    if state.loop_count == 0 {
+      state.q_low = recode.bottom_index;
+      state.q_high = recode.top_index;
+    }
+    let last_q = q;
+    let mut q = q;
+    let (under, over) =
+      frame_size_bounds(frame.target, self.max_frame_bandwidth);
+    let is_intra = fti == FRAME_SUBTYPE_I;
+    if recode_loop_test(
+      bits,
+      over,
+      under,
+      q,
+      state.q_high.max(recode.top_index),
+      recode.bottom_index,
+      fti <= FRAME_SUBTYPE_P,
+      self.max_frame_bandwidth,
+    ) {
+      let log_estimate = qps.pass2_log_estimate.unwrap_or(0);
+      if bits > frame.target {
+        // Special case if the projected size is > the max allowed.
+        if q == state.q_high && bits >= self.max_frame_bandwidth {
+          // SAH: av1_find_qindex
+          let q_val_high =
+            f64::from(ac_q(state.q_high as u8, 0, recode.bit_depth).get())
+              * (bits as f64 / self.max_frame_bandwidth as f64);
+          let (best, worst) = (self.best_quality(), self.worst_quality());
+          state.q_high = (best..=worst)
+            .find(|&qi| {
+              f64::from(ac_q(qi as u8, 0, recode.bit_depth).get())
+                >= q_val_high
+            })
+            .unwrap_or(worst);
+        }
+        // Raise q_low to at least the current value.
+        state.q_low = (q + 1).min(state.q_high);
+        if state.undershoot_seen
+          || state.loop_count > 2
+          || (state.loop_count == 2 && !is_intra)
+        {
+          self.update_pass2_rcf(fti, log_estimate, bits);
+          q = (state.q_high + state.q_low + 1) / 2;
+        } else if state.loop_count == 2 && is_intra {
+          let q_mid = (state.q_high + state.q_low + 1) / 2;
+          let q_regulated = self.regulated_q_overshoot(
+            fti,
+            qps,
+            bits,
+            state.q_low,
+            state.q_high,
+          );
+          q = (q_mid + q_regulated + 1) / 2;
+        } else {
+          q = self.regulated_q_overshoot(
+            fti,
+            qps,
+            bits,
+            state.q_low,
+            state.q_high,
+          );
+        }
+        state.overshoot_seen = true;
+      } else {
+        // Lower q_high to below the current value.
+        state.q_high = (q - 1).max(state.q_low);
+        if state.overshoot_seen
+          || state.loop_count > 2
+          || (state.loop_count == 2 && !is_intra)
+        {
+          self.update_pass2_rcf(fti, log_estimate, bits);
+          q = (state.q_high + state.q_low) / 2;
+        } else if state.loop_count == 2 && is_intra {
+          let q_mid = (state.q_high + state.q_low) / 2;
+          let q_regulated =
+            self.regulated_q_undershoot(fti, qps, bits, state.q_high);
+          q = (q_mid + q_regulated) / 2;
+        } else {
+          q = self.regulated_q_undershoot(fti, qps, bits, state.q_high);
+        }
+        state.undershoot_seen = true;
+      }
+      q = q.clamp(state.q_low, state.q_high.max(state.q_low));
+    }
+    // SAH: clamp_qindex
+    q = q.clamp(self.best_quality(), self.worst_quality());
+    if q == last_q {
+      return None;
+    }
+    state.loop_count += 1;
+    let log_target_q = self.log_q_for_qindex(q, fti, &recode);
+    let mut next = QuantizerParameters::new_from_log_q(
+      self.unmodulate(log_target_q, fti, qps.log_base_q),
+      log_target_q,
+      recode.bit_depth,
+      recode.chroma_sampling,
+      fti == 0,
+      recode.log_isqrt_mean_scale,
+    );
+    next.pass2_target = qps.pass2_target;
+    next.pass2_recode = qps.pass2_recode;
+    next.pass2_log_estimate =
+      Some(self.log_estimate(fti, recode.log_cur_scale, log_target_q));
+    Some(next)
+  }
+
+  /// Learns from a calibration encode of a second-pass frame coded at
+  ///  `qps` to `bits` bits, before its quantizer is chosen again.
+  // SAH: av1_rc_update_rate_correction_factors, called at the encode stage
+  //  for an attempt at the frame
+  // libaom: av1_rc_update_rate_correction_factors with is_encode_stage = 1
+  pub(crate) fn pass2_trial(
+    &mut self, qps: &QuantizerParameters, fti: usize, bits: i64,
+  ) {
+    if let Some(log_estimate) = qps.pass2_log_estimate {
+      if fti < FRAME_NSUBTYPES && bits > 0 {
+        self.update_pass2_rcf(fti, log_estimate, bits);
+      }
+    }
+  }
+
+  /// Sets the drift weight of the section model for a group that starts
+  ///  with a frame of subtype `fti`, before that frame's quantizer is chosen.
+  // SAH: calculate_active_worst_quality
+  pub(crate) fn pass2_begin_frame(&mut self, fti: usize) {
+    if self.is_second_pass() && fti <= FRAME_SUBTYPE_P {
+      self.pass2_rc_factor = group_rc_factor(
+        self.pass2_balance.saturating_sub(self.pass2_drift),
+        i64::from(self.target_bitrate),
+      );
+    }
+  }
+
+  /// Settles the fast undershoot pool after the final encode of a frame
+  ///  whose quantizer was chosen for a second-pass frame target.
+  /// Call it after `update_state` for that encode.
+  pub(crate) fn pass2_postencode(
+    &mut self, qps: &QuantizerParameters, fti: usize, show_frame: bool,
+    bits: i64,
+  ) {
+    // SAH: svt_av1_rc_postencode_update updates the factor of every coded
+    //  frame except overlays, which rav1e codes as fixed-size show-existing
+    //  packets that never reach here.
+    if let Some(log_estimate) = qps.pass2_log_estimate {
+      if fti < FRAME_NSUBTYPES && bits > 0 {
+        self.pass2_rcf[fti] = update_rate_correction_factor(
+          self.pass2_rcf[fti],
+          bexp64(log_estimate.min(q57(62))),
+          bits,
+        );
+      }
+    }
+    let Some(frame) = qps.pass2_target else { return };
+    // SAH: svt_av1_twopass_postencode_update accrues the frame's target
+    //  minus its coded size; the coded size is already in pass2_balance
+    //  against the frame's nominal bits, so record the difference.
+    let earned = if show_frame { self.bits_per_tu } else { 0 };
+    self.pass2_drift = self.pass2_drift.saturating_add(earned - frame.base);
+    self.pass2_tail = true;
+    // libaom: av1_twopass_postencode_update subtracts the fast bits this
+    //  frame used once it is coded, so a trial encode cannot spend them.
+    self.pass2_balance_fast -= frame.fast_extra;
+    let estimate = rate_error_estimate(
+      self.pass2_balance.saturating_sub(self.pass2_drift),
+      self.pass2_actual_bits,
+    );
+    // SAH: svt_av1_rc_postencode_update keeps rolling monitors of target
+    //  and actual bits outside key frames.
+    if fti != FRAME_SUBTYPE_I {
+      self.pass2_rolling_target_bits =
+        (self.pass2_rolling_target_bits * 3 + frame.target + 2) >> 2;
+      self.pass2_rolling_actual_bits =
+        (self.pass2_rolling_actual_bits * 3 + bits + 2) >> 2;
+    }
+    if fti > FRAME_SUBTYPE_P && fti < FRAME_NSUBTYPES {
+      self.pass2_balance_fast = fast_undershoot_pool(
+        self.pass2_balance_fast,
+        frame.base,
+        bits,
+        estimate,
+        self.bits_per_tu,
+      );
+    }
+    let Some(recode) = qps.pass2_recode else { return };
+    // SAH: svt_av1_twopass_postencode_update
+    // Update the active best quality pyramid.
+    let pyramid_level = fti.min(MAX_ARF_LAYERS);
+    for active_best in &mut self.pass2_active_best[pyramid_level..] {
+      *active_best = i32::from(qps.ac_qi[0]);
+    }
+    // If the rate control is drifting, consider adjusting min or max q.
+    let off_target = self.pass2_balance.saturating_sub(self.pass2_drift);
+    // Every displayed frame earns its nominal bits, so the balance plus the
+    //  bits coded is the total target.
+    let total_target_bits =
+      self.pass2_balance.saturating_add(self.pass2_actual_bits);
+    let estimate_target =
+      if self.pass2_actual_bits != 0 && total_target_bits != 0 {
+        off_target.saturating_mul(100) / total_target_bits
+      } else {
+        0
+      };
+    let maxq_adj_limit = self.worst_quality() - recode.active_worst;
+    let rolling_target = self.pass2_rolling_target_bits;
+    let rolling_actual = self.pass2_rolling_actual_bits;
+    if estimate > UNDER_SHOOT_PCT {
+      // Undershoot.
+      self.pass2_extend_maxq -= 1;
+      if rolling_target >= rolling_actual {
+        self.pass2_extend_minq += 1;
+      }
+    } else if estimate < -OVER_SHOOT_PCT {
+      // Overshoot.
+      self.pass2_extend_minq -= 1;
+      if rolling_target < rolling_actual {
+        self.pass2_extend_maxq += if !self.pass2_short_clip {
+          1
+        } else if estimate_target < -100 {
+          10
+        } else {
+          2
+        };
+      }
+    } else {
+      // Adjustment for extreme local overshoot.
+      if bits > 2 * frame.base && bits > 2 * self.bits_per_tu {
+        self.pass2_extend_maxq += 1;
+      }
+      // Unwind undershoot or overshoot adjustment.
+      if rolling_target < rolling_actual {
+        self.pass2_extend_minq -= 1;
+      } else if rolling_target > rolling_actual {
+        self.pass2_extend_maxq -= 1;
+      }
+    }
+    self.pass2_extend_minq = self.pass2_extend_minq.clamp(0, MINQ_ADJ_LIMIT);
+    // libaom: av1_twopass_postencode_update clamps extend_maxq to
+    //  [0, maxq_adj_limit] for every clip, so the drift never lowers a frame's
+    //  worst quality below the section's. SAH leaves it unclamped on short
+    //  clips; a negative value can pull the worst quality down to the best,
+    //  and a frame the model under-predicts then has no quantizer left to
+    //  recode to.
+    self.pass2_extend_maxq =
+      self.pass2_extend_maxq.clamp(0, maxq_adj_limit.max(0));
+    // Feed a big and unexpected undershoot back in quickly through min q.
+    if fti > FRAME_SUBTYPE_P && fti < FRAME_NSUBTYPES {
+      let minq_fast_limit = MINQ_ADJ_LIMIT - self.pass2_extend_minq;
+      if bits < frame.base / HIGH_UNDERSHOOT_RATIO && estimate > 0 {
+        if self.bits_per_tu != 0 {
+          self.pass2_extend_minq_fast =
+            (self.pass2_balance_fast * 8 / self.bits_per_tu)
+              .clamp(0, i64::from(i32::MAX)) as i32;
+        }
+        self.pass2_extend_minq_fast =
+          self.pass2_extend_minq_fast.min(minq_fast_limit);
+      } else if self.pass2_balance_fast != 0 {
+        self.pass2_extend_minq_fast =
+          self.pass2_extend_minq_fast.min(minq_fast_limit);
+      } else {
+        self.pass2_extend_minq_fast = 0;
+      }
+    }
+  }
+
   pub(crate) const fn is_second_pass(&self) -> bool {
     matches!(self.twopass_state, PASS_2 | PASS_2_PLUS_1)
   }
 
-  pub fn needs_trial_encode(&self, fti: usize) -> bool {
-    // SAH: vbr_rate_correction assigns the remaining error to the frames left.
-    // Use the native trial measurement for the final adjustable frame, when
-    // only fixed-size show-existing packets can follow it.
-    self.target_bitrate > 0
-      && (self.nframes[fti] == 0
-        || (self.is_second_pass()
-          && self.nframes_left[..FRAME_NSUBTYPES].iter().sum::<i32>() == 1))
+  pub const fn needs_trial_encode(&self, fti: usize) -> bool {
+    self.target_bitrate > 0 && self.nframes[fti] == 0
   }
 
   pub(crate) const fn ready(&self) -> bool {
@@ -1594,6 +2468,8 @@ impl RCState {
     self.nframes_total = s.nframes;
     self.nframes_left = s.nframes;
     self.nframes_total_total = s.nframes.iter().sum();
+    // SAH: is_short_clip counts the frames of the first pass.
+    self.pass2_short_clip = s.ntus < SHORT_CLIP_FRAMES;
     if self.frame_metrics.is_empty() {
       self.reservoir_frame_delay = s.ntus;
       self.scale_window_nframes = self.nframes_total;
@@ -1868,19 +2744,306 @@ mod tests {
   use super::*;
 
   #[test]
-  fn twopass_final_trial_precedes_show_existing_packets() {
+  fn twopass_trial_only_for_first_frame_of_subtype() {
+    // The references re-fit the bits model after each coded frame instead of
+    //  re-measuring the final frame, so only a subtype's first frame, which
+    //  has no measured scale yet, takes a trial encode.
     let mut rc = RCState::new(64, 64, 30, 1, 180_000, None, 0, 30, None, true);
     rc.nframes[FRAME_SUBTYPE_P] = 2;
     rc.nframes_left[FRAME_SUBTYPE_P] = 1;
     rc.nframes_left[FRAME_SUBTYPE_SEF] = 3;
-    assert!(!rc.needs_trial_encode(FRAME_SUBTYPE_P));
-
-    for pass in [PASS_2, PASS_2_PLUS_1] {
+    for pass in [PASS_SINGLE, PASS_2, PASS_2_PLUS_1] {
       rc.twopass_state = pass;
-      rc.nframes_left[FRAME_SUBTYPE_B4] = 1;
       assert!(!rc.needs_trial_encode(FRAME_SUBTYPE_P));
-      rc.nframes_left[FRAME_SUBTYPE_B4] = 0;
-      assert!(rc.needs_trial_encode(FRAME_SUBTYPE_P));
+      assert!(rc.needs_trial_encode(FRAME_SUBTYPE_B0));
     }
+  }
+
+  fn assert_close(a: f64, b: f64) {
+    assert!((a - b).abs() < 1e-12, "{a} != {b}");
+  }
+
+  #[test]
+  fn twopass_rate_correction_factor_update() {
+    // Twice the estimate: 200%, damped by 0.25 + 0.5 * log10(2) = 0.4005 to
+    //  140%.
+    assert_close(update_rate_correction_factor(1.0, 10_000, 20_000), 1.4);
+    // Half the estimate: 100 / 50 = 2, 1 + 1 * 0.4005 = 1.4005, and
+    //  1 / 1.4005 = 0.714 truncates to 71%.
+    assert_close(update_rate_correction_factor(1.0, 10_000, 5_000), 0.71);
+    // A tenth is clamped to 25%: limit 0.25 + 0.5 * log10(4) = 0.5510,
+    //  1 + 3 * 0.5510 = 2.6531, and 1 / 2.6531 = 0.3769 truncates to 37%.
+    assert_close(update_rate_correction_factor(1.0, 10_000, 1_000), 0.37);
+    // The factor scales the estimate: 21000 / (2 * 10000) = 105%, damped by
+    //  0.25 + 0.5 * log10(1.05) = 0.2606 to 101.3, truncated to 101%.
+    assert_close(update_rate_correction_factor(2.0, 10_000, 21_000), 2.02);
+    // Within 99..=101% the factor stays.
+    assert_close(update_rate_correction_factor(1.0, 10_000, 10_090), 1.0);
+    assert_close(update_rate_correction_factor(1.0, 10_000, 9_950), 1.0);
+    // An estimate at the frame overhead floor is not a measurement.
+    assert_close(update_rate_correction_factor(1.0, 150, 90_000), 1.0);
+    // 2500% is damped by the full limit 0.75 to 1900%, then capped at 50.
+    assert_close(update_rate_correction_factor(40.0, 1_000, 1_000_000), 50.0);
+    // And the floor holds on the way down.
+    assert_close(update_rate_correction_factor(0.006, 10_000_000, 1), 0.005);
+  }
+
+  #[test]
+  fn twopass_rate_correction_factor_multiplies_estimate() {
+    assert_eq!(log_rate_correction_factor(1.0), 0);
+    assert_eq!(log_rate_correction_factor(2.0), 1 << 57);
+    assert_eq!(log_rate_correction_factor(0.5), -(1 << 57));
+  }
+
+  fn target(
+    base: i64, off: i64, left: i32, fast: i64, avg: i64, kf_gf_arf: bool,
+  ) -> (i64, i64) {
+    let t = vbr_rate_correction(base, off, left, fast, avg, kf_gf_arf);
+    assert_eq!(t.base, base);
+    (t.target, t.fast_extra)
+  }
+
+  #[test]
+  fn twopass_vbr_rate_correction_bounds_each_frame() {
+    // Spread over 16 of 40 frames left: 48000 / 16 = 3000, under the cap.
+    assert_eq!(target(10_000, 48_000, 40, 0, 8_000, false), (13_000, 0));
+    // 240000 / 16 = 15000 is capped at 50% of the 10000 target.
+    assert_eq!(target(10_000, -240_000, 40, 0, 8_000, false), (5_000, 0));
+    // Four frames left: 12000 / 4 = 3000.
+    assert_eq!(target(10_000, 12_000, 4, 0, 8_000, true), (13_000, 0));
+    // The last frame still only moves by half its target.
+    assert_eq!(target(10_000, -1_000_000, 1, 0, 8_000, false), (5_000, 0));
+    assert_eq!(target(10_000, 1_000_000, 1, 0, 8_000, false), (15_000, 0));
+    // No frames left in the stats: no correction.
+    assert_eq!(target(10_000, 50_000, 0, 0, 8_000, false), (10_000, 0));
+    // The division truncates toward zero before the absolute value.
+    assert_eq!(target(10_000, -17, 16, 0, 8_000, false), (9_999, 0));
+    assert_eq!(target(10_000, -15, 16, 0, 8_000, false), (10_000, 0));
+  }
+
+  #[test]
+  fn twopass_vbr_rate_correction_fast_pool() {
+    // one_frame_bits = max(8000, 10000) = 10000; min(20000, 10000) = 10000;
+    //  min(10000, max(10000 / 8, 20000 / 8)) = 2500.
+    assert_eq!(target(10_000, 0, 40, 20_000, 8_000, false), (12_500, 2_500));
+    // Key, golden and ARF frames do not draw on the pool.
+    assert_eq!(target(10_000, 0, 40, 20_000, 8_000, true), (10_000, 0));
+    // A small pool is spent at once: min(1000, max(1250, 125)) = 1000.
+    assert_eq!(target(10_000, 0, 40, 1_000, 8_000, false), (11_000, 1_000));
+    // The pool is added after the bounded correction:
+    //  target 5000, one_frame_bits = max(8000, 5000) = 8000,
+    //  min(64000, 8000) = 8000, min(8000, max(1000, 8000)) = 8000.
+    assert_eq!(
+      target(10_000, -240_000, 40, 64_000, 8_000, false),
+      (13_000, 8_000)
+    );
+  }
+
+  #[test]
+  fn twopass_rate_error_estimate_and_fast_pool() {
+    assert_eq!(rate_error_estimate(5_000, 100_000), 5);
+    assert_eq!(rate_error_estimate(99, 10_000), 0);
+    assert_eq!(rate_error_estimate(-150, 10_000), -1);
+    assert_eq!(rate_error_estimate(-3_000_000, 1_000_000), -100);
+    assert_eq!(rate_error_estimate(3_000_000, 1_000_000), 100);
+    assert_eq!(rate_error_estimate(123, 0), 0);
+    // Threshold is half the base target: 5000 - 2000 = 3000 joins the pool.
+    assert_eq!(fast_undershoot_pool(0, 10_000, 2_000, 3, 8_000), 3_000);
+    // The pool holds at most four average frames.
+    assert_eq!(fast_undershoot_pool(31_000, 10_000, 2_000, 3, 8_000), 32_000);
+    // No undershoot of the stream, or no large undershoot of the frame.
+    assert_eq!(fast_undershoot_pool(700, 10_000, 2_000, 0, 8_000), 700);
+    assert_eq!(fast_undershoot_pool(700, 10_000, 5_000, 9, 8_000), 700);
+  }
+
+  #[test]
+  fn twopass_max_frame_bandwidth() {
+    // 120 x 68 macroblocks at 250 bits is 2,040,000, above the 1080p floor.
+    assert_eq!(max_frame_bandwidth(1920, 1080, 9_000), 2_040_000);
+    // 40 x 23 macroblocks give 230,000 and the floor 2,025,000; 2000% of a
+    //  200,000-bit average frame is 4,000,000.
+    assert_eq!(max_frame_bandwidth(640, 360, 200_000), 4_000_000);
+    // 4 x 4 macroblocks: the 1080p floor.
+    assert_eq!(max_frame_bandwidth(64, 64, 6_000), 2_025_000);
+  }
+
+  #[test]
+  fn twopass_frame_size_bounds() {
+    // 25% of 10,000 either side.
+    assert_eq!(frame_size_bounds(10_000, 2_025_000), (7_500, 12_500));
+    // The tolerance is at least 100 bits.
+    assert_eq!(frame_size_bounds(200, 2_025_000), (100, 300));
+    assert_eq!(frame_size_bounds(0, 2_025_000), (0, 100));
+    // The upper bound stops at the maximum frame size.
+    assert_eq!(
+      frame_size_bounds(3_000_000, 2_025_000),
+      (2_250_000, 2_025_000)
+    );
+    // A zero upper bound is lifted to 1.
+    assert_eq!(frame_size_bounds(0, 0), (0, 1));
+  }
+
+  #[test]
+  fn twopass_recode_loop_test() {
+    let mfb = 2_025_000;
+    // Key, golden and ARF frames recode outside their bounds while q can
+    //  still move that way.
+    assert!(recode_loop_test(13_000, 12_500, 7_500, 100, 150, 50, true, mfb));
+    assert!(!recode_loop_test(13_000, 12_500, 7_500, 150, 150, 50, true, mfb));
+    assert!(recode_loop_test(7_000, 12_500, 7_500, 100, 150, 50, true, mfb));
+    assert!(!recode_loop_test(7_000, 12_500, 7_500, 50, 150, 50, true, mfb));
+    assert!(!recode_loop_test(10_000, 12_500, 7_500, 100, 150, 50, true, mfb));
+    // Other frames recode only at the maximum frame size.
+    assert!(!recode_loop_test(
+      13_000, 12_500, 7_500, 100, 150, 50, false, mfb
+    ));
+    assert!(!recode_loop_test(7_000, 12_500, 7_500, 100, 150, 50, false, mfb));
+    assert!(recode_loop_test(mfb, 12_500, 7_500, 100, 150, 50, false, mfb));
+  }
+
+  #[test]
+  fn twopass_group_rc_factor() {
+    // No drift: the model as it is.
+    assert_close(group_rc_factor(0, 180_000), 1.0);
+    // Bits left over: 10% of a second's bits gives 0.9, and the weight stops
+    //  at 0.75.
+    assert_close(group_rc_factor(18_000, 180_000), 0.9);
+    assert_close(group_rc_factor(90_000, 180_000), 0.75);
+    // Overspent: 50% gives 1.5; the error is truncated to whole percent and
+    //  clamped to 100, so the weight stops at 2.
+    assert_close(group_rc_factor(-90_000, 180_000), 1.5);
+    assert_close(group_rc_factor(-179_999, 180_000), 1.99);
+    assert_close(group_rc_factor(-360_000, 180_000), 2.0);
+  }
+
+  // A second-pass P frame coded at base index 100 with the given active
+  //  quality bounds, whose target is what the model expects at that index.
+  fn recode_frame(rc: &RCState, bottom: i32, top: i32) -> QuantizerParameters {
+    let fti = FRAME_SUBTYPE_P;
+    let recode = Pass2Recode {
+      log_cur_scale: rc.log_scale[fti],
+      log_isqrt_mean_scale: 0,
+      bit_depth: 8,
+      chroma_sampling: ChromaSampling::Cs420,
+      active_worst: top,
+      top_index: top,
+      bottom_index: bottom,
+    };
+    let log_q = rc.log_q_for_qindex(100, fti, &recode);
+    let mut qps = QuantizerParameters::new_from_log_q(
+      rc.unmodulate(log_q, fti, 0),
+      log_q,
+      8,
+      ChromaSampling::Cs420,
+      false,
+      0,
+    );
+    assert_eq!(qps.ac_qi[0], 100);
+    let log_estimate = rc.log_estimate(fti, recode.log_cur_scale, log_q);
+    let estimate = bexp64(log_estimate);
+    // Well above the frame overhead, so the factor learns from it.
+    assert!(estimate > 4 * FRAME_OVERHEAD_BITS, "{estimate}");
+    qps.pass2_recode = Some(recode);
+    qps.pass2_target =
+      Some(Pass2Target { base: estimate, target: estimate, fast_extra: 0 });
+    qps.pass2_log_estimate = Some(log_estimate);
+    qps
+  }
+
+  fn second_pass_rc() -> RCState {
+    let mut rc = RCState::new(64, 64, 30, 1, 180_000, None, 0, 30, None, true);
+    rc.twopass_state = PASS_2;
+    rc
+  }
+
+  #[test]
+  fn twopass_recode_within_bounds_or_at_limit() {
+    let mut rc = second_pass_rc();
+    let p = FRAME_SUBTYPE_P;
+    let qps = recode_frame(&rc, 50, 150);
+    let target = qps.pass2_target.unwrap().target;
+    // Within 25% of the target: kept.
+    let mut state = RecodeLoop::default();
+    assert!(rc.pass2_recode(&qps, p, target * 5 / 4, &mut state).is_none());
+    // The lower bound is the ceiling of 75%.
+    assert!(rc
+      .pass2_recode(&qps, p, (3 * target + 3) / 4, &mut state)
+      .is_none());
+    // Twice the target at the worst quality allowed: kept, since q_high is
+    //  the top index and the frame is below the maximum frame size.
+    let qps = recode_frame(&rc, 50, 100);
+    let mut state = RecodeLoop::default();
+    assert!(rc.pass2_recode(&qps, p, 2 * target, &mut state).is_none());
+    // A B frame twice its target is not recoded at all.
+    let qps = recode_frame(&rc, 50, 150);
+    let mut state = RecodeLoop::default();
+    assert!(rc
+      .pass2_recode(&qps, FRAME_SUBTYPE_B0, 2 * target, &mut state)
+      .is_none());
+    assert_eq!(state.loop_count, 0);
+    assert_close(rc.pass2_rcf[p], 1.0);
+  }
+
+  #[test]
+  fn twopass_recode_overshoot_then_settle() {
+    let mut rc = second_pass_rc();
+    let p = FRAME_SUBTYPE_P;
+    let qps = recode_frame(&rc, 50, 150);
+    let target = qps.pass2_target.unwrap().target;
+    let mut state = RecodeLoop::default();
+    // Twice the estimate: the factor goes to 1.4 (see
+    //  twopass_rate_correction_factor_update), q_low rises past 100, and the
+    //  regulated index, which needs fewer bits, lies in 101..=150.
+    let next = rc.pass2_recode(&qps, p, 2 * target, &mut state).unwrap();
+    let q = i32::from(next.ac_qi[0]);
+    assert!((101..=150).contains(&q), "{q}");
+    assert_eq!((state.q_low, state.q_high), (101, 150));
+    assert!(state.overshoot_seen && !state.undershoot_seen);
+    assert_eq!(state.loop_count, 1);
+    assert_close(rc.pass2_rcf[p], 1.4);
+    assert_eq!(next.pass2_target, qps.pass2_target);
+    // The second attempt lands within bounds: the loop ends there.
+    assert!(rc.pass2_recode(&next, p, target, &mut state).is_none());
+  }
+
+  #[test]
+  fn twopass_recode_undershoot() {
+    let mut rc = second_pass_rc();
+    let p = FRAME_SUBTYPE_P;
+    let qps = recode_frame(&rc, 50, 150);
+    let target = qps.pass2_target.unwrap().target;
+    let mut state = RecodeLoop::default();
+    // Half the estimate, rounded up so it is 50% in whole percent: the factor
+    //  goes to 0.71, q_high drops below 100 and the index lies in 50..=99.
+    let next = rc.pass2_recode(&qps, p, (target + 1) / 2, &mut state).unwrap();
+    let q = i32::from(next.ac_qi[0]);
+    assert!((50..=99).contains(&q), "{q}");
+    assert_eq!((state.q_low, state.q_high), (50, 99));
+    assert!(state.undershoot_seen && !state.overshoot_seen);
+    assert_close(rc.pass2_rcf[p], 0.71);
+  }
+
+  #[test]
+  fn twopass_recode_lifts_q_high_at_max_frame_size() {
+    let mut rc = second_pass_rc();
+    let p = FRAME_SUBTYPE_P;
+    assert_eq!(rc.max_frame_bandwidth, 2_025_000);
+    let qps = recode_frame(&rc, 50, 150);
+    // An earlier undershoot brought q_high down to the 100 just coded.
+    let mut state = RecodeLoop {
+      q_low: 50,
+      q_high: 100,
+      undershoot_seen: true,
+      overshoot_seen: false,
+      loop_count: 1,
+    };
+    // At q_high with twice the maximum frame size, q_high moves to the first
+    //  index whose AC quantizer reaches 2 x ac_q(100) = 224: index 143 (227;
+    //  index 142 is 223). q_low becomes 101, and with both overshoot and
+    //  undershoot seen the next index bisects: (143 + 101 + 1) / 2 = 122.
+    let next = rc.pass2_recode(&qps, p, 2 * 2_025_000, &mut state).unwrap();
+    assert_eq!((state.q_low, state.q_high), (101, 143));
+    assert_eq!(next.ac_qi[0], 122);
+    assert_eq!(state.loop_count, 2);
   }
 }
