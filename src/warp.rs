@@ -399,6 +399,10 @@ pub fn warp_8x8<T: Pixel>(
   ) {
     return;
   }
+  #[cfg(nasm_x86_64)]
+  if crate::asm::x86::warp::warp_8x8(dst, win, abcd, mx, my, bit_depth, cpu) {
+    return;
+  }
   let _ = cpu;
   let [alpha, beta, gamma, delta] = abcd.map(i32::from);
   let ib = if bit_depth == 12 { 2 } else { 4 };

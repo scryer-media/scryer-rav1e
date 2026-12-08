@@ -311,6 +311,10 @@ pub fn blend_h<T: Pixel>(
   if crate::asm::aarch64::obmc::blend_h(dst, tmp, w, h, cpu) {
     return;
   }
+  #[cfg(nasm_x86_64)]
+  if crate::asm::x86::obmc::blend_h(dst, tmp, w, h, cpu) {
+    return;
+  }
   let _ = cpu;
   let mask = obmc_mask(h);
   for r in 0..(h * 3) >> 2 {
@@ -331,6 +335,10 @@ pub fn blend_v<T: Pixel>(
 ) {
   #[cfg(asm_neon)]
   if crate::asm::aarch64::obmc::blend_v(dst, tmp, w, h, cpu) {
+    return;
+  }
+  #[cfg(nasm_x86_64)]
+  if crate::asm::x86::obmc::blend_v(dst, tmp, w, h, cpu) {
     return;
   }
   let _ = cpu;
