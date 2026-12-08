@@ -1844,10 +1844,9 @@ fn prepare_coeff_opt_lambda<T: Pixel>(
   data.ref_intra_lambda = ref_intra;
 }
 
-fn coeff_opt_lambda<T: Pixel>(
-  fi: &FrameInvariants<T>, bo: PlaneBlockOffset, width: usize, height: usize,
-  plane: usize, block_scale: Option<DistortionScale>,
-) -> u64 {
+/// The picture's rate-distortion multiplier at its base quantizer, with
+/// the frame type factor, in the reference encoder's units.
+fn picture_rd_mult<T: Pixel>(fi: &FrameInvariants<T>) -> u64 {
   // SAH: svt_aom_compute_rd_mult_based_on_qindex.
   let depth = fi.sequence.bit_depth;
   // SAH: reset_enc_dec. Segmentation alters quantization but not the picture lambda.
@@ -1866,17 +1865,66 @@ fn coeff_opt_lambda<T: Pixel>(
   let leaf = !fi.intra_only && fi.pyramid_level != 0 && fi.show_frame;
   let factor =
     [[150, 180], [128, 144]][usize::from(depth != 8)][usize::from(leaf)];
-  lambda = (lambda * factor) >> 7;
+  (lambda * factor) >> 7
+}
+
+/// Whether lookahead propagation statistics set the block lambdas, which
+/// then start from the picture lambda.
+// SAH: sb_setup_lambda (blk_lambda_tuning), svt_aom_set_tuned_blk_lambda
+fn block_lambda_tuning<T: Pixel>(fi: &FrameInvariants<T>) -> bool {
+  fi.sb_quantizers.as_deref().is_some_and(|sbq| sbq.block_scale.is_some())
+}
+
+/// With `sah_tune`, the mode decision lambda of the frame at its base
+/// quantizer, in squared error per bit.
+// SAH: av1_lambda_assign_md, svt_aom_lambda_assign
+fn sah_frame_lambda<T: Pixel>(fi: &FrameInvariants<T>) -> f64 {
+  let mut lambda = picture_rd_mult(fi);
+  if !block_lambda_tuning(fi) {
+    if fi.coded_frame_data.as_ref().is_some_and(|data| data.ref_intra_lambda) {
+      lambda = (lambda * 138) >> 7;
+    }
+    if let Some(weight) =
+      crate::sah_tune::lambda_weight(fi.base_q_idx, fi.intra_only)
+    {
+      lambda = (lambda * weight) >> 7;
+    }
+  }
+  lambda <<= 2 * (fi.sequence.bit_depth - 8);
+  // SAH: RDCOST. Distortion in Q4 is scaled by 2^7 and rate is in Q9.
+  lambda as f64 / f64::from(16 * 128)
+}
+
+fn coeff_opt_lambda<T: Pixel>(
+  fi: &FrameInvariants<T>, bo: PlaneBlockOffset, width: usize, height: usize,
+  plane: usize, block_scale: Option<DistortionScale>,
+) -> u64 {
+  let depth = fi.sequence.bit_depth;
+  let mut lambda = picture_rd_mult(fi);
+  // SAH: svt_aom_set_tuned_blk_lambda. Tuned block lambdas start from the
+  // picture lambda.
+  let tuned = fi.config.sah_tune && block_lambda_tuning(fi);
   if let Some(data) = fi.coded_frame_data.as_ref() {
-    // SAH: update_lambda. Each 64x64 block's motion search statistics.
-    if !data.sb_lambda_factors.is_empty() {
+    // SAH: update_lambda. Each 64x64 block's motion search statistics. A
+    // frame that signals delta-q keys the factor to the superblock's
+    // quantizer instead, which the block scale carries.
+    let me_factors = !(fi.config.sah_tune && (fi.delta_q_present || tuned));
+    if me_factors && !data.sb_lambda_factors.is_empty() {
       let cols = fi.w_in_b.div_ceil(B64_IN_MI);
       let index = (bo.0.y / B64_IN_MI) * cols + bo.0.x / B64_IN_MI;
       lambda = (lambda * u64::from(data.sb_lambda_factors[index])) >> 7;
     }
     // SAH: av1_lambda_assign_md.
-    if data.ref_intra_lambda {
+    if data.ref_intra_lambda && !tuned {
       lambda = (lambda * 138) >> 7;
+    }
+  }
+  // SAH: av1_lambda_assign_md (lambda_weight)
+  if fi.config.sah_tune && !tuned {
+    if let Some(weight) =
+      crate::sah_tune::lambda_weight(fi.base_q_idx, fi.intra_only)
+    {
+      lambda = (lambda * weight) >> 7;
     }
   }
   if depth == 10 {
@@ -5471,6 +5519,10 @@ pub fn encode_frame<T: Pixel>(
   if fi.config.coeff_opt {
     prepare_coeff_opt_lambda(fi, fs);
   }
+  // SAH: av1_lambda_assign_md. The search lambda keeps its own derivation.
+  if fi.config.sah_tune {
+    fi.lambda = sah_frame_lambda(fi);
+  }
   crate::global_motion::estimate_global_motion(fi, &fs.input, inter_cfg);
   let (tile_group, fixed_filter) = encode_tile_group(fi, fs, inter_cfg);
   if fi.frame_type.has_inter() {
@@ -5736,6 +5788,56 @@ mod test {
       coeff_opt_lambda(&fi, bo(16), 8, 8, 2, None),
       (((base * 150) >> 7) * 138) >> 7
     );
+  }
+
+  #[test]
+  fn sah_tune_lambda_weight_and_picture_lambda() {
+    let frame = |sah_tune: bool| {
+      let mut config = EncoderConfig::with_speed_preset(2);
+      config.width = 128;
+      config.height = 64;
+      config.tune = Tune::Psnr;
+      config.sah_tune = sah_tune;
+      let sequence = Arc::new(Sequence::new(&config));
+      let mut fi = FrameInvariants::<u8>::new_key_frame(
+        Arc::new(config),
+        sequence,
+        0,
+        Box::new([]),
+      );
+      fi.base_q_idx = 100;
+      fi
+    };
+    let bo = |x| PlaneBlockOffset(BlockOffset { x, y: 0 });
+    let off = frame(false);
+    let base = coeff_opt_lambda(&off, bo(0), 0, 0, 1, None);
+    assert_eq!(base, picture_rd_mult(&off));
+
+    // Picture qp 25 weighs the lambda by 150/128, in the coefficient
+    // optimization and in mode decision alike.
+    let mut fi = frame(true);
+    let weighted = (base * 150) >> 7;
+    assert_eq!(coeff_opt_lambda(&fi, bo(0), 0, 0, 1, None), weighted);
+    assert_eq!(sah_frame_lambda(&fi), weighted as f64 / 2048.0);
+
+    // Under delta-q the superblock quantizer replaces the motion statistics.
+    fi.coded_frame_data.as_mut().unwrap().sb_lambda_factors =
+      Box::new([150, 150]);
+    assert_eq!(
+      coeff_opt_lambda(&fi, bo(16), 0, 0, 1, None),
+      (((base * 150) >> 7) * 150) >> 7
+    );
+    fi.delta_q_present = true;
+    assert_eq!(coeff_opt_lambda(&fi, bo(16), 0, 0, 1, None), weighted);
+
+    // Tuned block lambdas start from the unweighted picture lambda.
+    fi.coded_frame_data.as_mut().unwrap().ref_intra_lambda = true;
+    fi.sb_quantizers = Some(Arc::new(crate::variance_boost::SbQuantizers {
+      block_scale: Some(Vec::new()),
+      ..Default::default()
+    }));
+    assert_eq!(coeff_opt_lambda(&fi, bo(16), 0, 0, 1, None), base);
+    assert_eq!(sah_frame_lambda(&fi), base as f64 / 2048.0);
   }
 
   #[test]
