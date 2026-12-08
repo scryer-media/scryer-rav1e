@@ -4021,8 +4021,11 @@ fn variance_boost_quantizers<T: Pixel>(
     RdFrameKind::Inter
   };
   let stats = if fi.config.variance_boost {
+    // The variances come from the source picture, before temporal filtering.
+    // SAH: compute_picture_spatial_statistics runs in picture analysis.
+    let source = fs.unfiltered_input.as_deref().unwrap_or(&fs.input);
     frame_sb_stats(
-      &fs.input.planes[0],
+      &source.planes[0],
       fi.width,
       fi.height,
       fi.sequence.bit_depth,
@@ -4200,6 +4203,51 @@ pub fn update_rec_buffer<T: Pixel>(
 #[cfg(test)]
 mod test {
   use super::*;
+
+  #[test]
+  fn variance_boost_reads_the_unfiltered_source() {
+    let (w, h) = (128, 128);
+    let config = EncoderConfig {
+      width: w,
+      height: h,
+      chroma_sampling: ChromaSampling::Cs400,
+      quantizer: 160,
+      variance_boost: true,
+      ..EncoderConfig::with_speed_preset(2)
+    };
+    let seq = Arc::new(Sequence::new(&config));
+    let fi =
+      FrameInvariants::new_key_frame(Arc::new(config), seq, 0, Box::new([]));
+    // The source has texture in the first superblock only; the filtered
+    // picture is flat everywhere.
+    let picture = |textured: bool| {
+      let mut f = Frame::<u8>::new(w, h, ChromaSampling::Cs400);
+      let plane = &mut f.planes[0];
+      let stride = plane.cfg.stride;
+      let mut seed = 7u32;
+      for y in 0..h {
+        for x in 0..w {
+          seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+          let noise = if textured && x < 64 && y < 64 {
+            ((seed >> 16) % 61) as i32 - 30
+          } else {
+            0
+          };
+          plane.data_origin_mut()[y * stride + x] = (100 + noise) as u8;
+        }
+      }
+      Arc::new(f)
+    };
+    let quantizers = |input: Arc<Frame<u8>>, unfiltered: Option<_>| {
+      let mut fs = FrameState::new_with_frame(&fi, input);
+      fs.unfiltered_input = unfiltered;
+      variance_boost_quantizers(&fi, &fs).unwrap().qidx
+    };
+    let from_source = quantizers(picture(true), None);
+    let from_filtered = quantizers(picture(false), None);
+    assert_ne!(from_source, from_filtered);
+    assert_eq!(quantizers(picture(false), Some(picture(true))), from_source);
+  }
 
   #[test]
   fn check_partition_types_order() {
