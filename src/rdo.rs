@@ -387,20 +387,6 @@ fn compute_distortion_with_luma<T: Pixel>(
     ) * fi.dist_scale[0];
   }
 
-  if fi.config.psy_rd {
-    distortion += psy_rd_distortion(
-      fi,
-      0,
-      &input_region,
-      &rec_region,
-      visible_w,
-      visible_h,
-      tx_size.width(),
-      tx_size.height(),
-      cb_scale,
-    ) * fi.dist_scale[0];
-  }
-
   if is_chroma_block
     && !luma_only
     && fi.sequence.chroma_sampling != ChromaSampling::Cs400
@@ -3585,6 +3571,58 @@ mod intra_prune_test {
     let mut top = [100, u32::MAX, u32::MAX, u32::MAX];
     assert!(prune_intra_y_mode(151, &mut best, &mut top));
     assert!(!prune_intra_y_mode(150, &mut best, &mut top));
+  }
+}
+
+#[cfg(test)]
+mod psy_rd_test {
+  use super::*;
+  use crate::encoder::{FrameState, Sequence};
+  use std::sync::Arc;
+
+  #[test]
+  fn psy_rd_adds_the_luma_term_once() {
+    let (w, h) = (64, 64);
+    let invariants = |psy_rd: bool| {
+      let config = EncoderConfig {
+        width: w,
+        height: h,
+        chroma_sampling: ChromaSampling::Cs400,
+        psy_rd,
+        ..EncoderConfig::with_speed_preset(2)
+      };
+      let seq = Arc::new(Sequence::new(&config));
+      FrameInvariants::<u8>::new_key_frame(
+        Arc::new(config),
+        seq,
+        0,
+        Box::new([]),
+      )
+    };
+    let (fi, fi_psy) = (invariants(false), invariants(true));
+
+    // A textured source against a flat reconstruction has an energy gap.
+    let mut input = Frame::<u8>::new(w, h, ChromaSampling::Cs400);
+    let stride = input.planes[0].cfg.stride;
+    for y in 0..h {
+      for x in 0..w {
+        input.planes[0].data_origin_mut()[y * stride + x] =
+          (100 + ((x * 7 + y * 13) % 41)) as u8;
+      }
+    }
+    let mut fs = FrameState::new_with_frame(&fi_psy, Arc::new(input));
+    let (bsize, tx_size) = (BlockSize::BLOCK_16X16, TxSize::TX_16X16);
+    let tile_bo = TileBlockOffset(BlockOffset { x: 0, y: 0 });
+    let (plain, with_psy, psy) = fs.apply_tile_state_mut(|ts| {
+      (
+        compute_distortion(&fi, ts, bsize, false, tile_bo, true, tx_size).0,
+        compute_distortion(&fi_psy, ts, bsize, false, tile_bo, true, tx_size)
+          .0,
+        psy_luma_distortion(&fi_psy, ts, bsize, tile_bo, tx_size).0,
+      )
+    });
+    assert!(psy > 0);
+    assert_eq!(with_psy, plain + psy);
   }
 }
 
