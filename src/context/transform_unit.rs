@@ -8,10 +8,37 @@
 // PATENTS file, you can obtain it at www.aomedia.org/license/patent.
 
 use super::*;
+use crate::cpu_features::CpuFeatureLevel;
 use crate::predict::PredictionMode;
 use crate::predict::PredictionMode::*;
 use crate::transform::TxType::*;
 use std::mem::MaybeUninit;
+
+cfg_if::cfg_if! {
+  if #[cfg(asm_neon)] {
+    use crate::asm::aarch64::coef as simd;
+  } else if #[cfg(nasm_x86_64)] {
+    use crate::asm::x86::coef as simd;
+  } else {
+    /// No vector kernels: levels and contexts are the scalar ones.
+    mod simd {
+      use super::*;
+      #[inline(always)]
+      pub fn txb_init_levels<T: Coefficient>(
+        _: &[T], _: usize, _: usize, _: &mut [u8], _: CpuFeatureLevel,
+      ) -> bool {
+        false
+      }
+      #[inline(always)]
+      pub fn nz_map_contexts_raster(
+        _: &[u8], _: usize, _: TxSize, _: TxClass,
+        _: &mut [u8; MAX_CODED_TX_SQUARE], _: CpuFeatureLevel,
+      ) -> bool {
+        false
+      }
+    }
+  }
+}
 
 pub const MAX_TX_SIZE: usize = 64;
 
@@ -795,9 +822,28 @@ impl ContextWriter<'_> {
     (tx_size.sqr() as usize + tx_size.sqr_up() as usize + 1) >> 1
   }
 
+  /// Levels `min(|c|, 127)` of a coded block of `coeffs.len() / height`
+  /// columns. The scalar path leaves the pads as they are, so `levels` must
+  /// arrive zeroed; the vector kernels also write the pads.
   pub fn txb_init_levels<T: Coefficient>(
     &self, coeffs: &[T], height: usize, levels: &mut [u8],
-    levels_stride: usize,
+    levels_stride: usize, cpu: CpuFeatureLevel,
+  ) {
+    debug_assert_eq!(levels_stride, height + TX_PAD_HOR);
+    if simd::txb_init_levels(
+      coeffs,
+      coeffs.len() / height,
+      height,
+      levels,
+      cpu,
+    ) {
+      return;
+    }
+    Self::txb_init_levels_scalar(coeffs, height, levels, levels_stride);
+  }
+
+  pub(crate) fn txb_init_levels_scalar<T: Coefficient>(
+    coeffs: &[T], height: usize, levels: &mut [u8], levels_stride: usize,
   ) {
     // Coefficients and levels are transposed from how they work in the spec
     for (coeffs_col, levels_col) in
@@ -929,12 +975,46 @@ impl ContextWriter<'_> {
   pub fn get_nz_map_contexts<'c>(
     &self, levels: &mut [u8], scan: &[u16], eob: u16, tx_size: TxSize,
     tx_class: TxClass, coeff_contexts_no_scan: &'c mut [MaybeUninit<i8>],
+    cpu: CpuFeatureLevel,
   ) -> &'c mut [i8] {
     let bhl = Self::get_txb_bhl(tx_size);
     let area = av1_get_coded_tx_size(tx_size).area();
 
     let scan = &scan[..usize::from(eob)];
     let coeffs = &mut coeff_contexts_no_scan[..usize::from(eob)];
+
+    // The vector kernels fill contexts in raster order, as libaom stores
+    // them; they are gathered here into scan order. One or two 2D contexts
+    // are cheaper in scalar.
+    let last = scan.len().wrapping_sub(1);
+    if scan.len() > 2 || (scan.len() == 2 && tx_class != TX_CLASS_2D) {
+      let mut raster = Aligned::new([0u8; MAX_CODED_TX_SQUARE]);
+      if simd::nz_map_contexts_raster(
+        levels,
+        last,
+        tx_size,
+        tx_class,
+        &mut raster.data,
+        cpu,
+      ) {
+        for (coeff, &pos) in coeffs[..last].iter_mut().zip(&scan[..last]) {
+          coeff.write(raster.data[usize::from(pos)] as i8);
+        }
+        coeffs[last].write(Self::get_nz_map_ctx(
+          levels,
+          usize::from(scan[last]),
+          bhl,
+          area,
+          last,
+          true,
+          tx_size,
+          tx_class,
+        ) as i8);
+        // SAFETY: every element has been initialized
+        return unsafe { slice_assume_init_mut(coeffs) };
+      }
+    }
+
     for (i, (coeff, pos)) in
       coeffs.iter_mut().zip(scan.iter().copied()).enumerate()
     {
@@ -1000,5 +1080,215 @@ impl ContextWriter<'_> {
     }
 
     mag + 14
+  }
+}
+
+#[cfg(test)]
+mod coef_kernel_tests {
+  use super::*;
+  use crate::transform::{valid_av1_transform, TX_TYPES};
+  use rand::{Rng, SeedableRng};
+  use rand_chacha::ChaChaRng;
+  use std::{assert, assert_eq};
+
+  fn tx_sizes() -> impl Iterator<Item = TxSize> {
+    (0..TxSize::TX_SIZES_ALL).map(|i| {
+      // SAFETY: TxSize is a fieldless u8 enum with TX_SIZES_ALL variants.
+      unsafe { std::mem::transmute::<u8, TxSize>(i as u8) }
+    })
+  }
+
+  /// Bytes the kernels may read or write after the top pad.
+  const fn levels_len(width: usize, height: usize) -> usize {
+    (width + TX_PAD_BOTTOM) * (height + TX_PAD_HOR) + 16
+  }
+
+  /// The level kernel must run wherever this build carries one for the host
+  /// CPU.
+  fn expect_init_kernel() -> bool {
+    cfg_if::cfg_if! {
+      if #[cfg(nasm_x86_64)] {
+        CpuFeatureLevel::default() >= CpuFeatureLevel::SSE4_1
+      } else {
+        cfg!(asm_neon)
+      }
+    }
+  }
+
+  /// The context kernel must run wherever this build carries one for the
+  /// host CPU.
+  fn expect_ctx_kernel() -> bool {
+    cfg!(any(asm_neon, nasm_x86_64))
+  }
+
+  fn coeff_patterns<T: Coefficient>(
+    n: usize, rng: &mut ChaChaRng, max: i32,
+  ) -> Vec<Vec<T>> {
+    let mut out = Vec::new();
+    let pick = |rng: &mut ChaChaRng| -> i32 {
+      let v = match rng.random_range(0..100) {
+        0..=59 => 0,
+        60..=84 => rng.random_range(1..=2),
+        85..=94 => rng.random_range(3..=14),
+        95..=97 => rng.random_range(15..=200),
+        _ => rng.random_range(126..=max),
+      };
+      if rng.random() {
+        -v
+      } else {
+        v
+      }
+    };
+    for _ in 0..4 {
+      out.push((0..n).map(|_| T::cast_from(pick(rng))).collect());
+    }
+    for v in [0, 1, -2, 126, 127, -127, 128, -128, max, -max] {
+      out.push(vec![T::cast_from(v); n]);
+    }
+    out.push(
+      (0..n)
+        .map(|_| {
+          T::cast_from(if rng.random_range(0..20) == 0 {
+            rng.random_range(1..=5)
+          } else {
+            0
+          })
+        })
+        .collect(),
+    );
+    out
+  }
+
+  fn init_levels_matches_scalar<T: Coefficient>(max: i32) {
+    let cpu = CpuFeatureLevel::default();
+    let mut rng = ChaChaRng::seed_from_u64(0x1e7e15);
+    for tx_size in tx_sizes() {
+      let coded = av1_get_coded_tx_size(tx_size);
+      let (w, h) = (coded.width(), coded.height());
+      let stride = h + TX_PAD_HOR;
+      let len = levels_len(w, h);
+      for coeffs in coeff_patterns::<T>(w * h, &mut rng, max) {
+        let mut want = vec![0u8; len];
+        ContextWriter::txb_init_levels_scalar(&coeffs, h, &mut want, stride);
+        let mut got = vec![0xaau8; len];
+        let ran = simd::txb_init_levels(&coeffs, w, h, &mut got, cpu);
+        assert_eq!(ran, expect_init_kernel(), "{tx_size:?}");
+        if ran {
+          assert_eq!(got, want, "{tx_size:?}");
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn coef_kernel_init_levels_i16() {
+    init_levels_matches_scalar::<i16>(i16::MAX as i32);
+  }
+
+  #[test]
+  fn coef_kernel_init_levels_i32() {
+    init_levels_matches_scalar::<i32>(i32::MAX);
+  }
+
+  /// The most negative coefficient has no scalar absolute value; the kernels
+  /// saturate it to level 127.
+  #[test]
+  fn coef_kernel_init_levels_saturate_min() {
+    fn check<T: Coefficient>(min: T) {
+      let cpu = CpuFeatureLevel::default();
+      for tx_size in tx_sizes() {
+        let coded = av1_get_coded_tx_size(tx_size);
+        let (w, h) = (coded.width(), coded.height());
+        let coeffs = vec![min; w * h];
+        let mut got = vec![0xaau8; levels_len(w, h)];
+        if simd::txb_init_levels(&coeffs, w, h, &mut got, cpu) {
+          let stride = h + TX_PAD_HOR;
+          for (i, &l) in got.iter().enumerate() {
+            let want = if i < w * stride && i % stride < h { 127 } else { 0 };
+            assert_eq!(l, want, "{tx_size:?} byte {i}");
+          }
+        }
+      }
+    }
+    check(i16::MIN);
+    check(i32::MIN);
+  }
+
+  /// For every transform size, scan, class and end of block, the kernel
+  /// contexts at the scan positions before the end match the scalar ones.
+  #[test]
+  fn coef_kernel_nz_map_contexts() {
+    let cpu = CpuFeatureLevel::default();
+    let mut rng = ChaChaRng::seed_from_u64(0xc0e7);
+    let mut checked = 0usize;
+    for tx_size in tx_sizes() {
+      let coded = av1_get_coded_tx_size(tx_size);
+      let (w, h) = (coded.width(), coded.height());
+      let stride = h + TX_PAD_HOR;
+      let bhl = ContextWriter::get_txb_bhl(tx_size);
+      let area = w * h;
+      let mut seen: Vec<(*const u16, TxClass)> = Vec::new();
+      for type_idx in 0..TX_TYPES {
+        // SAFETY: TxType is a fieldless u8 enum; 0..TX_TYPES excludes WHT.
+        let tx_type =
+          unsafe { std::mem::transmute::<u8, TxType>(type_idx as u8) };
+        if !valid_av1_transform(tx_size, tx_type) {
+          continue;
+        }
+        let tx_class = tx_type_to_class[tx_type as usize];
+        let scan = av1_scan_orders[tx_size as usize][tx_type as usize].scan;
+        if seen.contains(&(scan.as_ptr(), tx_class)) {
+          continue;
+        }
+        seen.push((scan.as_ptr(), tx_class));
+        for coeffs in coeff_patterns::<i32>(area, &mut rng, 1 << 20) {
+          let mut buf = [0u8; TX_PAD_2D];
+          let levels = &mut buf[TX_PAD_TOP * stride..];
+          ContextWriter::txb_init_levels_scalar(&coeffs, h, levels, stride);
+          let want: Vec<usize> = scan
+            .iter()
+            .map(|&pos| {
+              ContextWriter::get_nz_map_ctx(
+                levels,
+                usize::from(pos),
+                bhl,
+                area,
+                0,
+                false,
+                tx_size,
+                tx_class,
+              )
+            })
+            .collect();
+          let first = if tx_class == TX_CLASS_2D { 2 } else { 1 };
+          for last in first..area {
+            let mut raster = [0xeeu8; MAX_CODED_TX_SQUARE];
+            let ran = simd::nz_map_contexts_raster(
+              levels,
+              last,
+              tx_size,
+              tx_class,
+              &mut raster,
+              cpu,
+            );
+            assert_eq!(ran, expect_ctx_kernel(), "{tx_size:?}");
+            if !ran {
+              break;
+            }
+            for (c, &pos) in scan[..last].iter().enumerate() {
+              assert_eq!(
+                usize::from(raster[usize::from(pos)]),
+                want[c],
+                "{tx_size:?} {tx_type:?} last={last} c={c} pos={pos}"
+              );
+            }
+            checked += 1;
+          }
+        }
+      }
+    }
+    if expect_ctx_kernel() {
+      assert!(checked > 0);
+    }
   }
 }

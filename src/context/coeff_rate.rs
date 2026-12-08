@@ -393,6 +393,7 @@ impl CoeffRateModel {
 #[cfg(test)]
 mod test {
   use super::*;
+  use crate::cpu_features::CpuFeatureLevel;
   use rand::{Rng, SeedableRng};
   use rand_chacha::ChaChaRng;
   use std::{assert_eq, assert_ne};
@@ -471,6 +472,7 @@ mod test {
                     reduced,
                     clipped.0,
                     clipped.1,
+                    CpuFeatureLevel::default(),
                   );
                   assert_eq!(
                     modeled,
@@ -558,6 +560,7 @@ mod test {
           false,
           tx.width(),
           tx.height(),
+          CpuFeatureLevel::default(),
         );
         // The strip transforms code the EOB of their 32x16 rectangle.
         assert_ne!(fc.eob_flag_cdf512[1][0], small);
@@ -659,6 +662,7 @@ mod test {
         false,
         8,
         8,
+        CpuFeatureLevel::default(),
       ));
       assert_eq!(cw.fc.eob_flag_cdf64, eob_cdfs);
       assert_eq!(
