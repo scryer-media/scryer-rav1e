@@ -30,7 +30,12 @@
     ldp x2, x3, [x17, #16]
     ldp x4, x5, [x17, #32]
     ldp x6, x7, [x17, #48]
+    // The ninth argument goes on the stack, as AAPCS64 passes it.
+    ldr x9, [x17, #64]
+    sub sp, sp, #16
+    str x9, [sp]
     blr x16
+    add sp, sp, #16
     ldr x17, [sp, #160]
     abi_registers stp, x17
     abi_registers ldp, sp

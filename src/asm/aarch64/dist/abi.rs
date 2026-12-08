@@ -21,11 +21,16 @@ pub(super) enum Kernel {
   Cdef,
 }
 
-/// The caller supplies up to eight register arguments matching the kernel's
-/// AArch64 C signature and keeps all argument buffers live across the call.
-pub(in crate::asm::aarch64) unsafe fn check(
-  kernel: *const (), args: [usize; 8], label: &str,
+/// The caller supplies up to eight register arguments and one stack argument
+/// matching the kernel's AArch64 C signature and keeps all argument buffers
+/// live across the call.
+pub(in crate::asm::aarch64) unsafe fn check<const N: usize>(
+  kernel: *const (), args: [usize; N], label: &str,
 ) {
+  assert!(N <= 9);
+  let mut all = [0usize; 9];
+  all[..N].copy_from_slice(&args);
+  let args = all;
   // dav1d: call_new invokes each selected kernel through a register-preservation check.
   let expected: [u64; 18] = std::array::from_fn(|i| {
     0x91a5_7e3b_c146_d208u64.rotate_left(i as u32 * 3)

@@ -3546,30 +3546,56 @@ pub fn rdo_loop_decision<T: Pixel, W: Writer>(
                     // todo: experiment with borrowing border pixels
                     // rather than edge-extending. Right now this is
                     // hard-clipping to the superblock boundary.
-                    setup_integral_image(
-                      &mut ts.integral_buffer,
-                      SOLVE_IMAGE_STRIDE,
-                      vis_width,
-                      vis_height,
-                      vis_width,
-                      vis_height,
-                      &cdef_ref.planes[pli].slice(loop_po),
-                      &cdef_ref.planes[pli].slice(loop_po),
-                    );
-                    sgrproj_stripe_filter(
-                      set,
-                      xqd,
-                      fi,
-                      &ts.integral_buffer,
-                      SOLVE_IMAGE_STRIDE,
-                      &cdef_ref.planes[pli].slice(loop_po),
-                      &mut lrf_ref.planes[pli].region_mut(Area::Rect {
-                        x: loop_po.x,
-                        y: loop_po.y,
-                        width: vis_width,
-                        height: vis_height,
-                      }),
-                    );
+                    let unit = LrUnit {
+                      x: loop_po.x as usize,
+                      y: loop_po.y as usize,
+                      w: vis_width,
+                      h: vis_height,
+                      crop_w: loop_po.x as usize + vis_width,
+                      crop_h: loop_po.y as usize + vis_height,
+                    };
+                    if sgrproj_unit_kernels(fi, &unit) {
+                      sgrproj_unit_filter(
+                        set,
+                        xqd,
+                        fi,
+                        &cdef_ref.planes[pli],
+                        &cdef_ref.planes[pli],
+                        &unit,
+                        &mut ts.lr_scratch,
+                        &mut lrf_ref.planes[pli].region_mut(Area::Rect {
+                          x: loop_po.x,
+                          y: loop_po.y,
+                          width: vis_width,
+                          height: vis_height,
+                        }),
+                      );
+                    } else {
+                      setup_integral_image(
+                        &mut ts.integral_buffer,
+                        SOLVE_IMAGE_STRIDE,
+                        vis_width,
+                        vis_height,
+                        vis_width,
+                        vis_height,
+                        &cdef_ref.planes[pli].slice(loop_po),
+                        &cdef_ref.planes[pli].slice(loop_po),
+                      );
+                      sgrproj_stripe_filter(
+                        set,
+                        xqd,
+                        fi,
+                        &ts.integral_buffer,
+                        SOLVE_IMAGE_STRIDE,
+                        &cdef_ref.planes[pli].slice(loop_po),
+                        &mut lrf_ref.planes[pli].region_mut(Area::Rect {
+                          x: loop_po.x,
+                          y: loop_po.y,
+                          width: vis_width,
+                          height: vis_height,
+                        }),
+                      );
+                    }
                     err += rdo_loop_plane_error(
                       base_sbo,
                       loop_sbo,
@@ -3744,47 +3770,80 @@ pub fn rdo_loop_decision<T: Pixel, W: Writer>(
               // todo: experiment with borrowing border pixels
               // rather than edge-extending. Right now this is
               // hard-clipping to the superblock boundary.
-              setup_integral_image(
-                &mut ts.integral_buffer,
-                SOLVE_IMAGE_STRIDE,
-                vis_width,
-                vis_height,
-                vis_width,
-                vis_height,
-                &lrf_in_plane.slice(lrf_po),
-                &lrf_in_plane.slice(lrf_po),
-              );
+              let unit = LrUnit {
+                x: lrf_po.x as usize,
+                y: lrf_po.y as usize,
+                w: vis_width,
+                h: vis_height,
+                crop_w: lrf_po.x as usize + vis_width,
+                crop_h: lrf_po.y as usize + vis_height,
+              };
+              let kernels = sgrproj_unit_kernels(fi, &unit);
+              if kernels {
+                sgrproj_unit_search_load(
+                  fi,
+                  lrf_in_plane,
+                  &unit,
+                  &mut ts.lr_scratch,
+                );
+              } else {
+                setup_integral_image(
+                  &mut ts.integral_buffer,
+                  SOLVE_IMAGE_STRIDE,
+                  vis_width,
+                  vis_height,
+                  vis_width,
+                  vis_height,
+                  &lrf_in_plane.slice(lrf_po),
+                  &lrf_in_plane.slice(lrf_po),
+                );
+              }
 
               for &set in get_sgr_sets(fi.config.speed_settings.sgr_complexity)
               {
-                let (xqd0, xqd1) = sgrproj_solve(
-                  set,
-                  fi,
-                  &ts.integral_buffer,
-                  &src_plane
-                    .subregion(Area::StartingAt { x: lrf_po.x, y: lrf_po.y }),
-                  &lrf_in_plane.slice(lrf_po),
-                  vis_width,
-                  vis_height,
-                );
-                let current_lrf =
-                  RestorationFilter::Sgrproj { set, xqd: [xqd0, xqd1] };
-                if let RestorationFilter::Sgrproj { set, xqd } = current_lrf {
+                let input = src_plane
+                  .subregion(Area::StartingAt { x: lrf_po.x, y: lrf_po.y });
+                let mut out = lrf_ref.planes[pli].region_mut(Area::Rect {
+                  x: lrf_po.x,
+                  y: lrf_po.y,
+                  width: vis_width,
+                  height: vis_height,
+                });
+                let xqd = if kernels {
+                  // One pass: the filter is applied from the outputs the
+                  // solve saved.
+                  let (xqd0, xqd1) = sgrproj_unit_search(
+                    set,
+                    fi,
+                    &input,
+                    &unit,
+                    &mut ts.lr_scratch,
+                    &mut out,
+                  );
+                  [xqd0, xqd1]
+                } else {
+                  let (xqd0, xqd1) = sgrproj_solve(
+                    set,
+                    fi,
+                    &ts.integral_buffer,
+                    &input,
+                    &lrf_in_plane.slice(lrf_po),
+                    vis_width,
+                    vis_height,
+                  );
                   sgrproj_stripe_filter(
                     set,
-                    xqd,
+                    [xqd0, xqd1],
                     fi,
                     &ts.integral_buffer,
                     SOLVE_IMAGE_STRIDE,
                     &lrf_in_plane.slice(lrf_po),
-                    &mut lrf_ref.planes[pli].region_mut(Area::Rect {
-                      x: lrf_po.x,
-                      y: lrf_po.y,
-                      width: vis_width,
-                      height: vis_height,
-                    }),
+                    &mut out,
                   );
-                }
+                  [xqd0, xqd1]
+                };
+                drop(out);
+                let current_lrf = RestorationFilter::Sgrproj { set, xqd };
                 let err = rdo_loop_plane_error(
                   base_sbo,
                   loop_sbo,

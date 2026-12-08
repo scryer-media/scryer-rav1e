@@ -21,9 +21,9 @@ use crate::api::internal::InterConfig;
 use crate::api::FrameType;
 use crate::encoder::{FrameInvariants, RestorationSearch};
 use crate::quantize::dc_q;
-use crate::frame::{Frame, Plane, PlaneConfig, PlaneOffset};
+use crate::frame::{AsRegion, Frame, Plane, PlaneConfig, PlaneOffset};
 use crate::lrf::*;
-use crate::tiling::TileRestorationState;
+use crate::tiling::{Area, TileRestorationState};
 use crate::util::{clamp, CastFromPrimitive, Pixel};
 
 const WIENER_WIN: usize = 7;
@@ -1099,6 +1099,7 @@ struct Scratch<T: Pixel> {
   px_u: Vec<i32>,
   px_src: Vec<i32>,
   stats: Box<WienerStats>,
+  lr: LrScratch<T>,
 }
 
 const UNIT_ROWS_MAX: usize = 448;
@@ -1115,6 +1116,7 @@ impl<T: Pixel> Scratch<T> {
       px_u: Vec::new(),
       px_src: Vec::new(),
       stats: Box::new(WienerStats::zeroed()),
+      lr: LrScratch::default(),
     }
   }
 }
@@ -1137,9 +1139,36 @@ fn sse_plane_rect<T: Pixel>(
 // libaom: try_restoration_unit (Wiener)
 fn try_wiener<T: Pixel>(
   pi: &PlaneInputs<'_, T>, g: &UnitGeom, coeffs: [[i8; 3]; 2],
-  out: &mut Plane<T>,
+  out: &mut Plane<T>, lr: &mut LrScratch<T>,
 ) -> u64 {
   for &(start, size) in &g.stripes {
+    // The stripe as `RestorationState::lrf_filter_frame` filters it.
+    let rows = size.min(pi.crop_h - start as usize);
+    let unit = LrUnit {
+      x: g.x,
+      y: start as usize,
+      w: g.w,
+      h: rows,
+      crop_w: pi.crop_w,
+      crop_h: pi.crop_h,
+    };
+    if wiener_unit_kernels(pi.fi, &unit) {
+      wiener_unit_filter(
+        coeffs,
+        pi.fi,
+        pi.cdef,
+        pi.deblocked,
+        &unit,
+        lr,
+        &mut out.region_mut(Area::Rect {
+          x: g.x as isize,
+          y: start - g.v_start as isize,
+          width: g.w,
+          height: rows,
+        }),
+      );
+      continue;
+    }
     wiener_stripe_filter(
       coeffs,
       pi.fi,
@@ -1161,10 +1190,10 @@ fn try_wiener<T: Pixel>(
 // libaom: finer_search_wiener
 fn finer_search_wiener<T: Pixel>(
   pi: &PlaneInputs<'_, T>, g: &UnitGeom, coeffs: &mut [[i8; 3]; 2],
-  win: usize, out: &mut Plane<T>,
+  win: usize, out: &mut Plane<T>, lr: &mut LrScratch<T>,
 ) -> u64 {
   let plane_off = (WIENER_WIN - win) >> 1;
-  let mut err = try_wiener(pi, g, *coeffs, out);
+  let mut err = try_wiener(pi, g, *coeffs, out, lr);
   let start_step = 4;
   let mut s = start_step;
   while s >= 1 {
@@ -1175,7 +1204,7 @@ fn finer_search_wiener<T: Pixel>(
         loop {
           if coeffs[pass][p] as i32 - s >= WIENER_TAPS_MIN[p] as i32 {
             coeffs[pass][p] -= s as i8;
-            let err2 = try_wiener(pi, g, *coeffs, out);
+            let err2 = try_wiener(pi, g, *coeffs, out, lr);
             if err2 > err {
               coeffs[pass][p] += s as i8;
             } else {
@@ -1195,7 +1224,7 @@ fn finer_search_wiener<T: Pixel>(
         loop {
           if coeffs[pass][p] as i32 + s <= WIENER_TAPS_MAX[p] as i32 {
             coeffs[pass][p] += s as i8;
-            let err2 = try_wiener(pi, g, *coeffs, out);
+            let err2 = try_wiener(pi, g, *coeffs, out, lr);
             if err2 > err {
               coeffs[pass][p] -= s as i8;
             } else {
@@ -1237,9 +1266,9 @@ fn wiener_candidate<T: Pixel>(
   }
   let sse = if shape.sah {
     // SAH: use_refinement 0
-    try_wiener(pi, g, coeffs, &mut sc.out)
+    try_wiener(pi, g, coeffs, &mut sc.out, &mut sc.lr)
   } else {
-    finer_search_wiener(pi, g, &mut coeffs, win, &mut sc.out)
+    finer_search_wiener(pi, g, &mut coeffs, win, &mut sc.out, &mut sc.lr)
   };
   Some((coeffs, sse))
 }
@@ -2422,5 +2451,97 @@ pub(crate) mod test {
     assert_eq!(syntax_rates(&default_switchable_restore_cdf), [922, 673, 864]);
     assert_eq!(syntax_rates(&default_wiener_restore_cdf), [768, 320]);
     assert_eq!(syntax_rates(&default_sgrproj_restore_cdf), [489, 532]);
+  }
+  // try_wiener filters each stripe of a unit as
+  // `RestorationState::lrf_filter_frame` does, through the kernels where
+  // they take the stripe: the same pixels and SSE as wiener_stripe_filter.
+  fn try_wiener_matches_stripe_filter<T: Pixel>(bit_depth: usize) {
+    use crate::api::EncoderConfig;
+    use crate::encoder::Sequence;
+    use std::sync::Arc;
+    let (crop_w, crop_h) = (200, 150);
+    let config = Arc::new(EncoderConfig {
+      width: crop_w,
+      height: crop_h,
+      bit_depth,
+      ..Default::default()
+    });
+    let fi = FrameInvariants::<T>::new(
+      config.clone(),
+      Arc::new(Sequence::new(&config)),
+    );
+    let mut rng = Lcg(bit_depth as u32);
+    let max = (1u32 << bit_depth) - 1;
+    let mut plane = || {
+      let mut p = Plane::<T>::new(crop_w, crop_h, 0, 0, 32, 32);
+      for v in p.data.iter_mut() {
+        *v = T::cast_from(rng.next() & max);
+      }
+      p
+    };
+    let (src, cdef, deblocked) = (plane(), plane(), plane());
+    let moments =
+      PlaneMoments { row_starts: Vec::new(), cols: 0, blocks: Vec::new() };
+    let pi = PlaneInputs {
+      fi: &fi,
+      pli: 0,
+      crop_w,
+      crop_h,
+      src: &src,
+      cdef: &cdef,
+      deblocked: &deblocked,
+      moments: &moments,
+    };
+    let stripes = plane_stripes(&fi, 0, crop_h);
+    // A unit from the top, and one from the second stripe to the bottom.
+    for (x, w, range) in [(0, 64, 0..2), (24, 176, 1..stripes.len())] {
+      let stripes = stripes[range].to_vec();
+      let v_start = stripes[0].0 as usize;
+      let &(last, size) = stripes.last().unwrap();
+      let v_end = (last as usize + size).min(crop_h);
+      let g = UnitGeom { x, w, v_start, v_end, stripes };
+      // Every stripe here takes the kernels where the target has them.
+      for &(start, size) in &g.stripes {
+        let h = size.min(crop_h - start as usize);
+        let unit = LrUnit { x, y: start as usize, w, h, crop_w, crop_h };
+        assert_eq!(wiener_unit_kernels(&fi, &unit), cfg!(asm_neon));
+      }
+      let coeffs = [[3, -7, 15], [-1, 4, 10]];
+      let mut want = Plane::new(crop_w, UNIT_ROWS_MAX, 0, 0, 0, 0);
+      for &(start, size) in &g.stripes {
+        wiener_stripe_filter(
+          coeffs,
+          &fi,
+          crop_w,
+          crop_h,
+          w,
+          size,
+          x,
+          start,
+          &cdef,
+          &deblocked,
+          &mut want,
+          v_start as isize,
+        );
+      }
+      let mut got = Plane::new(crop_w, UNIT_ROWS_MAX, 0, 0, 0, 0);
+      let sse =
+        try_wiener(&pi, &g, coeffs, &mut got, &mut LrScratch::default());
+      assert_eq!(sse, sse_plane_rect(&want, v_start, &src, &g));
+      for r in 0..v_end - v_start {
+        assert_eq!(
+          &want.row(r as isize)[x..x + w],
+          &got.row(r as isize)[x..x + w],
+          "{bit_depth}-bit unit {x} row {r}"
+        );
+      }
+    }
+  }
+
+  #[test]
+  fn lrf_search_try_wiener_matches_stripe_filter() {
+    try_wiener_matches_stripe_filter::<u8>(8);
+    try_wiener_matches_stripe_filter::<u16>(10);
+    try_wiener_matches_stripe_filter::<u16>(12);
   }
 }

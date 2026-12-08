@@ -4966,6 +4966,7 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
     ts.sbo.0.y
   );
   ts.integral_buffer = IntegralImageBuffer::zeroed(0);
+  ts.lr_scratch = LrScratch::default();
   ts.inter_compound_buffers = InterCompoundBuffers::empty();
   (w, enc_stats)
 }

@@ -12,7 +12,7 @@ use super::*;
 use crate::context::*;
 use crate::encoder::*;
 use crate::frame::*;
-use crate::lrf::IntegralImageBuffer;
+use crate::lrf::{IntegralImageBuffer, LrScratch};
 use crate::mc::MotionVector;
 use crate::me::FrameMEStats;
 use crate::me::WriteGuardMEStats;
@@ -68,6 +68,7 @@ pub struct TileStateMut<'a, T: Pixel> {
   pub me_stats: Vec<TileMEStatsMut<'a>>,
   pub coded_block_info: MiTileState,
   pub integral_buffer: IntegralImageBuffer,
+  pub(crate) lr_scratch: LrScratch<T>,
   pub inter_compound_buffers: InterCompoundBuffers,
   pub(crate) intra_tx_results: Vec<crate::rdo::IntraTxResult>,
 }
@@ -196,6 +197,7 @@ impl<'a, T: Pixel> TileStateMut<'a, T> {
       ),
       // `encode_tile` allocates these for the tile it encodes.
       integral_buffer: IntegralImageBuffer::zeroed(0),
+      lr_scratch: LrScratch::default(),
       inter_compound_buffers: InterCompoundBuffers::empty(),
       intra_tx_results: Vec::new(),
     }
