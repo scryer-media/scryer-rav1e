@@ -69,6 +69,7 @@ pub struct TileStateMut<'a, T: Pixel> {
   pub coded_block_info: MiTileState,
   pub integral_buffer: IntegralImageBuffer,
   pub inter_compound_buffers: InterCompoundBuffers,
+  pub(crate) intra_tx_results: Vec<crate::rdo::IntraTxResult>,
 }
 
 /// Contains information for a coded block that is
@@ -196,6 +197,7 @@ impl<'a, T: Pixel> TileStateMut<'a, T> {
       // `encode_tile` allocates these for the tile it encodes.
       integral_buffer: IntegralImageBuffer::zeroed(0),
       inter_compound_buffers: InterCompoundBuffers::empty(),
+      intra_tx_results: Vec::new(),
     }
   }
 

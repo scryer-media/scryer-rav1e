@@ -242,6 +242,7 @@ pub struct BlockContextCheckpoint {
 }
 
 pub struct BlockContext<'a> {
+  pub(crate) partition_already_coded: bool,
   pub cdef_coded: bool,
   pub code_deltas: bool,
   pub update_seg: bool,
@@ -258,6 +259,7 @@ pub struct BlockContext<'a> {
 impl<'a> BlockContext<'a> {
   pub fn new(blocks: &'a mut TileBlocksMut<'a>) -> Self {
     BlockContext {
+      partition_already_coded: false,
       cdef_coded: false,
       code_deltas: false,
       update_seg: false,
@@ -1309,7 +1311,7 @@ impl ContextWriter<'_> {
       );
       col_match |= found_match;
     }
-    if has_tr(bo, bsize) && bo.0.y > 0 {
+    if has_tr(bo, bsize, self.bc.blocks[bo].partition) && bo.0.y > 0 {
       let found_match = self.scan_blk_mbmi(
         bo.with_offset(target_n4_w as isize, -1),
         ref_frames,
@@ -2039,7 +2041,8 @@ impl ContextWriter<'_> {
     plane_type: usize, w: &mut W,
   ) {
     let (eob_pt, eob_extra) = Self::get_eob_pos_token(eob);
-    let eob_multi_size: usize = tx_size.area_log2() - 4;
+    // The 64x16 and 16x64 strip transforms code a 32x16 or 16x32 rectangle.
+    let eob_multi_size = av1_get_coded_tx_size(tx_size).area_log2() - 4;
     let eob_multi_ctx: usize = usize::from(tx_class != TX_CLASS_2D);
 
     match eob_multi_size {

@@ -36,6 +36,9 @@ pub struct EncoderStats {
   #[cfg(test)]
   #[serde(skip)]
   pub(crate) inferred_global_modes: u8,
+  #[cfg(test)]
+  #[serde(skip)]
+  pub(crate) partition_counts: [usize; 10],
   /// Stores count of pixels belonging to each block size in this frame
   pub block_size_counts: [usize; BlockSize::BLOCK_SIZES_ALL],
   /// Stores count of pixels belonging to skip blocks in this frame
@@ -71,6 +74,8 @@ impl Default for EncoderStats {
       interp_filter_masks: [0; 2],
       #[cfg(test)]
       inferred_global_modes: 0,
+      #[cfg(test)]
+      partition_counts: [0; 10],
       block_size_counts: [0; BlockSize::BLOCK_SIZES_ALL],
       skip_block_count: 0,
       #[cfg(test)]
@@ -98,6 +103,12 @@ impl Add<&Self> for EncoderStats {
 
 impl AddAssign<&Self> for EncoderStats {
   fn add_assign(&mut self, rhs: &EncoderStats) {
+    #[cfg(test)]
+    for (sum, count) in
+      self.partition_counts.iter_mut().zip(rhs.partition_counts)
+    {
+      *sum += count;
+    }
     for (s, v) in
       self.block_size_counts.iter_mut().zip(rhs.block_size_counts.iter())
     {

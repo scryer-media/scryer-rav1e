@@ -530,6 +530,129 @@ pub static RAV1E_PARTITION_TYPES: &[PartitionType] = &[
   PartitionType::PARTITION_SPLIT,
 ];
 
+// libaom: av1_rd_pick_partition tests NONE, SPLIT, rectangular, AB, then four-way.
+pub(crate) const ALL_PARTITIONS: [PartitionType; 10] = {
+  use PartitionType::*;
+  [
+    PARTITION_NONE,
+    PARTITION_SPLIT,
+    PARTITION_HORZ,
+    PARTITION_VERT,
+    PARTITION_HORZ_A,
+    PARTITION_HORZ_B,
+    PARTITION_VERT_A,
+    PARTITION_VERT_B,
+    PARTITION_HORZ_4,
+    PARTITION_VERT_4,
+  ]
+};
+
+impl PartitionType {
+  /// Children in bitstream order. Only SPLIT children have partition syntax.
+  /// SAH: md_scan_all_blks and svt_aom_encode_sb give the sizes and traversal order.
+  pub(crate) fn layout(
+    self, bo: TileBlockOffset, size: BlockSize,
+  ) -> arrayvec::ArrayVec<(TileBlockOffset, BlockSize), 4> {
+    use PartitionType::*;
+    let mut children = arrayvec::ArrayVec::new();
+    let half = (size.width_mi() / 2) as isize;
+    let sub = size.subsize(self).unwrap();
+    let mut push = |x, y, bs| children.push((bo.with_offset(x, y), bs));
+    match self {
+      PARTITION_NONE => push(0, 0, sub),
+      PARTITION_HORZ => {
+        push(0, 0, sub);
+        push(0, half, sub);
+      }
+      PARTITION_VERT => {
+        push(0, 0, sub);
+        push(half, 0, sub);
+      }
+      PARTITION_SPLIT => {
+        for (x, y) in [(0, 0), (half, 0), (0, half), (half, half)] {
+          push(x, y, sub);
+        }
+      }
+      PARTITION_HORZ_A | PARTITION_HORZ_B | PARTITION_VERT_A
+      | PARTITION_VERT_B => {
+        let sq = size.subsize(PARTITION_SPLIT).unwrap();
+        match self {
+          PARTITION_HORZ_A => {
+            push(0, 0, sq);
+            push(half, 0, sq);
+            push(0, half, sub);
+          }
+          PARTITION_HORZ_B => {
+            push(0, 0, sub);
+            push(0, half, sq);
+            push(half, half, sq);
+          }
+          PARTITION_VERT_A => {
+            push(0, 0, sq);
+            push(0, half, sq);
+            push(half, 0, sub);
+          }
+          PARTITION_VERT_B => {
+            push(0, 0, sub);
+            push(half, 0, sq);
+            push(half, half, sq);
+          }
+          _ => unreachable!(),
+        }
+      }
+      PARTITION_HORZ_4 => {
+        for i in 0..4 {
+          push(0, i * (half / 2), sub);
+        }
+      }
+      PARTITION_VERT_4 => {
+        for i in 0..4 {
+          push(i * (half / 2), 0, sub);
+        }
+      }
+      PARTITION_INVALID => unreachable!(),
+    }
+    children
+  }
+
+  pub(crate) fn legal(
+    self, size: BlockSize, bo: TileBlockOffset, cols: usize, rows: usize,
+    sampling: crate::color::ChromaSampling,
+  ) -> bool {
+    use PartitionType::*;
+    // libaom: decode_partition checks visibility and subsampled block geometry.
+    if bo.0.x >= cols
+      || bo.0.y >= rows
+      || !size.is_sqr()
+      || self == PARTITION_INVALID
+    {
+      return false;
+    }
+    if size == BLOCK_4X4 {
+      return self == PARTITION_NONE;
+    }
+    let half = size.width_mi() / 2;
+    let has_cols = bo.0.x + half < cols;
+    let has_rows = bo.0.y + half < rows;
+    let allowed = match self {
+      PARTITION_SPLIT => true,
+      PARTITION_NONE => has_cols && has_rows,
+      PARTITION_HORZ => has_cols,
+      PARTITION_VERT => has_rows,
+      // libaom: partition_gather_horz_alike retains A/B symbols at 128x128.
+      // subsize rejects the four-strip shapes at that size.
+      _ => has_rows && has_cols && size >= BLOCK_16X16,
+    };
+    allowed
+      && size.subsize(self).is_ok()
+      && self.layout(bo, size).iter().all(|(_, child)| {
+        sampling
+          .get_decimation()
+          .map_or(true, |(x, y)| child.subsampled_size(x, y).is_ok())
+      })
+  }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd)]
 pub enum GlobalMVMode {
   IDENTITY = 0,    // identity transformation, 0-parameter
@@ -791,6 +914,7 @@ pub fn get_intra_edges<'a, T: Pixel>(
 
       let num_avail = if y != 0
         && has_top_right(
+          dst.vertical_partition_order,
           scaled_partition_size,
           partition_bo,
           have_top,
@@ -836,6 +960,7 @@ pub fn get_intra_edges<'a, T: Pixel>(
 
       let num_avail = if x != 0
         && has_bottom_left(
+          dst.vertical_partition_order,
           scaled_partition_size,
           partition_bo,
           bottom_available,
@@ -897,7 +1022,9 @@ pub fn get_intra_edges<'a, T: Pixel>(
   IntraEdge::new(edge_buf, init_left, init_above)
 }
 
-pub fn has_tr(bo: TileBlockOffset, bsize: BlockSize) -> bool {
+pub fn has_tr(
+  bo: TileBlockOffset, bsize: BlockSize, partition: PartitionType,
+) -> bool {
   let sb_mi_size = BLOCK_64X64.width_mi(); /* Assume 64x64 for now */
   let mask_row = bo.0.y & LOCAL_BLOCK_MASK;
   let mask_col = bo.0.x & LOCAL_BLOCK_MASK;
@@ -928,28 +1055,24 @@ pub fn has_tr(bo: TileBlockOffset, bsize: BlockSize) -> bool {
 
   /* The left hand of two vertical rectangles always has a top right (as the
    * block above will have been decoded) */
-  if (target_n4_w < target_n4_h) && (bo.0.x & target_n4_w) == 0 {
+  if target_n4_w < target_n4_h
+    && (mask_col % target_n4_h) + target_n4_w < target_n4_h
+  {
     has_tr = true;
   }
 
   /* The bottom of two horizontal rectangles never has a top right (as the block
    * to the right won't have been decoded) */
-  if (target_n4_w > target_n4_h) && (bo.0.y & target_n4_h) != 0 {
+  if target_n4_w > target_n4_h && mask_row % target_n4_w != 0 {
     has_tr = false;
   }
 
-  /* The bottom left square of a Vertical A (in the old format) does
-   * not have a top right as it is decoded before the right hand
-   * rectangle of the partition */
-  /*
-    if blk.partition == PartitionType::PARTITION_VERT_A {
-      if blk.n4_w == blk.n4_h {
-        if (mask_row & bs) != 0 {
-          has_tr = false;
-        }
-      }
-    }
-  */
+  if partition == PartitionType::PARTITION_VERT_A
+    && bsize.is_sqr()
+    && mask_row & bs != 0
+  {
+    has_tr = false;
+  }
 
   has_tr
 }
@@ -1014,8 +1137,108 @@ pub fn has_bl(bo: TileBlockOffset, bsize: BlockSize) -> bool {
 
 #[cfg(test)]
 mod tests {
+  use super::{PartitionType, ALL_PARTITIONS};
+  use crate::color::ChromaSampling::*;
+  use crate::context::{has_chroma, BlockOffset, TileBlockOffset};
   use crate::partition::BlockSize::*;
   use crate::partition::{BlockSize, InvalidBlockSize};
+
+  #[test]
+  fn partition_legality_sizes_edges_and_chroma() {
+    let origin = TileBlockOffset(BlockOffset { x: 16, y: 32 });
+    for n in [4, 8, 16, 32, 64, 128] {
+      let size = BlockSize::from_width_and_height(n, n);
+      let half = n / 8;
+      for sampling in [Cs400, Cs420, Cs422, Cs444] {
+        let ordinary = if sampling == Cs422 { 0b1011 } else { 0b1111 };
+        let interior = match n {
+          4 => 1,
+          8 => ordinary,
+          128 if sampling == Cs422 => 0b0011_1011,
+          128 => 0xff,
+          _ if sampling == Cs422 => 315,
+          _ => 1023,
+        };
+        for (cols, rows, want) in [
+          (half + 1, half + 1, interior),
+          (half, half + 1, if sampling == Cs422 { 8 } else { 12 }),
+          (half + 1, half, 10),
+          (half, half, 8),
+          (0, 0, 0),
+        ] {
+          let mut got = 0;
+          for shape in ALL_PARTITIONS {
+            if shape.legal(
+              size,
+              origin,
+              origin.0.x + cols,
+              origin.0.y + rows,
+              sampling,
+            ) {
+              got |= 1 << shape as usize;
+            }
+          }
+          assert_eq!(
+            got,
+            if rows == 0 || cols == 0 { 0 } else { want },
+            "{size} {sampling:?} {cols} {rows}"
+          );
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn partition_layout_order_and_chroma_ownership() {
+    use PartitionType::*;
+    let origin = TileBlockOffset(BlockOffset { x: 0, y: 0 });
+    for (shape, grid) in [
+      (PARTITION_NONE, "0000000000000000"),
+      (PARTITION_HORZ, "0000000011111111"),
+      (PARTITION_VERT, "0011001100110011"),
+      (PARTITION_SPLIT, "0011001122332233"),
+      (PARTITION_HORZ_A, "0011001122222222"),
+      (PARTITION_HORZ_B, "0000000011221122"),
+      (PARTITION_VERT_A, "0022002211221122"),
+      (PARTITION_VERT_B, "0011001100220022"),
+      (PARTITION_HORZ_4, "0000111122223333"),
+      (PARTITION_VERT_4, "0123012301230123"),
+    ] {
+      let layout = shape.layout(origin, BLOCK_16X16);
+      let mut cells = [b'-'; 16];
+      for (index, (bo, size)) in layout.iter().enumerate() {
+        for y in bo.0.y..bo.0.y + size.height_mi() {
+          for x in bo.0.x..bo.0.x + size.width_mi() {
+            assert_eq!(cells[y * 4 + x], b'-');
+            cells[y * 4 + x] = b'0' + index as u8;
+          }
+        }
+      }
+      assert_eq!(&cells, grid.as_bytes(), "{shape:?}");
+      for sampling in [Cs420, Cs422, Cs444] {
+        if !shape.legal(BLOCK_16X16, origin, 4, 4, sampling) {
+          continue;
+        }
+        let (dx, dy) = sampling.get_decimation().unwrap();
+        let width = 16 >> dx;
+        let mut coverage = vec![0; width * (16 >> dy)];
+        for &(bo, bs) in &layout {
+          if !has_chroma(bo, bs, dx, dy, sampling) {
+            continue;
+          }
+          let uv = bs.subsampled_size(dx, dy).unwrap();
+          let x = (bo.0.x >> dx) * 4;
+          let y = (bo.0.y >> dy) * 4;
+          for row in y..y + uv.height() {
+            for col in x..x + uv.width() {
+              coverage[row * width + col] += 1;
+            }
+          }
+        }
+        assert!(coverage.iter().all(|&n| n == 1), "{shape:?} {sampling:?}");
+      }
+    }
+  }
 
   #[test]
   fn from_wh_matches_naive() {

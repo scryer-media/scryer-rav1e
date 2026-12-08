@@ -49,6 +49,8 @@ use crate::transform::*;
 use crate::util::*;
 use crate::wasm_bindgen::*;
 
+mod partition_search;
+
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CDEFSearchMethod {
@@ -2026,7 +2028,9 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
   }
 
   if !is_inter {
-    if luma_mode.is_directional() && bsize >= BlockSize::BLOCK_8X8 {
+    // AV1 includes four-by-sixteen and sixteen-by-four in this size group.
+    let at_least_64_samples = bsize.area() >= 64;
+    if luma_mode.is_directional() && at_least_64_samples {
       cw.write_angle_delta(w, angle_delta.y, luma_mode);
     }
     if has_chroma(tile_bo, bsize, xdec, ydec, fi.sequence.chroma_sampling) {
@@ -2035,13 +2039,13 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
         assert!(bsize.cfl_allowed());
         cw.write_cfl_alphas(w, cfl);
       }
-      if chroma_mode.is_directional() && bsize >= BlockSize::BLOCK_8X8 {
+      if chroma_mode.is_directional() && at_least_64_samples {
         cw.write_angle_delta(w, angle_delta.uv, chroma_mode);
       }
     }
 
     if fi.allow_screen_content_tools > 0
-      && bsize >= BlockSize::BLOCK_8X8
+      && at_least_64_samples
       && bsize.width() <= 64
       && bsize.height() <= 64
     {
@@ -2265,16 +2269,10 @@ pub fn write_tx_blocks<T: Pixel, W: Writer>(
 
   let uv_tx_size = bsize.largest_chroma_tx_size(xdec, ydec);
 
-  let mut bw_uv = (bw * tx_size.width_mi()) >> xdec;
-  let mut bh_uv = (bh * tx_size.height_mi()) >> ydec;
-
-  if bw_uv == 0 || bh_uv == 0 {
-    bw_uv = 1;
-    bh_uv = 1;
-  }
-
-  bw_uv /= uv_tx_size.width_mi();
-  bh_uv /= uv_tx_size.height_mi();
+  let bw_uv =
+    ((bw * tx_size.width_mi()) >> xdec).max(1) / uv_tx_size.width_mi();
+  let bh_uv =
+    ((bh * tx_size.height_mi()) >> ydec).max(1) / uv_tx_size.height_mi();
 
   let ac_data = if chroma_mode.is_cfl() {
     luma_ac(&mut ac.data, ts, tile_bo, bsize, tx_size, fi)
@@ -2432,16 +2430,9 @@ pub fn write_tx_tree<T: Pixel, W: Writer>(
   debug_assert!(max_tx_size.block_size() <= BlockSize::BLOCK_64X64);
   let uv_tx_size = bsize.largest_chroma_tx_size(xdec, ydec);
 
-  let mut bw_uv = max_tx_size.width_mi() >> xdec;
-  let mut bh_uv = max_tx_size.height_mi() >> ydec;
-
-  if bw_uv == 0 || bh_uv == 0 {
-    bw_uv = 1;
-    bh_uv = 1;
-  }
-
-  bw_uv /= uv_tx_size.width_mi();
-  bh_uv /= uv_tx_size.height_mi();
+  let bw_uv = (max_tx_size.width_mi() >> xdec).max(1) / uv_tx_size.width_mi();
+  let bh_uv =
+    (max_tx_size.height_mi() >> ydec).max(1) / uv_tx_size.height_mi();
 
   let uv_tx_type = if partition_has_coeff {
     tx_type.uv_inter(uv_tx_size)
@@ -2587,6 +2578,20 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
   bsize: BlockSize, tile_bo: TileBlockOffset, ref_rd_cost: f64,
   inter_cfg: &InterConfig, enc_stats: &mut EncoderStats,
 ) -> PartitionGroupParameters {
+  if fi.config.ext_partitions {
+    return partition_search::encode(
+      fi,
+      ts,
+      cw,
+      w_pre_cdef,
+      w_post_cdef,
+      bsize,
+      tile_bo,
+      inter_cfg,
+      enc_stats,
+      true,
+    );
+  }
   let rdo_type = RDOType::PixelDistRealRate;
   let mut rd_cost = f64::MAX;
   let mut best_rd = f64::MAX;
@@ -2874,6 +2879,21 @@ fn encode_partition_topdown<T: Pixel, W: Writer>(
   block_output: &Option<PartitionGroupParameters>, inter_cfg: &InterConfig,
   enc_stats: &mut EncoderStats,
 ) {
+  if fi.config.ext_partitions {
+    partition_search::encode(
+      fi,
+      ts,
+      cw,
+      w_pre_cdef,
+      w_post_cdef,
+      bsize,
+      tile_bo,
+      inter_cfg,
+      enc_stats,
+      false,
+    );
+    return;
+  }
   if tile_bo.0.x >= ts.mi_width || tile_bo.0.y >= ts.mi_height {
     return;
   }

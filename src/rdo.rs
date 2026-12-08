@@ -272,7 +272,7 @@ pub const fn clip_visible_bsize(
 }
 
 // Compute the pixel-domain distortion for an encode
-fn compute_distortion<T: Pixel>(
+pub(crate) fn compute_distortion<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, bsize: BlockSize,
   is_chroma_block: bool, tile_bo: TileBlockOffset, luma_only: bool,
 ) -> ScaledDistortion {
@@ -585,6 +585,7 @@ pub struct RawDistortion(u64);
 pub struct Distortion(pub u64);
 
 #[repr(transparent)]
+#[derive(Copy, Clone)]
 pub struct ScaledDistortion(u64);
 
 impl DistortionScale {
@@ -1948,6 +1949,22 @@ pub fn rdo_cfl_alpha<T: Pixel>(
   }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct IntraTxSearch {
+  mode: PredictionMode,
+  size: TxSize,
+  segment: u8,
+  set: usize,
+  types: &'static [TxType],
+  bound: f64,
+}
+
+#[derive(Debug)]
+pub(crate) struct IntraTxResult {
+  search: IntraTxSearch,
+  result: (TxType, f64),
+}
+
 /// RDO-based transform type decision
 /// If `cw_checkpoint` is `None`, a checkpoint for cw's (`ContextWriter`) current
 /// state is created and stored for later use.
@@ -1979,6 +1996,35 @@ pub fn rdo_tx_type_decision<T: Pixel>(
     // Prevents creating multiple checkpoints for own version of cw
     *cw_checkpoint =
       Some(cw.checkpoint(&tile_bo, fi.sequence.chroma_sampling));
+  }
+
+  // libaom: find_mb_rd_info reuses a transform search at the same RD bound.
+  // Here one leaf owns the records: geometry, external predictors and
+  // initial entropy contexts are fixed. This luma search always uses angle
+  // zero, even when a later mode trial changes the luma or chroma angle.
+  let search = if !is_inter && cw.bc.partition_already_coded {
+    let types: Option<&'static [TxType]> = match tx_types {
+      [TxType::DCT_DCT] => Some(&[TxType::DCT_DCT]),
+      types if types == RAV1E_TX_TYPES => Some(RAV1E_TX_TYPES),
+      _ => None,
+    };
+    types.map(|types| IntraTxSearch {
+      mode,
+      size: tx_size,
+      segment: cw.bc.blocks[tile_bo].segmentation_idx,
+      set: tx_set as usize,
+      types,
+      bound: cur_best_rd,
+    })
+  } else {
+    None
+  };
+  if let Some(search) = search {
+    if let Some(entry) =
+      ts.intra_tx_results.iter().find(|entry| entry.search == search)
+    {
+      return entry.result;
+    }
   }
 
   let rdo_type = if fi.use_tx_domain_distortion {
@@ -2079,6 +2125,10 @@ pub fn rdo_tx_type_decision<T: Pixel>(
 
   assert!(best_rd >= 0_f64);
 
+  if let Some(search) = search {
+    ts.intra_tx_results
+      .push(IntraTxResult { search, result: (best_type, best_rd) });
+  }
   (best_type, best_rd)
 }
 

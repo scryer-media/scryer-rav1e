@@ -257,6 +257,9 @@ impl Arbitrary<'_> for ArbitraryEncoder {
       content_light: arbitrary_content_light(u)?,
       level_idx: Some(31),
       enable_timing_info: Arbitrary::arbitrary(u)?,
+      ext_partitions: Arbitrary::arbitrary(u)?,
+      #[cfg(test)]
+      forced_partition: None,
       switch_frame_interval: u.int_in_range(0..=3)?,
       tune: *u.choose(&[Tune::Psnr, Tune::Psychovisual])?,
       film_grain_params: None,

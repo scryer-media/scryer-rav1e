@@ -51,9 +51,10 @@ impl<T: Pixel> TestDecoder<T> for AomDecoder<T> {
     }
   }
 
-  fn decode_packet(
+  fn decode_with_score(
     &mut self, packet: &[u8], rec_fifo: &mut VecDeque<Frame<T>>, w: usize,
     h: usize, chroma_sampling: ChromaSampling, bit_depth: usize, verify: bool,
+    mut score: Option<&mut LumaScore<T>>,
   ) -> DecodeResult {
     let mut corrupted_count = 0;
     unsafe {
@@ -88,7 +89,7 @@ impl<T: Pixel> TestDecoder<T> for AomDecoder<T> {
           if img.is_null() {
             break;
           }
-          let mut corrupted = 0;
+          let mut corrupted = 0i32;
           let ret = aom_codec_control(
             &mut self.dec,
             aom_dec_control_id::AOMD_GET_FRAME_CORRUPTED as i32,
@@ -101,11 +102,19 @@ impl<T: Pixel> TestDecoder<T> for AomDecoder<T> {
               CStr::from_ptr(detail).to_string_lossy()
             );
           }
-          corrupted_count += corrupted;
+          corrupted_count += usize::from(corrupted != 0);
 
           if verify {
             let rec = rec_fifo.pop_front().unwrap();
-            compare_img(img, &rec, bit_depth, w, h, chroma_sampling);
+            compare_img(
+              img,
+              &rec,
+              bit_depth,
+              w,
+              h,
+              chroma_sampling,
+              score.as_deref_mut(),
+            );
           }
         }
       }
@@ -127,6 +136,7 @@ impl<T: Pixel> Drop for AomDecoder<T> {
 fn compare_img<T: Pixel>(
   img: *const aom_image_t, frame: &Frame<T>, bit_depth: usize, width: usize,
   height: usize, chroma_sampling: ChromaSampling,
+  mut score: Option<&mut LumaScore<T>>,
 ) {
   let img = unsafe { *img };
   let img_iter = img.planes.iter().zip(img.stride.iter());
@@ -153,6 +163,11 @@ fn compare_img<T: Pixel>(
         frame_plane.data_origin().iter().map(|&v| u16::cast_from(v)).collect();
 
       compare_plane::<u16>(&rec[..], rec_stride, dec, dec_stride, w, h, pli);
+      if pli == 0 {
+        if let Some(score) = &mut score {
+          score.add(dec, dec_stride, w, h);
+        }
+      }
     } else {
       let dec_stride = *img_plane.1 as usize;
 
@@ -167,6 +182,11 @@ fn compare_img<T: Pixel>(
         frame_plane.data_origin().iter().map(|&v| u8::cast_from(v)).collect();
 
       compare_plane::<u8>(&rec[..], rec_stride, dec, dec_stride, w, h, pli);
+      if pli == 0 {
+        if let Some(score) = &mut score {
+          score.add(dec, dec_stride, w, h);
+        }
+      }
     }
   }
 }
