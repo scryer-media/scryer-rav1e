@@ -70,6 +70,7 @@ pub struct TileStateMut<'a, T: Pixel> {
   pub integral_buffer: IntegralImageBuffer,
   pub inter_compound_buffers: InterCompoundBuffers,
   pub(crate) intra_tx_results: Vec<crate::rdo::IntraTxResult>,
+  pub(crate) inter_mode_rd_models: crate::rdo::InterModeRdModels,
 }
 
 /// Contains information for a coded block that is
@@ -198,6 +199,7 @@ impl<'a, T: Pixel> TileStateMut<'a, T> {
       integral_buffer: IntegralImageBuffer::zeroed(0),
       inter_compound_buffers: InterCompoundBuffers::empty(),
       intra_tx_results: Vec::new(),
+      inter_mode_rd_models: Default::default(),
     }
   }
 

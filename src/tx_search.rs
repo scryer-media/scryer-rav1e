@@ -18,7 +18,8 @@ use std::mem::MaybeUninit;
 
 use crate::context::*;
 use crate::ec::{Writer, WriterCounter};
-use crate::encoder::{encode_tx_block, get_qidx, motion_compensate};
+use crate::encoder::{encode_tx_block, encode_tx_block_from};
+use crate::encoder::{get_qidx, motion_compensate};
 use crate::encoder::{pixel_diff, FrameInvariants};
 use crate::mc::{FilterMode, MotionVector};
 use crate::partition::*;
@@ -211,14 +212,16 @@ impl Controls {
 /// Search the transform size and per-block transform types of one block.
 ///
 /// Called only for blocks that are not skipped. Leaves the context writer
-/// rolled back to its state on entry.
+/// rolled back to its state on entry. Returns `None` when every depth costs
+/// more than `budget`, the luma RD cost the block may spend.
 // SAH: perform_tx_partitioning
+// libaom: av1_txfm_search, rd_thresh for the luma search
 pub fn search<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, bsize: BlockSize, tile_bo: TileBlockOffset,
   mode: PredictionMode, ref_frames: [RefType; 2], mvs: [MotionVector; 2],
-  filters: [FilterMode; 2],
-) -> (TxSize, TxTypes) {
+  filters: [FilterMode; 2], budget: f64,
+) -> Option<(TxSize, TxTypes)> {
   let is_inter = !mode.is_intra();
   let controls = Controls::new(fi);
   let end_depth = controls.end_depth(fi, ts, bsize, tile_bo, is_inter);
@@ -272,7 +275,7 @@ pub fn search<T: Pixel>(
       tx_size,
       depth,
       end_depth > 0,
-      best.2,
+      best.2.min(budget),
     );
     cw.rollback(&checkpoint);
     if let Some((types, rd, coded)) = result {
@@ -283,7 +286,7 @@ pub fn search<T: Pixel>(
     }
   }
 
-  (best.0, best.1)
+  (best.2 < f64::MAX).then_some((best.0, best.1))
 }
 
 /// Code one depth with the best type per transform block.
@@ -458,6 +461,18 @@ fn search_txb<T: Pixel, W: Writer>(
     controls.satd_th_intra
   };
 
+  // SAH: tx_type_search, the residual is the same for every type and each
+  // type's transform serves both the satd estimate and the coding.
+  let mut residual = Aligned::<[MaybeUninit<i16>; 64 * 64]>::uninit_array();
+  let residual = txb_residual(fi, ts, txb.tx_bo, tx_size, area, &mut residual);
+  let mut current =
+    Aligned::<[MaybeUninit<T::Coeff>; 64 * 64]>::uninit_array();
+  let mut kept = Aligned::<[MaybeUninit<T::Coeff>; 64 * 64]>::uninit_array();
+  let kept = init_slice_repeat_mut(
+    &mut kept.data[..tx_size.area()],
+    T::Coeff::cast_from(0),
+  );
+
   let txb_checkpoint = cw.checkpoint(&txb.tx_bo, fi.sequence.chroma_sampling);
   let mut best_type = TxType::DCT_DCT;
   let mut best_rd = f64::MAX;
@@ -490,10 +505,22 @@ fn search_txb<T: Pixel, W: Writer>(
       }
     }
 
-    restore(ts);
+    let coeffs = &mut current.data[..tx_size.area()];
+    forward_transform(
+      residual,
+      coeffs,
+      tx_size.width(),
+      tx_size,
+      tx_type,
+      fi.sequence.bit_depth,
+      fi.cpu_feature_level,
+    );
+    // SAFETY: forward_transform initialized coeffs.
+    let coeffs = unsafe { slice_assume_init_mut(coeffs) };
     if satd_th != 0 {
       // SAH: tx_type_search, satd_early_exit_th
-      let satd = transform_satd(fi, ts, txb.tx_bo, tx_size, tx_type, area);
+      let satd: u64 =
+        coeffs.iter().map(|&c| i32::cast_from(c).unsigned_abs() as u64).sum();
       if satd < best_satd {
         best_satd = satd;
       } else if (satd - best_satd) * 100 > best_satd * u64::from(satd_th) {
@@ -501,9 +528,10 @@ fn search_txb<T: Pixel, W: Writer>(
       }
     }
 
+    restore(ts);
     let mut wc = WriterCounter::new();
     let start = wc.tell_frac();
-    let (has_coeff, tx_dist) = encode_tx_block(
+    let (has_coeff, tx_dist) = encode_tx_block_from(
       fi,
       ts,
       cw,
@@ -524,6 +552,7 @@ fn search_txb<T: Pixel, W: Writer>(
       IntraParam::AngleDelta(0),
       rdo_type,
       true,
+      Some(coeffs),
     );
     let rate = wc.tell_frac() - start;
     cw.rollback(&txb_checkpoint);
@@ -536,6 +565,7 @@ fn search_txb<T: Pixel, W: Writer>(
     if rd < best_rd {
       best_rd = rd;
       best_type = tx_type;
+      kept.copy_from_slice(coeffs);
       if tx_type == TxType::DCT_DCT {
         dct_rd = rd;
       }
@@ -543,7 +573,7 @@ fn search_txb<T: Pixel, W: Writer>(
   }
 
   restore(ts);
-  let (has_coeff, tx_dist) = encode_tx_block(
+  let (has_coeff, tx_dist) = encode_tx_block_from(
     fi,
     ts,
     cw,
@@ -564,6 +594,7 @@ fn search_txb<T: Pixel, W: Writer>(
     IntraParam::AngleDelta(0),
     rdo_type,
     true,
+    Some(kept),
   );
   let dist = txb_distortion(fi, ts, txb.tx_bo, tx_size, tx_dist);
   (best_type, has_coeff, dist)
@@ -588,13 +619,13 @@ fn txb_distortion<T: Pixel>(
   }
 }
 
-/// Sum of absolute transform coefficients of the residual against the
-/// prediction now in the reconstruction.
-// SAH: svt_aom_satd
-fn transform_satd<T: Pixel>(
+/// Luma residual of one transform block against the prediction now in the
+/// reconstruction, as `encode_tx_block` forms it.
+fn txb_residual<'a, T: Pixel>(
   fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, tx_bo: TileBlockOffset,
-  tx_size: TxSize, tx_type: TxType, area: Area,
-) -> u64 {
+  tx_size: TxSize, area: Area,
+  buf: &'a mut Aligned<[MaybeUninit<i16>; 64 * 64]>,
+) -> &'a [i16] {
   let frame_bo = ts.to_frame_block_offset(tx_bo);
   let (visible_w, visible_h) = crate::rdo::clip_visible_bsize(
     fi.width,
@@ -603,9 +634,7 @@ fn transform_satd<T: Pixel>(
     frame_bo.0.x << MI_SIZE_LOG2,
     frame_bo.0.y << MI_SIZE_LOG2,
   );
-  let mut residual = Aligned::<[MaybeUninit<i16>; 64 * 64]>::uninit_array();
-  let mut coeffs = Aligned::<[MaybeUninit<T::Coeff>; 64 * 64]>::uninit_array();
-  let residual = &mut residual.data[..tx_size.area()];
+  let residual = &mut buf.data[..tx_size.area()];
   if visible_w != 0 && visible_h != 0 {
     pixel_diff(
       residual,
@@ -616,18 +645,5 @@ fn transform_satd<T: Pixel>(
     residual.fill(MaybeUninit::new(0));
   }
   // SAFETY: pixel_diff or fill initialized every value.
-  let residual = unsafe { slice_assume_init_mut(residual) };
-  let coeffs = &mut coeffs.data[..tx_size.area()];
-  forward_transform(
-    residual,
-    coeffs,
-    tx_size.width(),
-    tx_size,
-    tx_type,
-    fi.sequence.bit_depth,
-    fi.cpu_feature_level,
-  );
-  // SAFETY: forward_transform initialized coeffs.
-  let coeffs = unsafe { slice_assume_init_mut(coeffs) };
-  coeffs.iter().map(|&c| i32::cast_from(c).unsigned_abs() as u64).sum()
+  unsafe { slice_assume_init_mut(residual) }
 }

@@ -1860,6 +1860,43 @@ fn qm_tx_distortion<T: Coefficient>(
 /// - If the block size is invalid for subsampling
 /// - If a tx type other than DCT is used for 64x64 blocks
 pub fn encode_tx_block<T: Pixel, W: Writer>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
+  cw: &mut ContextWriter, w: &mut W, p: usize,
+  tile_partition_bo: TileBlockOffset, bx: usize, by: usize,
+  tx_bo: TileBlockOffset, mode: PredictionMode, tx_size: TxSize,
+  tx_type: TxType, bsize: BlockSize, po: PlaneOffset, skip: bool, qidx: u8,
+  ac: &[i16], pred_intra_param: IntraParam, rdo_type: RDOType,
+  need_recon_pixel: bool,
+) -> (bool, ScaledDistortion) {
+  encode_tx_block_from(
+    fi,
+    ts,
+    cw,
+    w,
+    p,
+    tile_partition_bo,
+    bx,
+    by,
+    tx_bo,
+    mode,
+    tx_size,
+    tx_type,
+    bsize,
+    po,
+    skip,
+    qidx,
+    ac,
+    pred_intra_param,
+    rdo_type,
+    need_recon_pixel,
+    None,
+  )
+}
+
+/// `encode_tx_block` with the forward transform of the residual against the
+/// prediction already in the reconstruction, when `transformed` is given.
+// SAH: tx_type_search quantizes the transform kept from the satd estimate.
+pub fn encode_tx_block_from<T: Pixel, W: Writer>(
   fi: &FrameInvariants<T>,
   ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter,
@@ -1887,6 +1924,7 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
   pred_intra_param: IntraParam,
   rdo_type: RDOType,
   need_recon_pixel: bool,
+  transformed: Option<&[T::Coeff]>,
 ) -> (bool, ScaledDistortion) {
   let PlaneConfig { xdec, ydec, .. } = ts.input.planes[p].cfg;
   let tile_rect = ts.tile_rect().decimated(xdec, ydec);
@@ -1992,27 +2030,34 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
     (frame_bo.0.y << MI_SIZE_LOG2) >> ydec,
   );
 
-  if visible_tx_w != 0 && visible_tx_h != 0 {
-    pixel_diff(
-      residual,
-      &ts.input_tile.planes[p].subregion(area),
-      &rec.subregion(area),
-    );
+  if let Some(transformed) = transformed {
+    debug_assert_eq!(transformed.len(), coeffs.len());
+    for (c, &t) in coeffs.iter_mut().zip(transformed) {
+      c.write(t);
+    }
   } else {
-    residual.fill(MaybeUninit::new(0));
-  }
-  // SAFETY: `diff()` inits `tx_size.area()` elements when it matches size of `subregion(area)`
-  let residual = unsafe { slice_assume_init_mut(residual) };
+    if visible_tx_w != 0 && visible_tx_h != 0 {
+      pixel_diff(
+        residual,
+        &ts.input_tile.planes[p].subregion(area),
+        &rec.subregion(area),
+      );
+    } else {
+      residual.fill(MaybeUninit::new(0));
+    }
+    // SAFETY: `diff()` inits `tx_size.area()` elements when it matches size of `subregion(area)`
+    let residual = unsafe { slice_assume_init_mut(residual) };
 
-  forward_transform(
-    residual,
-    coeffs,
-    tx_size.width(),
-    tx_size,
-    tx_type,
-    fi.sequence.bit_depth,
-    fi.cpu_feature_level,
-  );
+    forward_transform(
+      residual,
+      coeffs,
+      tx_size.width(),
+      tx_size,
+      tx_type,
+      fi.sequence.bit_depth,
+      fi.cpu_feature_level,
+    );
+  }
   // SAFETY: forward_transform initialized coeffs
   let coeffs = unsafe { slice_assume_init_mut(coeffs) };
 
@@ -4567,6 +4612,8 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
     ts.integral_buffer = IntegralImageBuffer::zeroed(SOLVE_IMAGE_SIZE);
   }
   ts.inter_compound_buffers = InterCompoundBuffers::default();
+  // libaom: av1_inter_mode_data_init
+  ts.inter_mode_rd_models = Default::default();
   let mut enc_stats = EncoderStats::default();
   let planes =
     if fi.sequence.chroma_sampling == ChromaSampling::Cs400 { 1 } else { 3 };
@@ -4634,6 +4681,14 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
           inter_cfg,
           &mut enc_stats,
         );
+      }
+      // libaom: encode_sb_row, av1_inter_mode_data_fit after each
+      // superblock, only when the frame is a single tile
+      if fi.config.tx_search
+        && fi.sequence.tiling.cols == 1
+        && fi.sequence.tiling.rows == 1
+      {
+        ts.inter_mode_rd_models.fit();
       }
 
       {
