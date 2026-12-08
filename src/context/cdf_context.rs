@@ -39,6 +39,7 @@ pub struct CDFContext {
     [[[u16; 2]; PALETTE_Y_MODE_CONTEXTS]; PALETTE_BSIZE_CTXS],
   pub refmv_cdf: [[u16; 2]; REFMV_MODE_CONTEXTS],
   pub single_ref_cdfs: [[[u16; 2]; SINGLE_REFS - 1]; REF_CONTEXTS],
+  pub skip_mode_cdfs: [[u16; 2]; SKIP_MODE_CONTEXTS],
   pub skip_cdfs: [[u16; 2]; SKIP_CONTEXTS],
   pub txb_skip_cdf: [[[u16; 2]; TXB_SKIP_CONTEXTS]; TxSize::TX_SIZES],
   pub txfm_partition_cdf: [[u16; 2]; TXFM_PARTITION_CONTEXTS],
@@ -131,6 +132,7 @@ impl CDFContext {
       tx_size_8x8_cdf: default_tx_size_8x8_cdf,
       tx_size_cdf: default_tx_size_cdf,
       txfm_partition_cdf: default_txfm_partition_cdf,
+      skip_mode_cdfs: default_skip_mode_cdfs,
       skip_cdfs: default_skip_cdfs,
       intra_inter_cdfs: default_intra_inter_cdf,
       angle_delta_cdf: default_angle_delta_cdf,
@@ -228,6 +230,7 @@ impl CDFContext {
 
     reset_2d!(self.txfm_partition_cdf);
 
+    reset_2d!(self.skip_mode_cdfs);
     reset_2d!(self.skip_cdfs);
     reset_2d!(self.intra_inter_cdfs);
     reset_2d!(self.angle_delta_cdf);

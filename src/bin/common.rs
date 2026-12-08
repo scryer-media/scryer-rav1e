@@ -169,6 +169,9 @@ pub struct CliOptions {
   /// Has a significant speed-to-quality trade-off
   #[clap(long, help_heading = "ENCODE SETTINGS")]
   pub low_latency: bool,
+  /// Enable temporal motion-vector projection and block skip mode.
+  #[clap(long, help_heading = "ENCODE SETTINGS")]
+  pub temporal_mv: bool,
   /// Disables scene detection entirely.
   /// Has a significant speed-to-quality trade-off in full encodes.
   /// Useful for chunked encoding.
@@ -720,6 +723,7 @@ fn parse_config(matches: &CliOptions) -> Result<EncoderConfig, CliError> {
   }
 
   cfg.low_latency = matches.low_latency;
+  cfg.temporal_mv = matches.temporal_mv;
   // Disables scene_detection
   if matches.no_scene_detection {
     cfg.speed_settings.scene_detection_mode = SceneDetectionSpeed::None;

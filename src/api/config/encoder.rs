@@ -81,6 +81,9 @@ pub struct EncoderConfig {
   ///
   /// In this mode the frame reordering is disabled.
   pub low_latency: bool,
+  /// Enable temporal motion-vector projection and block skip mode.
+  #[serde(default)]
+  pub temporal_mv: bool,
   /// The base quantizer to use.
   pub quantizer: usize,
   /// Search frame-level CDEF strengths and damping on the deblocked picture.
@@ -169,6 +172,7 @@ impl EncoderConfig {
       min_quantizer: 0,
       reservoir_frame_delay: None,
       low_latency: false,
+      temporal_mv: false,
       quantizer: 100,
       cdef_search: false,
       switchable_filters: false,

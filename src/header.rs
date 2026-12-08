@@ -774,16 +774,21 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
 
     self.write_bit(fi.tx_mode_select)?; // tx mode
 
-    let mut reference_select = false;
     if !fi.intra_only {
-      reference_select = fi.reference_mode != ReferenceMode::SINGLE;
-      self.write_bit(reference_select)?;
+      self.write_bit(fi.reference_mode != ReferenceMode::SINGLE)?;
     }
 
-    let skip_mode_allowed =
-      fi.sequence.get_skip_mode_allowed(fi, inter_cfg, reference_select);
+    let skip_mode_allowed = if fi.sequence.enable_ref_frame_mvs {
+      fi.skip_mode_refs.is_some()
+    } else {
+      crate::temporal_mv::skip_refs_for_frame(
+        fi,
+        inter_cfg.allowed_ref_frames(),
+      )
+      .is_some()
+    };
     if skip_mode_allowed {
-      self.write_bit(false)?; // skip_mode_present
+      self.write_bit(fi.skip_mode_refs.is_some())?;
     }
 
     if fi.intra_only || fi.error_resilient || !fi.sequence.enable_warped_motion

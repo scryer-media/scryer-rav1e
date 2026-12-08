@@ -40,6 +40,9 @@ pub struct EncoderStats {
   pub block_size_counts: [usize; BlockSize::BLOCK_SIZES_ALL],
   /// Stores count of pixels belonging to skip blocks in this frame
   pub skip_block_count: usize,
+  #[cfg(test)]
+  #[serde(skip)]
+  pub(crate) temporal_counts: [usize; 3],
   /// Stores count of pixels belonging to each transform type in this frame
   pub tx_type_counts: [usize; TX_TYPES],
   /// Stores count of pixels belonging to each luma prediction mode in this frame
@@ -70,6 +73,8 @@ impl Default for EncoderStats {
       inferred_global_modes: 0,
       block_size_counts: [0; BlockSize::BLOCK_SIZES_ALL],
       skip_block_count: 0,
+      #[cfg(test)]
+      temporal_counts: [0; 3],
       tx_type_counts: [0; TX_TYPES],
       luma_pred_mode_counts,
       chroma_pred_mode_counts,
@@ -141,6 +146,11 @@ impl AddAssign<&Self> for EncoderStats {
         self.interp_filter_masks.iter_mut().zip(rhs.interp_filter_masks)
       {
         *mask |= other;
+      }
+      for (total, added) in
+        self.temporal_counts.iter_mut().zip(rhs.temporal_counts)
+      {
+        *total += added;
       }
     }
   }

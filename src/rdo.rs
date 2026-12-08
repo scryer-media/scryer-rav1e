@@ -87,6 +87,23 @@ pub struct PartitionGroupParameters {
   pub part_modes: ArrayVec<PartitionParameters, 4>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockSkip {
+  None,
+  Residual,
+  Mode,
+}
+
+impl From<bool> for BlockSkip {
+  fn from(skip: bool) -> Self {
+    if skip {
+      Self::Residual
+    } else {
+      Self::None
+    }
+  }
+}
+
 #[derive(Clone, Debug)]
 pub struct PartitionParameters {
   pub rd_cost: f64,
@@ -99,7 +116,7 @@ pub struct PartitionParameters {
   pub ref_frames: [RefType; 2],
   pub mvs: [MotionVector; 2],
   pub interp_filters: [FilterMode; 2],
-  pub skip: bool,
+  pub skip: BlockSkip,
   pub has_coeff: bool,
   pub tx_size: TxSize,
   pub tx_type: TxType,
@@ -119,7 +136,7 @@ impl Default for PartitionParameters {
       ref_frames: [RefType::INTRA_FRAME, RefType::NONE_FRAME],
       mvs: [MotionVector::default(); 2],
       interp_filters: [FilterMode::REGULAR; 2],
-      skip: false,
+      skip: BlockSkip::None,
       has_coeff: true,
       tx_size: TxSize::TX_4X4,
       tx_type: TxType::DCT_DCT,
@@ -730,8 +747,9 @@ pub fn rdo_tx_size_type<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, bsize: BlockSize, tile_bo: TileBlockOffset,
   luma_mode: PredictionMode, ref_frames: [RefType; 2], mvs: [MotionVector; 2],
-  filters: [FilterMode; 2], skip: bool,
+  filters: [FilterMode; 2], skip: impl Into<BlockSkip>,
 ) -> (TxSize, TxType) {
+  let skip = skip.into() != BlockSkip::None;
   let is_inter = !luma_mode.is_intra();
   let mut tx_size = max_txsize_rect_lookup[bsize as usize];
 
@@ -936,7 +954,7 @@ fn luma_chroma_mode_rdo<T: Pixel>(
           best.ref_frames = ref_frames;
           best.mvs = mvs;
           best.interp_filters = filters;
-          best.skip = skip;
+          best.skip = skip.into();
           best.has_coeff = has_coeff;
           best.tx_size = tx_size;
           best.tx_type = tx_type;
@@ -1003,7 +1021,7 @@ pub fn rdo_mode_decision<T: Pixel>(
   let is_chroma_block =
     has_chroma(tile_bo, bsize, xdec, ydec, fi.sequence.chroma_sampling);
 
-  if !best.skip {
+  if best.skip == BlockSkip::None {
     best = intra_frame_rdo_mode_decision(
       fi,
       ts,
@@ -1536,7 +1554,98 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
     }
   }
 
+  search_skip_mode(fi, ts, cw, bsize, tile_bo, cw_checkpoint, &mut best);
   best
+}
+
+// libaom: rd_pick_skip_mode compares the eligible pair with the current mode.
+fn search_skip_mode<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
+  cw: &mut ContextWriter, bsize: BlockSize, bo: TileBlockOffset,
+  checkpoint: &ContextWriterCheckpoint, best: &mut PartitionParameters,
+) {
+  let Some(refs) = fi.skip_mode_refs else {
+    return;
+  };
+  if !ts
+    .segmentation
+    .permits_skip_mode(cw.bc.blocks[bo].segmentation_idx, bsize)
+  {
+    return;
+  }
+  // SAH: inject_mvp_candidates_ii excludes lossless segments from skip-mode search.
+  if crate::encoder::get_qidx(fi, ts, cw, bo) == 0
+    && fi.dc_delta_q == [0; 3]
+    && fi.ac_delta_q == [0; 3]
+  {
+    return;
+  }
+  let mut stack = ArrayVec::new();
+  let context = cw.find_mvrefs(bo, refs, &mut stack, bsize, fi, true);
+  let mvs = [stack[0].this_mv, stack[0].comp_mv];
+  let mode = PredictionMode::NEAREST_NEARESTMV;
+  let skip = BlockSkip::Mode;
+  // AV1: skip mode uses the regular filter unless the frame fixes another.
+  let filters = [if fi.is_filter_switchable {
+    FilterMode::REGULAR
+  } else {
+    fi.default_filter
+  }; 2];
+  let (tx_size, tx_type) =
+    rdo_tx_size_type(fi, ts, cw, bsize, bo, mode, refs, mvs, filters, skip);
+  let mut w = WriterCounter::new();
+  let start = w.tell_frac();
+  if bsize.is_sqr() {
+    cw.write_partition(&mut w, bo, PartitionType::PARTITION_NONE, bsize);
+  }
+  encode_block_pre_cdef(&fi.sequence, ts, cw, &mut w, bsize, bo, skip);
+  encode_block_post_cdef(
+    fi,
+    ts,
+    cw,
+    &mut w,
+    mode,
+    mode,
+    AngleDelta::default(),
+    refs,
+    mvs,
+    filters,
+    bsize,
+    bo,
+    skip,
+    CFLParams::default(),
+    tx_size,
+    tx_type,
+    context,
+    &stack,
+    RDOType::PixelDistRealRate,
+    true,
+    None,
+  );
+  let PlaneConfig { xdec, ydec, .. } = ts.input.planes[1].cfg;
+  let chroma = has_chroma(bo, bsize, xdec, ydec, fi.sequence.chroma_sampling);
+  let distortion = compute_distortion(fi, ts, bsize, chroma, bo, false);
+  let rd = compute_rd_cost(fi, w.tell_frac() - start, distortion);
+  // SAH: svt_aom_full_cost selects skip mode on an equal cost.
+  if rd <= best.rd_cost {
+    *best = PartitionParameters {
+      bo,
+      bsize,
+      rd_cost: rd,
+      pred_mode_luma: mode,
+      pred_mode_chroma: mode,
+      ref_frames: refs,
+      mvs,
+      interp_filters: filters,
+      skip,
+      has_coeff: false,
+      tx_size,
+      tx_type,
+      sidx: cw.bc.blocks[bo].segmentation_idx,
+      ..Default::default()
+    };
+  }
+  cw.rollback(checkpoint);
 }
 
 #[profiling::function]

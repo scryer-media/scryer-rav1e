@@ -164,11 +164,18 @@ impl TileBlockOffset {
   }
 }
 
+// Diagnostic bit outside the entropy context fields.
+#[cfg(test)]
+pub(crate) const TEMPORAL_CANDIDATE: usize = 1 << 15;
+
 #[derive(Copy, Clone)]
 pub struct Block {
   pub mode: PredictionMode,
   pub partition: PartitionType,
   pub skip: bool,
+  pub(crate) skip_mode: bool,
+  #[cfg(test)]
+  pub(crate) temporal_candidate: bool,
   pub ref_frames: [RefType; 2],
   /// Interpolation filters in AV1 syntax order, vertical then horizontal.
   pub interp_filters: [FilterMode; 2],
@@ -202,6 +209,9 @@ impl Default for Block {
       mode: PredictionMode::DC_PRED,
       partition: PartitionType::PARTITION_NONE,
       skip: false,
+      skip_mode: false,
+      #[cfg(test)]
+      temporal_candidate: false,
       ref_frames: [INTRA_FRAME; 2],
       interp_filters: [FilterMode::REGULAR; 2],
       mv: [MotionVector::default(); 2],
@@ -763,6 +773,16 @@ impl ContextWriter<'_> {
     );
   }
 
+  // SAH: encode_skip_mode_av1 uses the sum of both neighbors' skip-mode flags.
+  pub(crate) fn write_skip_mode<W: Writer>(
+    &mut self, w: &mut W, bo: TileBlockOffset, active: bool,
+  ) {
+    let above = bo.0.y > 0 && self.bc.blocks.above_of(bo).skip_mode;
+    let left = bo.0.x > 0 && self.bc.blocks.left_of(bo).skip_mode;
+    let cdf = &self.fc.skip_mode_cdfs[above as usize + left as usize];
+    symbol_with_update!(self, w, active as u32, cdf);
+  }
+
   pub fn write_use_filter_intra<W: Writer>(
     &mut self, w: &mut W, enable: bool, block_size: BlockSize,
   ) {
@@ -1129,6 +1149,85 @@ impl ContextWriter<'_> {
     }
   }
 
+  // SAH: tpl_mv_gather and tpl_mv_add visit the grid and weight matching vectors.
+  fn temporal_candidates<T: Pixel>(
+    &self, bo: TileBlockOffset, refs: [RefType; 2],
+    stack: &mut ArrayVec<CandidateMV, 9>, size: BlockSize,
+    fi: &FrameInvariants<T>,
+  ) -> usize {
+    let Some(field) = &fi.projected_field else {
+      return 0;
+    };
+    #[cfg(test)]
+    let mut contributed = false;
+    let blocks = &self.bc.blocks;
+    let mut global_context = 1 << GLOBALMV_OFFSET;
+    let width = size.width_mi();
+    let height = size.height_mi();
+    let mut add = |dx: isize, dy: isize| {
+      let x = bo.0.x as isize + dx + (bo.0.x % 2 == 0) as isize;
+      let y = bo.0.y as isize + dy + (bo.0.y % 2 == 0) as isize;
+      if x < 0
+        || y < 0
+        || x as usize >= blocks.cols()
+        || y as usize >= blocks.rows()
+      {
+        return;
+      }
+      if let Some(mvs) = field.sample(
+        fi,
+        refs,
+        blocks.x() + x as usize,
+        blocks.y() + y as usize,
+      ) {
+        if dx == 0 && dy == 0 {
+          global_context = usize::from(
+            mvs.iter().any(|mv| mv.row.abs() >= 16 || mv.col.abs() >= 16),
+          ) << GLOBALMV_OFFSET;
+        }
+        let matched = if refs[1] == NONE_FRAME {
+          Self::find_matching_mv_and_update_weight(mvs[0], stack, 2)
+        } else {
+          Self::find_matching_comp_mv_and_update_weight(mvs, stack, 2)
+        };
+        #[cfg(test)]
+        {
+          contributed |= matched || stack.len() < MAX_REF_MV_STACK_SIZE;
+        }
+        if !matched && stack.len() < MAX_REF_MV_STACK_SIZE {
+          stack.push(CandidateMV {
+            this_mv: mvs[0],
+            comp_mv: mvs[1],
+            weight: 2,
+          });
+        }
+      }
+    };
+    for y in (0..height.min(16)).step_by(if height >= 16 { 4 } else { 2 }) {
+      for x in (0..width.min(16)).step_by(if width >= 16 { 4 } else { 2 }) {
+        add(x as isize, y as isize);
+      }
+    }
+    if (2..16).contains(&width) && (2..16).contains(&height) {
+      let w = width as isize;
+      let h = height as isize;
+      for (x, y) in [(-2, h), (w, h), (w, h - 2)] {
+        if (0..16).contains(&((bo.0.x % 16) as isize + x))
+          && (0..16).contains(&((bo.0.y % 16) as isize + y))
+        {
+          add(x, y);
+        }
+      }
+    }
+    #[cfg(test)]
+    {
+      if contributed {
+        global_context |= TEMPORAL_CANDIDATE;
+      }
+    }
+    global_context
+  }
+
   #[profiling::function]
   fn setup_mvref_list<T: Pixel>(
     &self, bo: TileBlockOffset, ref_frames: [RefType; 2],
@@ -1223,7 +1322,11 @@ impl ContextWriter<'_> {
 
     let nearest_match = usize::from(row_match) + usize::from(col_match);
 
+    // SAH: setup_ref_mv_list inserts temporal samples after the nearest spatial group.
+    let nearest_count = mv_stack.len();
     Self::add_offset(mv_stack);
+    let global_context =
+      self.temporal_candidates(bo, ref_frames, mv_stack, bsize, fi);
 
     /* Scan the second outer area. */
     let mut far_newmv_count: usize = 0; // won't be used
@@ -1284,16 +1387,22 @@ impl ContextWriter<'_> {
 
     // mode_context contains both newmv_context and refmv_context, where newmv_context
     // lies in the REF_MVOFFSET least significant bits
-    let mode_context = match nearest_match {
-      0 => cmp::min(total_match, 1) + (total_match << REFMV_OFFSET),
-      1 => 3 - cmp::min(newmv_count, 1) + ((2 + total_match) << REFMV_OFFSET),
-      _ => 5 - cmp::min(newmv_count, 1) + (5 << REFMV_OFFSET),
-    };
+    let mode_context = global_context
+      | match nearest_match {
+        0 => cmp::min(total_match, 1) + (total_match << REFMV_OFFSET),
+        1 => {
+          3 - cmp::min(newmv_count, 1) + ((2 + total_match) << REFMV_OFFSET)
+        }
+        _ => 5 - cmp::min(newmv_count, 1) + (5 << REFMV_OFFSET),
+      };
 
     /* TODO: Find nearest match and assign nearest and near mvs */
 
     // 7.10.2.11 Sort MV stack according to weight
-    mv_stack.sort_by(|a, b| b.weight.cmp(&a.weight));
+    let boundary = if fi.use_ref_frame_mvs { nearest_count } else { 0 };
+    let (nearest, extra) = mv_stack.split_at_mut(boundary);
+    nearest.sort_by(|a, b| b.weight.cmp(&a.weight));
+    extra.sort_by(|a, b| b.weight.cmp(&a.weight));
 
     if mv_stack.len() < 2 {
       // 7.10.2.12 Extra search process
