@@ -270,6 +270,7 @@ fn mv_symbol_cost(cdf: &[u16], symbol: usize) -> u32 {
 }
 
 impl NMVContext {
+  #[cfg(test)]
   pub(crate) fn mv_rate(
     &self, mv: MotionVector, predictor: MotionVector,
     precision: MvSubpelPrecision,
@@ -299,6 +300,7 @@ impl NMVContext {
     Some(w.tell_frac() - start)
   }
 
+  #[cfg(test)]
   pub(crate) fn mv_cost_q9(
     &self, mv: MotionVector, predictor: MotionVector,
     precision: MvSubpelPrecision,
@@ -329,6 +331,81 @@ impl NMVContext {
   }
 }
 
+fn symbol_costs<const N: usize>(cdf: &[u16; N]) -> [u32; N] {
+  std::array::from_fn(|symbol| mv_symbol_cost(cdf, symbol))
+}
+
+/// Symbol costs of one motion vector component model, in 1/512 bit.
+/// Fields mirror `NMVComponent` so the coding order is shared.
+struct MvComponentCosts {
+  sign_cdf: [u32; 2],
+  class0_hp_cdf: [u32; 2],
+  hp_cdf: [u32; 2],
+  class0_cdf: [u32; CLASS0_SIZE],
+  bits_cdf: [[u32; 2]; MV_OFFSET_BITS],
+  class0_fp_cdf: [[u32; MV_FP_SIZE]; CLASS0_SIZE],
+  fp_cdf: [u32; MV_FP_SIZE],
+  classes_cdf: [u32; MV_CLASSES],
+}
+
+/// Motion vector rate tables built once from the live tile probabilities.
+pub(crate) struct MvCosts {
+  joints_cdf: [u32; MV_JOINTS],
+  comps: [MvComponentCosts; 2],
+  precision: MvSubpelPrecision,
+}
+
+impl MvCosts {
+  // libaom: av1_build_nmv_cost_table, av1_fill_mv_costs.
+  pub(crate) fn new(model: &NMVContext, precision: MvSubpelPrecision) -> Self {
+    let comp = |m: &NMVComponent| MvComponentCosts {
+      sign_cdf: symbol_costs(&m.sign_cdf),
+      class0_hp_cdf: symbol_costs(&m.class0_hp_cdf),
+      hp_cdf: symbol_costs(&m.hp_cdf),
+      class0_cdf: symbol_costs(&m.class0_cdf),
+      bits_cdf: std::array::from_fn(|i| symbol_costs(&m.bits_cdf[i])),
+      class0_fp_cdf: std::array::from_fn(|i| {
+        symbol_costs(&m.class0_fp_cdf[i])
+      }),
+      fp_cdf: symbol_costs(&m.fp_cdf),
+      classes_cdf: symbol_costs(&m.classes_cdf),
+    };
+    MvCosts {
+      joints_cdf: symbol_costs(&model.joints_cdf),
+      comps: [comp(&model.comps[0]), comp(&model.comps[1])],
+      precision,
+    }
+  }
+
+  /// Rate of coding `mv` against `predictor`, in 1/512 bit.
+  // SAH: svt_mv_cost, svt_aom_estimate_mv_rate. libaom: mv_cost.
+  pub(crate) fn cost(
+    &self, mv: MotionVector, predictor: MotionVector,
+  ) -> Option<u32> {
+    let row = i32::from(mv.row) - i32::from(predictor.row);
+    let col = i32::from(mv.col) - i32::from(predictor.col);
+    if !mv.is_valid()
+      || !(MV_LOW..=MV_UPP).contains(&row)
+      || !(MV_LOW..=MV_UPP).contains(&col)
+    {
+      return None;
+    }
+    let diff = MotionVector { row: row as i16, col: col as i16 };
+    let mut rate = self.joints_cdf[av1_get_mv_joint(diff) as usize];
+    for (axis, comp) in [row, col].into_iter().enumerate() {
+      if comp != 0 {
+        macro_rules! emit {
+          ($value:expr, $costs:expr) => {
+            rate += $costs[$value as usize]
+          };
+        }
+        mv_component_symbols!(comp, self.precision, self.comps[axis], emit);
+      }
+    }
+    Some(rate)
+  }
+}
+
 #[cfg(test)]
 mod mv_tests {
   use super::{
@@ -337,6 +414,30 @@ mod mv_tests {
   };
   use crate::ec::WriterEncoder;
   use MvSubpelPrecision::*;
+
+  #[test]
+  fn mv_cost_tables_match_symbol_costs() {
+    let mut model = CDFContext::new(8).nmv_context;
+    // Skew a few probabilities so the tables differ from the defaults.
+    model.comps[1].classes_cdf[0] = 20000;
+    model.comps[0].hp_cdf[0] = 9000;
+    for precision in
+      [MV_SUBPEL_NONE, MV_SUBPEL_LOW_PRECISION, MV_SUBPEL_HIGH_PRECISION]
+    {
+      let costs = super::MvCosts::new(&model, precision);
+      let base = MotionVector { row: 3, col: -6 };
+      for (row, col) in
+        [(0, 0), (1, 0), (0, -9), (-17, 64), (400, -1023), (-4097, 2050)]
+      {
+        let mv = MotionVector { row: base.row + row, col: base.col + col };
+        let mv = precision.lower(mv);
+        assert_eq!(
+          costs.cost(mv, base),
+          model.mv_cost_q9(mv, base, precision)
+        );
+      }
+    }
+  }
 
   #[test]
   fn lower_mv_precision_signed_ties() {

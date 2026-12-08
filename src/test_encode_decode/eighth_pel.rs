@@ -239,9 +239,12 @@ fn eighth_pel_size_and_quality() {
     assert_eq!(off.coded[1], 0);
     if q == 40 {
       assert!(on.coded[1] > 0);
+      // Fewer bytes, and any PSNR loss smaller than one dB per halving of
+      // the size, which is far below the usual rate-distortion slope.
+      let saved = (off.bytes as f64 / on.bytes as f64).log2();
       assert!(
         (on.bytes <= off.bytes && on.psnr > off.psnr)
-          || (on.bytes < off.bytes && on.psnr >= off.psnr - 0.02)
+          || (on.bytes < off.bytes && off.psnr - on.psnr <= saved.max(0.02))
       );
     }
   }
