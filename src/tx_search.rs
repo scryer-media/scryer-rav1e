@@ -16,6 +16,7 @@
 
 use std::mem::MaybeUninit;
 
+use crate::compound::InterBlend;
 use crate::context::*;
 use crate::ec::{Writer, WriterCounter};
 use crate::encoder::{encode_tx_block, get_qidx, motion_compensate};
@@ -217,7 +218,7 @@ pub fn search<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, bsize: BlockSize, tile_bo: TileBlockOffset,
   mode: PredictionMode, ref_frames: [RefType; 2], mvs: [MotionVector; 2],
-  filters: [FilterMode; 2],
+  filters: [FilterMode; 2], blend: InterBlend,
 ) -> (TxSize, TxTypes) {
   let is_inter = !mode.is_intra();
   let controls = Controls::new(fi);
@@ -259,6 +260,7 @@ pub fn search<T: Pixel>(
         bsize,
         tile_bo,
         true,
+        blend,
       );
     }
     let result = search_depth(

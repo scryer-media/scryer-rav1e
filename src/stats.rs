@@ -34,6 +34,11 @@ pub struct EncoderStats {
   /// local warped motion.
   #[serde(default)]
   pub motion_mode_counts: [usize; 3],
+  /// Inter blocks by blend: average, distance, wedge and difference-weighted
+  /// compound, then single-reference blocks of inter-intra sizes without
+  /// inter-intra, with smooth inter-intra, and with wedge inter-intra.
+  #[serde(default)]
+  pub compound_blend_counts: [usize; 7],
   #[cfg(test)]
   #[serde(skip)]
   pub(crate) interp_filter_masks: [u16; 2],
@@ -91,6 +96,7 @@ impl Default for EncoderStats {
       interp_motion_counts: [0; 2],
       interp_frame_counts: [0; 4],
       motion_mode_counts: [0; 3],
+      compound_blend_counts: [0; 7],
       #[cfg(test)]
       interp_filter_masks: [0; 2],
       #[cfg(test)]
@@ -181,6 +187,11 @@ impl AddAssign<&Self> for EncoderStats {
     }
     for (s, v) in
       self.interp_frame_counts.iter_mut().zip(rhs.interp_frame_counts)
+    {
+      *s += v;
+    }
+    for (s, v) in
+      self.compound_blend_counts.iter_mut().zip(rhs.compound_blend_counts)
     {
       *s += v;
     }

@@ -24,6 +24,8 @@ use rand_chacha::ChaChaRng;
 use std::collections::VecDeque;
 
 #[cfg(test)]
+mod compound;
+#[cfg(test)]
 mod interp;
 
 #[cfg(feature = "decode_test")]

@@ -244,6 +244,7 @@ impl Arbitrary<'_> for ArbitraryEncoder {
       noise_norm_strength: 1,
       sharpness: 1,
       motion_modes: false,
+      compound_modes: false,
       min_quantizer: Arbitrary::arbitrary(u)?,
       bitrate: Arbitrary::arbitrary(u)?,
       tile_cols: u.int_in_range(0..=2)?,

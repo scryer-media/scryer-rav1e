@@ -704,7 +704,7 @@ impl ContextWriter<'_> {
 
   /// `first_row` and `first_col` say whether the transform block lies on
   /// the top row or the left column of the coded block.
-  fn txfm_partition_context(
+  pub(crate) fn txfm_partition_context(
     &self, bo: TileBlockOffset, bsize: BlockSize, tx_size: TxSize,
     first_col: bool, first_row: bool,
   ) -> usize {

@@ -156,6 +156,9 @@ pub struct CliOptions {
   /// Search overlapped block and local warped motion modes
   #[clap(long, help_heading = "ENCODE SETTINGS")]
   pub motion_modes: bool,
+  /// Search masked, distance-weighted and inter-intra compound prediction
+  #[clap(long, help_heading = "ENCODE SETTINGS")]
+  pub compound_modes: bool,
   /// Minimum quantizer (0-255) to use in bitrate mode [default: 0]
   #[clap(long, value_parser, help_heading = "ENCODE SETTINGS")]
   pub min_quantizer: Option<u8>,
@@ -538,6 +541,7 @@ pub fn parse_cli() -> Result<ParsedCliOptions, CliError> {
   enc.tpl_recon |= matches.tpl_recon;
   enc.switchable_filters |= matches.switchable_filters;
   enc.motion_modes |= matches.motion_modes;
+  enc.compound_modes |= matches.compound_modes;
   enc.ext_partitions |= matches.ext_partitions;
   enc.quant_matrices |= matches.quant_matrices;
   enc.coeff_opt |= matches.coeff_opt;

@@ -81,7 +81,11 @@ pub fn find_samples(
   let mut out = Samples::new();
   let (x, y) = (bo.0.x, bo.0.y);
   let (bw, bh) = (bsize.width_mi(), bsize.height_mi());
-  let matches = |b: &Block| b.ref_frames == [ref_frame, NONE_FRAME];
+  // libaom: record_samples; an inter-intra neighbour has ref_frame[1]
+  // INTRA_FRAME and gives no sample.
+  let matches = |b: &Block| {
+    b.ref_frames == [ref_frame, NONE_FRAME] && !b.blend.is_interintra()
+  };
   let mut do_tl = true;
   let mut do_tr = true;
 

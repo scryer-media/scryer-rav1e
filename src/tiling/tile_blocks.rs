@@ -291,6 +291,14 @@ impl TileBlocksMut<'_> {
   }
 
   #[inline(always)]
+  pub(crate) fn set_blend(
+    &mut self, bo: TileBlockOffset, bsize: BlockSize,
+    blend: crate::compound::InterBlend,
+  ) {
+    self.for_each(bo, bsize, |block| block.blend = blend);
+  }
+
+  #[inline(always)]
   pub fn set_motion_vectors(
     &mut self, bo: TileBlockOffset, bsize: BlockSize, mvs: [MotionVector; 2],
   ) {

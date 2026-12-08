@@ -79,6 +79,7 @@ pub mod capi;
 
 #[macro_use]
 mod transform;
+mod compound;
 #[macro_use]
 mod cpu_features;
 

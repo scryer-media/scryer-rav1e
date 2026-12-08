@@ -11,6 +11,7 @@ use std::mem::MaybeUninit;
 
 use super::*;
 
+use crate::compound::{wedge_allowed, CompoundTools, InterBlend};
 #[cfg(test)]
 use crate::ec::WriterCounter;
 use crate::global_motion::global_mvs;
@@ -182,6 +183,8 @@ pub struct Block {
   pub interp_filters: [FilterMode; 2],
   /// The coded motion mode, or `None` where the block codes none.
   pub(crate) motion_mode: Option<MotionMode>,
+  /// Compound or inter-intra blend; `Average` for every other block.
+  pub blend: crate::compound::InterBlend,
   pub mv: [MotionVector; 2],
   // note: indexes are reflist index, NOT the same as libaom
   pub neighbors_ref_counts: [u8; INTER_REFS_PER_FRAME],
@@ -218,6 +221,7 @@ impl Default for Block {
       ref_frames: [INTRA_FRAME; 2],
       interp_filters: [FilterMode::REGULAR; 2],
       motion_mode: None,
+      blend: crate::compound::InterBlend::Average,
       mv: [MotionVector::default(); 2],
       neighbors_ref_counts: [0; INTER_REFS_PER_FRAME],
       cdef_index: 0,
@@ -1923,6 +1927,183 @@ impl ContextWriter<'_> {
     }
   }
 
+  /// Context of `compound_idx`.
+  // dav1d: get_jnt_comp_ctx
+  fn compound_idx_ctx(
+    &self, bo: TileBlockOffset, equal_distance: bool,
+  ) -> usize {
+    let side = |block: &Block| {
+      let compound = !matches!(block.ref_frames[1], INTRA_FRAME | NONE_FRAME);
+      usize::from(
+        (compound && block.blend.compound_idx())
+          || block.ref_frames[0] == ALTREF_FRAME,
+      )
+    };
+    let above = if bo.0.y > 0 { side(self.bc.blocks.above_of(bo)) } else { 0 };
+    let left = if bo.0.x > 0 { side(self.bc.blocks.left_of(bo)) } else { 0 };
+    3 * usize::from(equal_distance) + above + left
+  }
+
+  /// Context of `comp_group_idx`.
+  // dav1d: get_mask_comp_ctx
+  fn comp_group_idx_ctx(&self, bo: TileBlockOffset) -> usize {
+    let side = |block: &Block| {
+      let compound = !matches!(block.ref_frames[1], INTRA_FRAME | NONE_FRAME);
+      if compound && block.blend.comp_group_idx() {
+        1
+      } else if block.ref_frames[0] == ALTREF_FRAME {
+        3
+      } else {
+        0
+      }
+    };
+    let above = if bo.0.y > 0 { side(self.bc.blocks.above_of(bo)) } else { 0 };
+    let left = if bo.0.x > 0 { side(self.bc.blocks.left_of(bo)) } else { 0 };
+    (above + left).min(5)
+  }
+
+  /// Rate in Q9 of the compound type symbols of a compound block, without
+  /// the equiprobable mask sign.
+  // libaom: masked_type_cost, get_interinter_compound_mask_rate
+  pub(crate) fn compound_type_rate(
+    &self, bo: TileBlockOffset, bsize: BlockSize, blend: InterBlend,
+    tools: CompoundTools, equal_distance: bool,
+  ) -> u32 {
+    use crate::ec::symbol_cost_q9;
+    let mut rate = 0;
+    if tools.masked {
+      let ctx = self.comp_group_idx_ctx(bo);
+      rate += symbol_cost_q9(
+        &self.fc.comp_group_idx_cdf[ctx],
+        usize::from(blend.comp_group_idx()),
+      );
+    }
+    if !blend.comp_group_idx() {
+      if tools.jnt {
+        let ctx = self.compound_idx_ctx(bo, equal_distance);
+        rate += symbol_cost_q9(
+          &self.fc.compound_idx_cdf[ctx],
+          usize::from(blend.compound_idx()),
+        );
+      }
+    } else {
+      if wedge_allowed(bsize) {
+        let wedge = matches!(blend, InterBlend::Wedge { .. });
+        rate += symbol_cost_q9(
+          &self.fc.compound_type_cdf[bsize as usize],
+          usize::from(!wedge),
+        );
+        if let InterBlend::Wedge { index, .. } = blend {
+          rate += symbol_cost_q9(
+            &self.fc.wedge_idx_cdf[bsize as usize],
+            usize::from(index),
+          );
+        }
+      }
+      rate += 1 << 9;
+    }
+    rate
+  }
+
+  /// `comp_group_idx`, `compound_idx`, `compound_type`, `wedge_index`,
+  /// `wedge_sign` and `mask_type` of a compound block.
+  // AV1 spec: read_compound_type; dav1d: decode_b
+  pub(crate) fn write_compound_type<W: Writer>(
+    &mut self, w: &mut W, bo: TileBlockOffset, bsize: BlockSize,
+    blend: InterBlend, tools: CompoundTools, equal_distance: bool,
+  ) {
+    if tools.masked {
+      let ctx = self.comp_group_idx_ctx(bo);
+      let cdf = &self.fc.comp_group_idx_cdf[ctx];
+      symbol_with_update!(self, w, u32::from(blend.comp_group_idx()), cdf);
+    }
+    if !blend.comp_group_idx() {
+      debug_assert!(tools.jnt || blend == InterBlend::Average);
+      if tools.jnt {
+        let ctx = self.compound_idx_ctx(bo, equal_distance);
+        let cdf = &self.fc.compound_idx_cdf[ctx];
+        symbol_with_update!(self, w, u32::from(blend.compound_idx()), cdf);
+      }
+      return;
+    }
+    let sign = match blend {
+      InterBlend::Wedge { sign, .. } => sign,
+      InterBlend::DiffWtd { inverse } => inverse,
+      _ => unreachable!(),
+    };
+    if wedge_allowed(bsize) {
+      let wedge = matches!(blend, InterBlend::Wedge { .. });
+      let cdf = &self.fc.compound_type_cdf[bsize as usize];
+      symbol_with_update!(self, w, u32::from(!wedge), cdf);
+      if let InterBlend::Wedge { index, .. } = blend {
+        let cdf = &self.fc.wedge_idx_cdf[bsize as usize];
+        symbol_with_update!(self, w, u32::from(index), cdf);
+      }
+    } else {
+      debug_assert!(matches!(blend, InterBlend::DiffWtd { .. }));
+    }
+    w.bool(sign, 16384);
+  }
+
+  /// Rate in Q9 of the inter-intra symbols of a single-reference block.
+  pub(crate) fn interintra_rate(
+    &self, bsize: BlockSize, blend: InterBlend,
+  ) -> u32 {
+    use crate::ec::symbol_cost_q9;
+    let group = size_group_lookup[bsize as usize] as usize;
+    let mut rate = symbol_cost_q9(
+      &self.fc.interintra_cdf[group],
+      usize::from(blend.is_interintra()),
+    );
+    if let InterBlend::InterIntra { mode, wedge } = blend {
+      rate +=
+        symbol_cost_q9(&self.fc.interintra_mode_cdf[group], mode as usize);
+      rate += symbol_cost_q9(
+        &self.fc.wedge_interintra_cdf[bsize as usize],
+        usize::from(wedge.is_some()),
+      );
+      if let Some(index) = wedge {
+        rate += symbol_cost_q9(
+          &self.fc.wedge_idx_cdf[bsize as usize],
+          usize::from(index),
+        );
+      }
+    }
+    rate
+  }
+
+  /// The rate of `interintra_mode` alone.
+  // libaom: interintra_mode_cost
+  pub(crate) fn interintra_mode_rate(
+    &self, bsize: BlockSize, mode: crate::predict::InterIntraMode,
+  ) -> u32 {
+    let group = size_group_lookup[bsize as usize] as usize;
+    crate::ec::symbol_cost_q9(
+      &self.fc.interintra_mode_cdf[group],
+      mode as usize,
+    )
+  }
+
+  /// `interintra`, `interintra_mode`, `wedge_interintra` and `wedge_index`.
+  // AV1 spec: read_interintra_mode; dav1d: decode_b
+  pub(crate) fn write_interintra<W: Writer>(
+    &mut self, w: &mut W, bsize: BlockSize, blend: InterBlend,
+  ) {
+    let group = size_group_lookup[bsize as usize] as usize;
+    let cdf = &self.fc.interintra_cdf[group];
+    symbol_with_update!(self, w, u32::from(blend.is_interintra()), cdf);
+    if let InterBlend::InterIntra { mode, wedge } = blend {
+      let cdf = &self.fc.interintra_mode_cdf[group];
+      symbol_with_update!(self, w, mode as u32, cdf);
+      let cdf = &self.fc.wedge_interintra_cdf[bsize as usize];
+      symbol_with_update!(self, w, u32::from(wedge.is_some()), cdf);
+      if let Some(index) = wedge {
+        let cdf = &self.fc.wedge_idx_cdf[bsize as usize];
+        symbol_with_update!(self, w, u32::from(index), cdf);
+      }
+    }
+  }
+
   pub fn write_inter_mode<W: Writer>(
     &mut self, w: &mut W, mode: PredictionMode, ctx: usize,
   ) {
@@ -2390,5 +2571,35 @@ mod interp_tests {
       assert_eq!(after[2], 0);
       assert_eq!(before[..2], after[..2]);
     }
+  }
+
+  // A large-log entry copies CDF_LEN_MAX values; its rollback must not
+  // overwrite an inter-intra CDF restored from the small log.
+  #[test]
+  fn interintra_cdfs_roll_back_after_large_cdf_update() {
+    let bo = TileBlockOffset(BlockOffset { x: 0, y: 0 });
+    let mut frame = FrameBlocks::new(1, 1);
+    let mut blocks = frame.as_tile_blocks_mut();
+    let mut fc = CDFContext::new(100);
+    let mut cw = ContextWriter::new(&mut fc, BlockContext::new(&mut blocks));
+    let mut w = WriterCounter::new();
+    let checkpoint = cw.checkpoint(&bo, ChromaSampling::Cs420);
+    let modes = cw.fc.interintra_mode_cdf;
+    let flags = cw.fc.interintra_cdf;
+    let blend = InterBlend::InterIntra {
+      mode: crate::predict::InterIntraMode::II_H_PRED,
+      wedge: Some(3),
+    };
+    for bsize in [BlockSize::BLOCK_8X8, BlockSize::BLOCK_32X32] {
+      cw.write_interintra(&mut w, bsize, blend);
+    }
+    std::assert_ne!(cw.fc.interintra_mode_cdf, modes);
+    for s in 0..8 {
+      symbol_with_update!(cw, w, s, &cw.fc.cfl_sign_cdf);
+      symbol_with_update!(cw, w, s, &cw.fc.compound_mode_cdf[0]);
+    }
+    cw.rollback(&checkpoint);
+    assert_eq!(cw.fc.interintra_mode_cdf, modes);
+    assert_eq!(cw.fc.interintra_cdf, flags);
   }
 }

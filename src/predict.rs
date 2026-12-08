@@ -25,6 +25,9 @@ cfg_if::cfg_if! {
 
 use aligned_vec::{avec, ABox};
 
+use crate::compound::{
+  diffwtd_mask, mask_blend, subsampled_mask, w_avg, wedge_mask, InterBlend,
+};
 use crate::context::{TileBlockOffset, MAX_SB_SIZE_LOG2, MAX_TX_SIZE};
 use crate::cpu_features::CpuFeatureLevel;
 use crate::encoder::FrameInvariants;
@@ -363,6 +366,7 @@ impl PredictionMode {
     po: PlaneOffset, dst: &mut PlaneRegionMut<'_, T>, width: usize,
     height: usize, ref_frames: [RefType; 2], mvs: [MotionVector; 2],
     filters: [FilterMode; 2], buffer: &mut InterCompoundBuffers,
+    blend: InterBlend,
   ) {
     assert!(!self.is_intra());
     let frame_po = tile_rect.to_frame_plane_offset(po);
@@ -392,15 +396,40 @@ impl PredictionMode {
         );
       }
     }
-    mc_avg(
-      dst,
-      buffer.get_buffer(0),
-      buffer.get_buffer(1),
-      width,
-      height,
-      fi.sequence.bit_depth,
-      fi.cpu_feature_level,
-    );
+    let bit_depth = fi.sequence.bit_depth;
+    let (xdec, ydec) = (dst.plane_cfg.xdec, dst.plane_cfg.ydec);
+    // Masks are defined on the luma block and subsampled for chroma.
+    let mask_stride = width << xdec;
+    let (tmp1, tmp2, mask_buf) = buffer.split_mut();
+    match blend {
+      InterBlend::Distance => {
+        let weight = crate::compound::distance_weight(fi, ref_frames);
+        w_avg(dst, tmp1, tmp2, width, height, weight, bit_depth);
+      }
+      InterBlend::Wedge { index, sign } => {
+        let bsize =
+          BlockSize::from_width_and_height(width << xdec, height << ydec);
+        let mask = wedge_mask(bsize, sign, index as usize);
+        mask_blend(dst, tmp1, tmp2, width, height, bit_depth, |r, c| {
+          subsampled_mask(mask, mask_stride, r, c, xdec, ydec)
+        });
+      }
+      InterBlend::DiffWtd { inverse } => {
+        // Luma is always predicted first and builds the mask for chroma.
+        if p == 0 {
+          diffwtd_mask(
+            mask_buf, tmp1, tmp2, width, height, inverse, bit_depth,
+          );
+        }
+        let mask = &*mask_buf;
+        mask_blend(dst, tmp1, tmp2, width, height, bit_depth, |r, c| {
+          subsampled_mask(mask, mask_stride, r, c, xdec, ydec)
+        });
+      }
+      InterBlend::Average | InterBlend::InterIntra { .. } => {
+        mc_avg(dst, tmp1, tmp2, width, height, bit_depth, fi.cpu_feature_level)
+      }
+    }
   }
 
   /// Inter prediction that determines whether compound mode is being used based
@@ -410,6 +439,7 @@ impl PredictionMode {
     po: PlaneOffset, dst: &mut PlaneRegionMut<'_, T>, width: usize,
     height: usize, ref_frames: [RefType; 2], mvs: [MotionVector; 2],
     filters: [FilterMode; 2], compound_buffer: &mut InterCompoundBuffers,
+    blend: InterBlend,
   ) {
     let is_compound = ref_frames[1] != RefType::INTRA_FRAME
       && ref_frames[1] != RefType::NONE_FRAME;
@@ -440,6 +470,7 @@ impl PredictionMode {
         mvs,
         filters,
         compound_buffer,
+        blend,
       );
     }
   }
@@ -450,6 +481,8 @@ impl PredictionMode {
 #[derive(Debug)]
 pub struct InterCompoundBuffers {
   data: ABox<[i16]>,
+  /// The luma mask of a difference-weighted compound block.
+  mask: Box<[u8]>,
 }
 
 impl InterCompoundBuffers {
@@ -466,26 +499,27 @@ impl InterCompoundBuffers {
     }
   }
 
+  /// Both intermediates and the mask buffer.
   #[inline]
-  fn get_buffer(&self, i: usize) -> &[i16] {
-    match i {
-      0 => &self.data[0..Self::BUFFER_SIZE],
-      1 => &self.data[Self::BUFFER_SIZE..2 * Self::BUFFER_SIZE],
-      _ => panic!(),
-    }
+  pub(crate) fn split_mut(&mut self) -> (&[i16], &[i16], &mut [u8]) {
+    let (a, b) = self.data.split_at(Self::BUFFER_SIZE);
+    (a, &b[..Self::BUFFER_SIZE], &mut self.mask)
   }
 }
 
 impl InterCompoundBuffers {
   /// No buffers; a tile that is not encoding holds these.
   pub fn empty() -> Self {
-    Self { data: avec![0; 0].into_boxed_slice() }
+    Self { data: avec![0; 0].into_boxed_slice(), mask: Box::new([]) }
   }
 }
 
 impl Default for InterCompoundBuffers {
   fn default() -> Self {
-    Self { data: avec![0; 2 * Self::BUFFER_SIZE].into_boxed_slice() }
+    Self {
+      data: avec![0; 2 * Self::BUFFER_SIZE].into_boxed_slice(),
+      mask: vec![0; Self::BUFFER_SIZE].into_boxed_slice(),
+    }
   }
 }
 

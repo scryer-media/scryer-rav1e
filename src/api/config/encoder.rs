@@ -162,6 +162,10 @@ pub struct EncoderConfig {
   /// Search overlapped block and local warped motion modes.
   #[cfg_attr(feature = "serialize", serde(default))]
   pub motion_modes: bool,
+  /// Search distance-weighted, wedge and difference-weighted compound
+  /// prediction, and smooth and wedge inter-intra prediction.
+  #[cfg_attr(feature = "serialize", serde(default))]
+  pub compound_modes: bool,
   /// The minimum allowed base quantizer to use in bitrate mode.
   pub min_quantizer: u8,
   /// The target bitrate for the bitrate mode.
@@ -282,6 +286,7 @@ impl EncoderConfig {
       noise_norm_strength: default_noise_norm_strength(),
       sharpness: default_sharpness(),
       motion_modes: false,
+      compound_modes: false,
       bitrate: 0,
       tune: Tune::default(),
       film_grain_params: None,
