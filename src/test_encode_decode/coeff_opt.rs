@@ -153,16 +153,32 @@ fn coeff_opt_size_and_psnr(decoder: &str) {
   let off_time = start.elapsed();
   enc.coeff_opt = true;
   let start = Instant::now();
-  let on = encode::<u8>(enc, 5);
+  let on = encode::<u8>(enc.clone(), 5);
   let on_time = start.elapsed();
   verify_quant_packets(decoder, &on, w, h, sampling, 8);
   let (off_size, off_psnr) = metrics(&off, w, h);
   let (on_size, on_psnr) = metrics(&on, w, h);
   eprintln!("coeff_opt off {off_size} bytes {off_psnr:.5} dB {off_time:?}, on {on_size} bytes {on_psnr:.5} dB {on_time:?}");
-  assert!(
-    (on_size < off_size && on_psnr >= off_psnr - 0.1)
-      || (on_size <= off_size && on_psnr > off_psnr)
-  );
+  assert!(on_size < off_size);
+  // The optimiser trades distortion for rate at the encoder's lambda, so the
+  // same quantizer lands lower on the curve. Compare it with the
+  // optimiser-off curve between the quantizers that bracket its size.
+  enc.coeff_opt = false;
+  let mut upper = (off_size, off_psnr);
+  let lower = loop {
+    enc.quantizer += 4;
+    let point = metrics(&encode::<u8>(enc.clone(), 5), w, h);
+    if point.0 <= on_size {
+      break point;
+    }
+    upper = point;
+  };
+  let log_size = |bytes: usize| (bytes as f64).ln();
+  let t = (log_size(on_size) - log_size(lower.0))
+    / (log_size(upper.0) - log_size(lower.0));
+  let off_at_size = lower.1 + t * (upper.1 - lower.1);
+  eprintln!("coeff_opt off curve at {on_size} bytes: {off_at_size:.5} dB");
+  assert!(on_psnr > off_at_size);
 }
 
 #[test]

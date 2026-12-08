@@ -1,21 +1,25 @@
 use super::*;
-use crate::context::COEFF_RATE_BITS;
 use crate::context::{CoeffRateModel, TX_PAD_2D, TX_PAD_HOR};
 use std::mem::MaybeUninit;
 
-#[derive(Clone, Copy)]
-struct Choice {
-  level: i32,
-  eob: u16,
-  rate: u32,
-  // Squared error relative to reconstructing the suffix as all zero.
-  distortion: i64,
+// SAH: RDCOST.
+fn rd_cost(rate: u32, distortion: i64, rdmult: u64) -> i128 {
+  i128::from((rdmult * u64::from(rate) + 256) >> 9)
+    + (i128::from(distortion) << 7)
 }
 
-impl Choice {
-  fn cost(self, lambda: f64) -> f64 {
-    lambda.mul_add(f64::from(self.rate), self.distortion as f64)
-  }
+pub(crate) fn forward_weight(matrix: Option<&[u8]>, pos: usize) -> u32 {
+  let inverse = matrix.map_or(32, |m| u32::from(m[pos]));
+  (1024 + inverse / 2) / inverse
+}
+
+/// Per-block constants of the FP quantizer, indexed by `pos != 0`.
+struct FpQuant {
+  zbin: [u64; 2],
+  round: [u32; 2],
+  inverse: [u64; 2],
+  shift: usize,
+  clamp: u32,
 }
 
 impl QuantizationContext {
@@ -25,240 +29,201 @@ impl QuantizationContext {
       .map_or_else(|| u32::from(quant.get()), |m| matrix_step(quant, m[pos]))
   }
 
-  fn nearest<T: Coefficient>(&self, coeff: T, step: u32) -> i32 {
-    let c = i32::cast_from(coeff);
-    let magnitude =
-      ((c.unsigned_abs() << self.log_tx_scale) + step / 2) / step;
-    // The coefficient syntax retains 20 magnitude bits. The 8-bit encoder
-    // stores its signed levels in i16 and takes their absolute value in i16.
-    let max =
-      if mem::size_of::<T>() == 2 { i16::MAX as u32 } else { 0xf_ffff };
-    copysign(magnitude.min(max), c)
+  fn fp_quant(&self, bit_depth: usize) -> FpQuant {
+    let shift = self.log_tx_scale;
+    let raw = [u32::from(self.dc_quant.get()), u32::from(self.ac_quant.get())];
+    FpQuant {
+      zbin: raw.map(|r| u64::from(r << (4 - shift))),
+      round: raw.map(|r| ((r >> 1) + ((1 << shift) >> 1)) >> shift),
+      inverse: raw.map(|r| u64::from(65536 / r)),
+      shift,
+      clamp: if bit_depth == 8 { 32767 } else { u32::MAX },
+    }
   }
 
-  pub(crate) fn quantize_optimized<T: Coefficient>(
-    &self, coeffs: &[T], qcoeffs: &mut [T], tx_size: TxSize, tx_type: TxType,
-    matrix: Option<&[u8]>, bit_depth: usize, pixel_lambda: f64,
-    create_model: impl FnOnce() -> CoeffRateModel,
-    mut final_score: impl FnMut(&[T], u16, f64) -> f64,
-  ) -> u16 {
-    let scan = av1_scan_orders[tx_size as usize][tx_type as usize].scan;
-    let limit = 1 << (bit_depth + 7);
-    let distortion = |pos: usize, step: u32, level: i32| {
-      let dq =
-        i64::from(reconstruct_level(level, step, self.log_tx_scale, limit));
-      let delta = dq * (dq - 2 * i64::from(i32::cast_from(coeffs[pos])));
-      // get_coeff_dist_qm weights squared error by the forward matrix.
-      // The decoder stores its inverse in Q5, with neutral weight 32.
-      matrix.map_or(delta, |m| {
-        let inv = i64::from(m[pos]);
-        let forward = (1024 + inv / 2) / inv;
-        (delta * forward * forward + 512) >> 10
-      })
-    };
-    let mut nearest_eob = 0;
-    for (si, &pos) in scan.iter().enumerate() {
-      let pos = usize::from(pos);
-      let step = self.step_at(pos, matrix);
-      let level = self.nearest(coeffs[pos], step);
-      qcoeffs[pos] = T::cast_from(level);
-      if level != 0 {
-        nearest_eob = (si + 1) as u16;
-      }
-    }
-    if nearest_eob == 0 {
+  #[cfg(test)]
+  fn fp_level(
+    &self, c: i32, pos: usize, matrix: Option<&[u8]>, bit_depth: usize,
+  ) -> i32 {
+    self.fp_quant(bit_depth).level(
+      c,
+      pos,
+      matrix.map_or(32, |_| forward_weight(matrix, pos)),
+    )
+  }
+}
+
+impl FpQuant {
+  #[inline(always)]
+  fn level(&self, c: i32, pos: usize, forward: u32) -> i32 {
+    // SAH: quantize_fp_helper_c, svt_av1_highbd_quantize_fp_facade.
+    let ac = usize::from(pos != 0);
+    let abs = c.unsigned_abs();
+    if u64::from(abs) * u64::from(forward) < self.zbin[ac] {
       return 0;
     }
+    let rounded = abs.saturating_add(self.round[ac]).min(self.clamp);
+    let level = u64::from(rounded) * u64::from(forward) * self.inverse[ac]
+      >> (21 - self.shift);
+    copysign(level as u32, c)
+  }
+}
 
-    let mut model = create_model();
-    let mut baseline = [T::cast_from(0); 32 * 32];
-    let baseline = &mut baseline[..scan.len()];
-    let baseline_eob =
-      self.quantize_with_matrix(coeffs, baseline, tx_size, tx_type, matrix);
-    let budget = model.total_cost(baseline, baseline_eob);
-
-    // encode_tx_block divides coefficient SSE by 2^(2*(3-log_tx_scale)).
-    // Work in unrounded coefficient SSE, with rates in 1/512-bit units.
-    let lambda = pixel_lambda * (1 << (2 * (3 - self.log_tx_scale))) as f64
-      / (1 << COEFF_RATE_BITS) as f64;
-    let bits = |cost: u32| f64::from(cost) / (1 << COEFF_RATE_BITS) as f64;
-    let original_cost = final_score(baseline, baseline_eob, bits(budget));
-    let nearest_cost = if baseline == qcoeffs {
-      original_cost
-    } else {
-      final_score(
-        qcoeffs,
-        nearest_eob,
-        bits(model.total_cost(qcoeffs, nearest_eob)),
-      )
-    };
-    // With a matrix, an inexpensive high-frequency level can displace bits
-    // from a more useful band or plane. Bound speculative replacements by
-    // the adaptive rate of the dead-zone block. Both complete scalar vectors
-    // still compete unconditionally at their reconstructed cost.
-    let mut score = |q: &[T], eob: u16, rate: u32| {
-      if matrix.is_some() && rate > budget {
-        f64::INFINITY
-      } else {
-        final_score(q, eob, bits(rate))
+impl QuantizationContext {
+  pub(crate) fn quantize_optimized<T: Coefficient>(
+    &self, coeffs: &[T], qcoeffs: &mut [T], tx_size: TxSize, tx_type: TxType,
+    matrix: Option<&[u8]>, bit_depth: usize, lambda: u64, is_inter: bool,
+    chroma: bool, encode_pass: bool,
+    create_model: impl FnOnce() -> CoeffRateModel,
+  ) -> u16 {
+    let scan = av1_scan_orders[tx_size as usize][tx_type as usize].scan;
+    let fp = self.fp_quant(bit_depth);
+    let mut eob = 0;
+    // The quantized output is stored by position, so visit positions in
+    // memory order and track the last coded scan index with the inverse scan.
+    let iscan = av1_scan_orders[tx_size as usize][tx_type as usize].iscan;
+    for (pos, (q_out, &c)) in qcoeffs.iter_mut().zip(coeffs).enumerate() {
+      let forward = match matrix {
+        None => 32,
+        Some(_) => forward_weight(matrix, pos),
+      };
+      let q = fp.level(i32::cast_from(c), pos, forward);
+      *q_out = T::cast_from(q);
+      if q != 0 {
+        eob = eob.max(iscan[pos] + 1);
       }
-    };
-    let skipped = Choice {
-      level: 0,
-      eob: 0,
-      rate: model.total_cost(qcoeffs, 0),
-      distortion: 0,
-    };
-    let skipped_cost = if baseline_eob == 0 {
-      original_cost
-    } else {
-      score(&[], 0, skipped.rate)
-    };
-    let mut tail = skipped;
-    let height = tx_size.height().min(32);
-    let padded = |pos| pos + (pos / height) * TX_PAD_HOR;
+    }
+    // SAH: set_rdoq_controls, svt_aom_quantize_inv_quantize. Level 1 optimizes
+    // all nonempty transforms, without the fast EOB pass or scan cutoff.
+    if eob == 0 {
+      return 0;
+    }
+    let dc_abs = i32::cast_from(qcoeffs[0]).unsigned_abs();
+    // SAH: svt_aom_quantize_inv_quantize (encode-pass light chroma RDOQ).
+    let light = encode_pass
+      && chroma
+      && tx_type != TxType::IDTX
+      && ((dc_abs <= 1 && usize::from(eob) <= scan.len() / 16)
+        || (dc_abs <= 4 && eob == 1));
+    // SAH: svt_av1_optimize_b, neutral sharpness.
+    let plane_mult =
+      [[17, 13], [16, 10]][usize::from(is_inter)][usize::from(chroma)];
+    let weight = if light { 10 } else { 100 };
+    let rdmult = (lambda * plane_mult * weight / 100 + 2) >> 2;
+    let steps =
+      [u32::from(self.dc_quant.get()), u32::from(self.ac_quant.get())];
+    let mut model = create_model();
     let mut levels = [0; TX_PAD_2D];
+    let padded =
+      |pos: usize| pos + pos / tx_size.height().min(32) * TX_PAD_HOR;
+    for &p in &scan[..usize::from(eob)] {
+      let pos = usize::from(p);
+      levels[padded(pos)] =
+        i32::cast_from(qcoeffs[pos]).unsigned_abs().min(127) as u8;
+    }
     const EMPTY: [u8; TX_PAD_2D] = [0; TX_PAD_2D];
-
-    for si in (0..usize::from(nearest_eob)).rev() {
+    let original_end = usize::from(eob);
+    let mut rate = model.eob_cost(eob);
+    let mut distortion = 0;
+    let mut nonzero = 0;
+    for si in (0..original_end).rev() {
       let pos = usize::from(scan[si]);
       let q = i32::cast_from(qcoeffs[pos]);
+      let last = si + 1 == original_end;
+      // SAH: svt_av1_optimize_b. Only the four-nonzero suffix searches the EOB.
+      let search_end = nonzero <= 4;
       if q == 0 {
-        tail.rate += model.coeff_cost(si, pos, 0, false, &levels);
+        if search_end {
+          rate += model.coeff_cost(si, pos, 0, false, &levels);
+        }
         continue;
       }
-      let step = self.step_at(pos, matrix);
-      let mut best = None;
-      let mut consider = |choice: Choice| {
-        if best.map_or(true, |b: Choice| choice.cost(lambda) < b.cost(lambda))
-        {
-          best = Some(choice);
-        }
+      let source = i64::from(i32::cast_from(coeffs[pos]));
+      let step = i64::from(match matrix {
+        None => steps[usize::from(pos != 0)],
+        Some(_) => self.step_at(pos, matrix),
+      });
+      let reconstructed = |q: i32| {
+        (i64::from(q.unsigned_abs()) * step >> self.log_tx_scale)
+          * i64::from(q.signum())
       };
+      // SAH: update_coeff_simple. Only overshoots are eligible before the suffix, except DC.
+      if !search_end && si != 0 && reconstructed(q).abs() < source.abs() {
+        continue;
+      }
+      // SAH: get_coeff_dist_diff0, svt_qm_coeff_dist. Round each weighted square separately.
+      let weight = i64::from(match matrix {
+        None => 32,
+        Some(_) => forward_weight(matrix, pos),
+      });
+      let squared = |err: i64| {
+        let diff = err << self.log_tx_scale;
+        (diff * diff * weight * weight + 512) >> 10
+      };
+      let delta =
+        |q: i32| squared(source - reconstructed(q)) - squared(source);
       let lower = q - q.signum();
-      let candidates = [q, lower, 0];
-      let count = if lower == 0 { 2 } else { 3 };
-      for &level in &candidates[..count] {
-        let delta = distortion(pos, step, level);
-        if tail.eob != 0 {
-          consider(Choice {
-            level,
-            eob: tail.eob,
-            rate: tail.rate + model.coeff_cost(si, pos, level, false, &levels),
-            distortion: tail.distortion + delta,
-          });
-        }
-        if level != 0 {
-          // Ending here drops every later coefficient. Those neighbours are
-          // zero when coding the new last coefficient, including its BR tokens.
-          let eob = (si + 1) as u16;
-          consider(Choice {
-            level,
-            eob,
-            rate: model.header_cost(eob)
-              + model.coeff_cost(si, pos, level, true, &EMPTY),
-            distortion: delta,
-          });
+      // SAH: update_coeff_general, update_coeff_eob. Ties retain the original level and boundary.
+      let mut best = q;
+      let mut coeff_rate = model.coeff_cost(si, pos, q, last, &levels);
+      let mut coeff_dist = delta(q);
+      let prefix_rate = if !last && search_end { rate } else { 0 };
+      let mut best_rd = rd_cost(prefix_rate + coeff_rate, coeff_dist, rdmult);
+      if !last || lower != 0 {
+        let low_rate = model.coeff_cost(si, pos, lower, last, &levels);
+        let low_dist = delta(lower);
+        let low_rd = rd_cost(prefix_rate + low_rate, low_dist, rdmult);
+        if low_rd < best_rd {
+          best = lower;
+          best_rd = low_rd;
+          coeff_rate = low_rate;
+          coeff_dist = low_dist;
         }
       }
-      let best = best.unwrap();
-      if best.eob < tail.eob {
-        for &dropped in &scan[usize::from(best.eob)..usize::from(tail.eob)] {
-          let dropped = usize::from(dropped);
-          qcoeffs[dropped] = T::cast_from(0);
-          levels[padded(dropped)] = 0;
-        }
-      }
-      qcoeffs[pos] = T::cast_from(best.level);
-      levels[padded(pos)] = best.level.unsigned_abs().min(127) as u8;
-      tail = best;
-    }
-
-    // The local decisions use cached probabilities. Score the surviving
-    // alternatives with the actual adaptive symbol sequence and coder range.
-    tail.rate = model.total_cost(qcoeffs, tail.eob);
-    let tail_cost = if tail.eob == 0 {
-      skipped_cost
-    } else if qcoeffs == baseline {
-      original_cost
-    } else {
-      score(qcoeffs, tail.eob, tail.rate)
-    };
-    let mut best_cost = original_cost
-      .min(tail_cost)
-      .min(skipped_cost)
-      .min(if matrix.is_some() { f64::INFINITY } else { nearest_cost });
-    let mut best_eob = if best_cost == original_cost {
-      qcoeffs.copy_from_slice(baseline);
-      baseline_eob
-    } else if best_cost == skipped_cost {
-      qcoeffs.fill(T::cast_from(0));
-      0
-    } else if matrix.is_none() && best_cost == nearest_cost {
-      for (pos, q) in qcoeffs.iter_mut().enumerate() {
-        *q =
-          T::cast_from(self.nearest(coeffs[pos], self.step_at(pos, matrix)));
-      }
-      nearest_eob
-    } else {
-      tail.eob
-    };
-    if matrix.is_some() {
-      // AV1's EOB groups double in length. Release bits from higher groups
-      // first, then compare zero, nearest and truncated levels for each
-      // group at its complete adaptive rate and reconstructed distortion.
-      baseline.copy_from_slice(qcoeffs);
-      let mut end = usize::from(nearest_eob);
-      while end > 0 {
-        let start = end.next_power_of_two() >> 1;
-        for rounding in [0, 1, 2] {
-          let mut changed = false;
-          for &pos in &scan[start..end] {
-            let pos = usize::from(pos);
-            let c = i32::cast_from(coeffs[pos]);
-            let step = self.step_at(pos, matrix);
-            let near = self.nearest(coeffs[pos], step);
-            let level = if rounding == 0 {
-              0
-            } else if rounding == 1 {
-              near
-            } else {
-              let floor = ((c.unsigned_abs() << self.log_tx_scale) / step)
-                .min(near.unsigned_abs());
-              copysign(floor, c)
-            };
-            baseline[pos] = T::cast_from(level);
-            changed |= baseline[pos] != qcoeffs[pos];
-          }
-          if changed {
-            let eob = scan[..usize::from(nearest_eob)]
-              .iter()
-              .rposition(|&p| i32::cast_from(baseline[usize::from(p)]) != 0)
-              .map_or(0, |i| (i + 1) as u16);
-            let cost = score(baseline, eob, model.total_cost(baseline, eob));
-            if cost < best_cost {
-              best_cost = cost;
-              best_eob = eob;
-              for &p in &scan[start..end] {
-                qcoeffs[usize::from(p)] = baseline[usize::from(p)];
+      if search_end && !last {
+        let new_end = (si + 1) as u16;
+        let end_rate = model.eob_cost(new_end);
+        let mut suffix_rd = best_rd + (i128::from(distortion) << 7);
+        for level in [q, lower].into_iter().filter(|&q| q != 0) {
+          let new_rate =
+            end_rate + model.coeff_cost(si, pos, level, true, &EMPTY);
+          let new_dist = delta(level);
+          let new_rd = rd_cost(new_rate, new_dist, rdmult);
+          if new_rd < suffix_rd {
+            best = level;
+            coeff_rate = new_rate;
+            coeff_dist = new_dist;
+            suffix_rd = new_rd;
+            if eob != new_end {
+              for &p in &scan[si + 1..usize::from(eob)] {
+                qcoeffs[usize::from(p)] = T::cast_from(0);
+                levels[padded(usize::from(p))] = 0;
               }
+              eob = new_end;
+              rate = 0;
+              distortion = 0;
+              nonzero = 0;
             }
           }
         }
-        for &p in &scan[start..end] {
-          baseline[usize::from(p)] = qcoeffs[usize::from(p)];
-        }
-        end = start;
+      }
+      qcoeffs[pos] = T::cast_from(best);
+      levels[padded(pos)] = best.unsigned_abs().min(127) as u8;
+      if search_end {
+        rate += coeff_rate;
+        distortion += coeff_dist;
+        nonzero += usize::from(best != 0);
       }
     }
-    if nearest_cost < best_cost {
-      for (pos, q) in qcoeffs.iter_mut().enumerate() {
-        *q =
-          T::cast_from(self.nearest(coeffs[pos], self.step_at(pos, matrix)));
-      }
-      return nearest_eob;
+    // SAH: update_skip. A dense block no longer participates in the skip comparison.
+    if nonzero <= 4
+      && rd_cost(model.skip_cost(true), 0, rdmult)
+        < rd_cost(rate + model.skip_cost(false), distortion, rdmult)
+    {
+      qcoeffs.fill(T::cast_from(0));
+      eob = 0;
     }
-    best_eob
+    eob
   }
 
   pub(crate) fn dequantize_optimized<T: Coefficient>(
@@ -266,13 +231,20 @@ impl QuantizationContext {
     matrix: Option<&[u8]>, bit_depth: usize,
   ) {
     let limit = 1 << (bit_depth + 7);
+    let steps =
+      [u32::from(self.dc_quant.get()), u32::from(self.ac_quant.get())];
     for (pos, (&q, r)) in qcoeffs.iter().zip(rcoeffs).enumerate() {
-      r.write(T::cast_from(reconstruct_level(
-        i32::cast_from(q),
-        self.step_at(pos, matrix),
-        self.log_tx_scale,
-        limit,
-      )));
+      let q = i32::cast_from(q);
+      let value = if q == 0 {
+        0
+      } else {
+        let step = match matrix {
+          None => steps[usize::from(pos != 0)],
+          Some(_) => self.step_at(pos, matrix),
+        };
+        reconstruct_level(q, step, self.log_tx_scale, limit)
+      };
+      r.write(T::cast_from(value));
     }
   }
 }
@@ -305,27 +277,10 @@ mod tests {
     )
   }
 
-  fn scorer<'a>(
-    qc: &'a QuantizationContext, coeffs: &'a [i32], matrix: Option<&'a [u8]>,
-    depth: usize, lambda: f64,
-  ) -> impl FnMut(&[i32], u16, f64) -> f64 + 'a {
-    move |q, _, bits| {
-      let mut rec = vec![MaybeUninit::new(0); q.len()];
-      qc.dequantize_optimized(q, &mut rec, matrix, depth);
-      // SAFETY: dequantize_optimized initializes the entire output.
-      let rec = unsafe { slice_assume_init_mut(&mut rec) };
-      let energy: i64 = rec
-        .iter()
-        .enumerate()
-        .map(|(i, &d)| {
-          let forward = matrix
-            .map_or(32, |m| (1024 + i64::from(m[i]) / 2) / i64::from(m[i]));
-          let d = i64::from(d);
-          (d * (d - 2 * i64::from(coeffs[i])) * forward * forward + 512) >> 10
-        })
-        .sum();
-      energy as f64 / (1 << (2 * (3 - qc.log_tx_scale))) as f64 + lambda * bits
-    }
+  fn test_lambda(pixel_lambda: f64) -> u64 {
+    // For intra luma, RDCOST multiplies coefficient distortion by 128
+    // and the plane multiplier is 17/4. A pixel SSE unit is 64 coefficient SSE units.
+    (pixel_lambda * 64.0 * 128.0 * 4.0 / 17.0).round() as u64
   }
 
   #[test]
@@ -341,9 +296,11 @@ mod tests {
       TxType::DCT_DCT,
       None,
       8,
-      2.0,
+      test_lambda(2.0),
+      false,
+      false,
+      false,
       || panic!("unused rate model"),
-      |_, _, _| panic!("unused reconstruction"),
     );
     assert_eq!((eob, q), (0, [0; 16]));
   }
@@ -368,9 +325,11 @@ mod tests {
           ty,
           None,
           8,
-          0.0,
+          test_lambda(0.0),
+          false,
+          false,
+          false,
           || model(tx, ty),
-          scorer(&qc, &coeffs, None, 8, 0.0)
         ),
         62
       );
@@ -383,9 +342,11 @@ mod tests {
           ty,
           None,
           8,
-          1e8,
+          test_lambda(1e8),
+          false,
+          false,
+          false,
           || model(tx, ty),
-          scorer(&qc, &coeffs, None, 8, 1e8)
         ),
         0
       );
@@ -400,13 +361,48 @@ mod tests {
           ty,
           None,
           8,
-          1e8,
+          test_lambda(1e8),
+          false,
+          false,
+          false,
           || model(tx, ty),
-          scorer(&qc, &coeffs, None, 8, 1e8)
         ),
         0
       );
       assert_eq!(q, [0; 64]);
+    }
+  }
+
+  #[test]
+  fn coeff_opt_light_chroma_only_during_encode() {
+    let tx = TxSize::TX_4X4;
+    let mut qc = QuantizationContext::default();
+    qc.update(100, tx, false, 8, 0, 0);
+    let step = i32::from(qc.dc_quant.get());
+    let mut coeffs = [0; 16];
+    coeffs[0] = step * 9 / 16;
+    let lambda = (4 * step * step) as u64;
+    let code = |chroma, encode_pass, ty| {
+      let mut q = [0; 16];
+      qc.quantize_optimized(
+        &coeffs,
+        &mut q,
+        tx,
+        ty,
+        None,
+        8,
+        lambda,
+        false,
+        chroma,
+        encode_pass,
+        || model(tx, ty),
+      );
+      q[0]
+    };
+    assert_eq!(code(true, false, TxType::DCT_DCT), 0);
+    assert_eq!(code(true, true, TxType::DCT_DCT), 1);
+    for (chroma, ty) in [(false, TxType::DCT_DCT), (true, TxType::IDTX)] {
+      assert_eq!(code(chroma, false, ty), code(chroma, true, ty));
     }
   }
 
@@ -433,9 +429,11 @@ mod tests {
       ty,
       None,
       8,
-      lambda,
+      test_lambda(lambda),
+      false,
+      false,
+      false,
       || model(tx, ty),
-      scorer(&qc, &coeffs, None, 8, lambda),
     );
     let mut expected = [0; 16];
     expected[0] = 2;
@@ -459,7 +457,7 @@ mod tests {
       let initial: Vec<i32> = coeffs
         .iter()
         .enumerate()
-        .map(|(pos, &c)| qc.nearest(c, qc.step_at(pos, matrix)))
+        .map(|(pos, &c)| qc.fp_level(c, pos, matrix, depth))
         .collect();
       let end = |q: &[i32]| {
         scan
@@ -479,9 +477,11 @@ mod tests {
           ty,
           matrix,
           depth,
-          lambda,
+          test_lambda(lambda),
+          false,
+          false,
+          false,
           || model(tx, ty),
-          scorer(&qc, &coeffs, matrix, depth, lambda),
         );
         assert_eq!(eob, end(&q));
         assert!(q
@@ -502,22 +502,62 @@ mod tests {
               let weight = matrix.map_or(32, |m| {
                 (1024 + i64::from(m[i]) / 2) / i64::from(m[i])
               });
-              // Compare relative-to-zero distortion, rounding in Q10.
-              let reconstructed = i64::from(*r);
-              (reconstructed
-                * (reconstructed - 2 * i64::from(c))
-                * weight
-                * weight
-                + 512)
-                >> 10
+              // SAH: get_coeff_dist_diff0. Transform scale precedes the
+              // separate rounding of weighted residual and prediction energy.
+              let square = |error: i64| {
+                let v = (error << qc.log_tx_scale) * weight;
+                (v * v + 512) >> 10
+              };
+              square(i64::from(c) - i64::from(*r)) - square(i64::from(c))
             })
             .sum();
-          sse as f64 / (1 << (2 * (3 - qc.log_tx_scale))) as f64
+          let adaptive = sse as f64 / 64.0
             + lambda * f64::from(rate.total_cost(q, end(q)))
-              / (1 << COEFF_RATE_BITS) as f64
+              / (1 << COEFF_RATE_BITS) as f64;
+          let mut model = model(tx, ty);
+          let mut levels = [0; TX_PAD_2D];
+          for (pos, &v) in q.iter().enumerate() {
+            levels[pos + pos / tx.height().min(32) * TX_PAD_HOR] =
+              v.unsigned_abs().min(127) as u8;
+          }
+          let eob = end(q);
+          let mut frozen = model.skip_cost(eob == 0);
+          if eob != 0 {
+            frozen += model.eob_cost(eob);
+            for (si, &p) in scan[..usize::from(eob)].iter().enumerate() {
+              let p = usize::from(p);
+              frozen += model.coeff_cost(
+                si,
+                p,
+                q[p],
+                si + 1 == usize::from(eob),
+                &levels,
+              );
+            }
+          }
+          (adaptive, rd_cost(frozen, sse, (test_lambda(lambda) * 17 + 2) >> 2))
         };
-        assert!(cost(&q) <= cost(&initial));
-        assert!(cost(&q) <= cost(&baseline));
+        let selected = cost(&q);
+        // SAH: svt_av1_optimize_b, libaom: av1_optimize_txb. Levels only move
+        // down from the FP quantizer. With a matrix, FP adds its rounding
+        // before the weight, so where the weight is below 32 it rounds below
+        // nearest and the deadzone quantizer can hold a larger, closer level
+        // that the search never sees. The bound against that quantizer only
+        // holds when its levels lie within the searched range.
+        let reachable = baseline.iter().zip(&initial).all(|(&s, &f)| {
+          s == 0 || s.signum() == f.signum() && s.abs() <= f.abs()
+        });
+        let mut others = vec![("quant-FP", cost(&initial))];
+        if reachable {
+          others.push(("scalar", cost(&baseline)));
+        }
+        // The search prices levels with the block-start costs, as the
+        // references do. Adaptation within the block can reorder candidates,
+        // so the adaptive measure is only bounded when rate is free.
+        for (name, other) in others {
+          assert!((lambda != 0.0 || selected.0 <= other.0) && selected.1 <= other.1,
+            "{tx:?} {ty:?} {depth}-bit lambda={lambda}, (adaptive, frozen): selected={selected:?}, {name}={other:?}");
+        }
       }
     }
   }

@@ -51,8 +51,10 @@ use crate::{encode_block_post_cdef, encode_block_pre_cdef};
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum RDOType {
+  Encode,
   PixelDistRealRate,
   TxDistRealRate,
+  QmTxDistRealRate,
   TxDistEstRate,
 }
 
@@ -61,9 +63,9 @@ impl RDOType {
   pub const fn needs_tx_dist(self) -> bool {
     match self {
       // Pixel-domain distortion and exact ec rate
-      RDOType::PixelDistRealRate => false,
+      RDOType::Encode | RDOType::PixelDistRealRate => false,
       // Tx-domain distortion and exact ec rate
-      RDOType::TxDistRealRate => true,
+      RDOType::TxDistRealRate | RDOType::QmTxDistRealRate => true,
       // Tx-domain distortion and txdist-based rate
       RDOType::TxDistEstRate => true,
     }
@@ -71,8 +73,8 @@ impl RDOType {
   #[inline]
   pub const fn needs_coeff_rate(self) -> bool {
     match self {
-      RDOType::PixelDistRealRate => true,
-      RDOType::TxDistRealRate => true,
+      RDOType::Encode | RDOType::PixelDistRealRate => true,
+      RDOType::TxDistRealRate | RDOType::QmTxDistRealRate => true,
       RDOType::TxDistEstRate => false,
     }
   }
@@ -256,6 +258,22 @@ fn compute_distortion<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, bsize: BlockSize,
   is_chroma_block: bool, tile_bo: TileBlockOffset, luma_only: bool,
 ) -> ScaledDistortion {
+  compute_distortion_with_luma(
+    fi,
+    ts,
+    bsize,
+    is_chroma_block,
+    tile_bo,
+    luma_only,
+    None,
+  )
+}
+
+fn compute_distortion_with_luma<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, bsize: BlockSize,
+  is_chroma_block: bool, tile_bo: TileBlockOffset, luma_only: bool,
+  luma: Option<ScaledDistortion>,
+) -> ScaledDistortion {
   let area = Area::BlockStartingAt { bo: tile_bo.0 };
   let input_region = ts.input_tile.planes[0].subregion(area);
   let rec_region = ts.rec.planes[0].subregion(area);
@@ -274,7 +292,7 @@ fn compute_distortion<T: Pixel>(
     return ScaledDistortion::zero();
   }
 
-  let mut distortion = match fi.config.tune {
+  let mut distortion = luma.unwrap_or_else(|| match fi.config.tune {
     Tune::Psychovisual => cdef_dist_wxh(
       &input_region,
       &rec_region,
@@ -305,7 +323,7 @@ fn compute_distortion<T: Pixel>(
       fi.sequence.bit_depth,
       fi.cpu_feature_level,
     ),
-  } * fi.dist_scale[0];
+  } * fi.dist_scale[0]);
 
   if is_chroma_block
     && !luma_only
@@ -344,6 +362,44 @@ fn compute_distortion<T: Pixel>(
     }
   }
   distortion
+}
+
+fn qm_mode_rdo_type<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, cw: &ContextWriter,
+  tile_bo: TileBlockOffset, ordinary: RDOType,
+) -> RDOType {
+  // SAH: svt_use_qmpsnr. Only an all-intra sequence uses QM error for the
+  // outer mode decision. An intra frame in a reordered sequence is ordinary.
+  if fi.config.coeff_opt
+    && fi.qm_levels[0] < 15
+    && (fi.sequence.still_picture || fi.config.max_key_frame_interval == 1)
+    && crate::encoder::get_qidx(fi, ts, cw, tile_bo) != 0
+  {
+    RDOType::QmTxDistRealRate
+  } else {
+    ordinary
+  }
+}
+
+fn qm_mode_distortion<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, bsize: BlockSize,
+  is_chroma_block: bool, tile_bo: TileBlockOffset, tx_dist: ScaledDistortion,
+) -> ScaledDistortion {
+  // SAH: svt_use_qmpsnr. U and V share a level in this encoder. If they
+  // are flat, add their usual pixel error to the weighted luma transform error.
+  if is_chroma_block && fi.qm_levels[1] == 15 {
+    compute_distortion_with_luma(
+      fi,
+      ts,
+      bsize,
+      true,
+      tile_bo,
+      false,
+      Some(tx_dist),
+    )
+  } else {
+    tx_dist
+  }
 }
 
 // Compute the transform-domain distortion for an encode
@@ -862,6 +918,7 @@ fn luma_chroma_mode_rdo<T: Pixel>(
 
     for sidx in select_segment(fi, ts, tile_bo, bsize, skip) {
       cw.bc.blocks.set_segmentation_idx(tile_bo, bsize, sidx);
+      let rdo_type = qm_mode_rdo_type(fi, ts, cw, tile_bo, rdo_type);
 
       let (tx_size, tx_type) = rdo_tx_size_type(
         fi, ts, cw, bsize, tile_bo, luma_mode, ref_frames, mvs, skip,
@@ -908,7 +965,9 @@ fn luma_chroma_mode_rdo<T: Pixel>(
         );
 
         let rate = wr.tell_frac() - tell;
-        let distortion = if fi.use_tx_domain_distortion && !need_recon_pixel {
+        let distortion = if rdo_type == RDOType::QmTxDistRealRate {
+          qm_mode_distortion(fi, ts, bsize, is_chroma_block, tile_bo, tx_dist)
+        } else if fi.use_tx_domain_distortion && !need_recon_pixel {
           compute_tx_distortion(
             fi,
             ts,
@@ -1015,6 +1074,7 @@ pub fn rdo_mode_decision<T: Pixel>(
 
   if best.pred_mode_luma.is_intra() && is_chroma_block && bsize.cfl_allowed() {
     cw.bc.blocks.set_segmentation_idx(tile_bo, bsize, best.sidx);
+    let rdo_type = qm_mode_rdo_type(fi, ts, cw, tile_bo, rdo_type);
 
     let chroma_mode = PredictionMode::UV_CFL_PRED;
     let cw_checkpoint = cw.checkpoint(&tile_bo, fi.sequence.chroma_sampling);
@@ -1054,7 +1114,7 @@ pub fn rdo_mode_decision<T: Pixel>(
           tile_bo,
           best.skip,
         );
-        let (has_coeff, _) = encode_block_post_cdef(
+        let (has_coeff, tx_dist) = encode_block_post_cdef(
           fi,
           ts,
           cw,
@@ -1079,9 +1139,11 @@ pub fn rdo_mode_decision<T: Pixel>(
 
         let rate = wr.tell_frac() - tell;
 
-        // For CFL, tx-domain distortion is not an option.
-        let distortion =
-          compute_distortion(fi, ts, bsize, is_chroma_block, tile_bo, false);
+        let distortion = if rdo_type == RDOType::QmTxDistRealRate {
+          qm_mode_distortion(fi, ts, bsize, is_chroma_block, tile_bo, tx_dist)
+        } else {
+          compute_distortion(fi, ts, bsize, is_chroma_block, tile_bo, false)
+        };
         let rd = compute_rd_cost(fi, rate, distortion);
         if rd < best.rd_cost {
           best.rd_cost = rd;
@@ -1724,7 +1786,14 @@ pub fn rdo_tx_type_decision<T: Pixel>(
       Some(cw.checkpoint(&tile_bo, fi.sequence.chroma_sampling));
   }
 
-  let rdo_type = if fi.use_tx_domain_distortion {
+  // SAH: svt_use_qmpsnr. All transform candidates share the coefficient
+  // domain when their plane uses a matrix and the segment is lossy.
+  let rdo_type = if fi.config.coeff_opt
+    && fi.qm_levels[0] < 15
+    && crate::encoder::get_qidx(fi, ts, cw, tile_bo) != 0
+  {
+    RDOType::QmTxDistRealRate
+  } else if fi.use_tx_domain_distortion {
     RDOType::TxDistRealRate
   } else {
     RDOType::PixelDistRealRate
@@ -1785,7 +1854,9 @@ pub fn rdo_tx_type_decision<T: Pixel>(
     };
 
     let rate = wr.tell_frac() - tell;
-    let distortion = if fi.use_tx_domain_distortion {
+    let distortion = if rdo_type == RDOType::QmTxDistRealRate {
+      tx_dist
+    } else if fi.use_tx_domain_distortion {
       compute_tx_distortion(
         fi,
         ts,

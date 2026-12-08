@@ -7,6 +7,35 @@ pub(crate) const COEFF_RATE_BITS: u8 = 9;
 
 type Counter = WriterBase<WriterCounter>;
 
+// SAH: av1_cost_symbol, av1_prob_cost (1/512 bit).
+const PROB_COST: [u16; 128] = [
+  512, 506, 501, 495, 489, 484, 478, 473, 467, 462, 456, 451, 446, 441, 435,
+  430, 425, 420, 415, 410, 405, 400, 395, 390, 385, 380, 375, 371, 366, 361,
+  356, 352, 347, 343, 338, 333, 329, 324, 320, 316, 311, 307, 302, 298, 294,
+  289, 285, 281, 277, 273, 268, 264, 260, 256, 252, 248, 244, 240, 236, 232,
+  228, 224, 220, 216, 212, 209, 205, 201, 197, 194, 190, 186, 182, 179, 175,
+  171, 168, 164, 161, 157, 153, 150, 146, 143, 139, 136, 132, 129, 125, 122,
+  119, 115, 112, 109, 105, 102, 99, 95, 92, 89, 86, 82, 79, 76, 73, 70, 66,
+  63, 60, 57, 54, 51, 48, 45, 42, 38, 35, 32, 29, 26, 23, 20, 18, 15, 12, 9,
+  6, 3,
+];
+
+fn symbol_cost(cdf: &[u16], symbol: usize) -> u32 {
+  // SAH: svt_aom_get_syntax_rate_from_cdf. rav1e stores its adaptation
+  // counter in the last entry; the last symbol ends at zero.
+  let hi = if symbol == 0 { 32768 } else { cdf[symbol - 1] };
+  let lo = if symbol + 1 == cdf.len() { 0 } else { cdf[symbol] };
+  probability_cost(u32::from(hi - lo))
+}
+
+#[inline]
+fn probability_cost(probability: u32) -> u32 {
+  let probability = probability.clamp(4, 32767);
+  let shift = 14 - probability.ilog2();
+  let normalized = (((probability << shift) + 64) >> 7).min(255);
+  u32::from(PROB_COST[normalized as usize - 128]) + (shift << COEFF_RATE_BITS)
+}
+
 // Header CDFs are each visited at most once per block. Keep the interval for
 // exact range counting and the block-start cost for the local search.
 #[derive(Default)]
@@ -14,7 +43,6 @@ struct HeaderSymbol {
   fl: u16,
   fh: u16,
   nms: u16,
-  cost: std::cell::OnceCell<u32>,
 }
 
 impl HeaderSymbol {
@@ -22,16 +50,16 @@ impl HeaderSymbol {
     let fl = if s == 0 { 32768 } else { cdf[s - 1] };
     let fh = cdf[s];
     let nms = (cdf.len() - s) as u16;
-    Self { fl, fh, nms, cost: Default::default() }
+    Self { fl, fh, nms }
   }
 
-  fn cost(&self, start: &Counter) -> u32 {
-    *self.cost.get_or_init(|| {
-      let mut counter = start.clone();
-      let before = counter.position::<COEFF_RATE_BITS>();
-      self.write(&mut counter);
-      (counter.position::<COEFF_RATE_BITS>() - before) as u32
-    })
+  /// The same cost as `symbol_cost` on the CDF this symbol was taken from.
+  /// Most header symbols of a block are never priced, so price on demand.
+  #[inline]
+  fn cost(&self) -> u32 {
+    // The last symbol of a CDF (nms == 1) ends at zero.
+    let lo = if self.nms == 1 { 0 } else { self.fh };
+    probability_cost(u32::from(self.fl - lo))
   }
 
   fn write(&self, w: &mut Counter) {
@@ -79,25 +107,18 @@ impl MagnitudeCdfs {
 
 impl MagnitudeCosts {
   fn cost(
-    &mut self, w: &Counter, cdf: &MagnitudeCdfs, kind: MagnitudeSymbol,
-    s: usize,
+    &mut self, cdf: &MagnitudeCdfs, kind: MagnitudeSymbol, s: usize,
   ) -> u32 {
     fn row<const N: usize>(
-      w: &Counter, cache: &mut Option<[u32; N]>, cdf: &[u16; N], s: usize,
+      cache: &mut Option<[u32; N]>, cdf: &[u16; N], s: usize,
     ) -> u32 {
-      cache.get_or_insert_with(|| {
-        std::array::from_fn(|i| {
-          let mut counter = w.clone();
-          let before = counter.position::<COEFF_RATE_BITS>();
-          counter.symbol(i as u32, cdf);
-          (counter.position::<COEFF_RATE_BITS>() - before) as u32
-        })
-      })[s]
+      cache.get_or_insert_with(|| std::array::from_fn(|i| symbol_cost(cdf, i)))
+        [s]
     }
     match kind {
-      MagnitudeSymbol::Base(c) => row(w, &mut self.base[c], &cdf.base[c], s),
-      MagnitudeSymbol::Last(c) => row(w, &mut self.last[c], &cdf.last[c], s),
-      MagnitudeSymbol::Br(c) => row(w, &mut self.br[c], &cdf.br[c], s),
+      MagnitudeSymbol::Base(c) => row(&mut self.base[c], &cdf.base[c], s),
+      MagnitudeSymbol::Last(c) => row(&mut self.last[c], &cdf.last[c], s),
+      MagnitudeSymbol::Br(c) => row(&mut self.br[c], &cdf.br[c], s),
     }
   }
 }
@@ -269,11 +290,22 @@ impl CoeffRateModel {
     }
   }
 
+  pub(crate) fn skip_cost(&self, skip: bool) -> u32 {
+    self.skip[usize::from(skip)].cost()
+  }
+
+  pub(crate) fn eob_cost(&self, eob: u16) -> u32 {
+    // SAH: get_eob_cost. Skip and transform type are separate syntax.
+    self.header_cost(eob)
+      - self.skip_cost(false)
+      - self.tx_type.as_ref().map_or(0, |s| s.cost())
+  }
+
   pub(crate) fn header_cost(&self, eob: u16) -> u32 {
     let mut cost = 0;
     self.header(eob, |event| {
       cost += match event {
-        HeaderEvent::Symbol(s) => s.cost(&self.start),
+        HeaderEvent::Symbol(s) => s.cost(),
         HeaderEvent::Literal(n, _) => u32::from(n) << COEFF_RATE_BITS,
       }
     });
@@ -287,11 +319,11 @@ impl CoeffRateModel {
     let level = signed_level.unsigned_abs() as usize;
     let mut cost = 0;
     self.syntax.magnitude(si, pos, level, is_last, levels, |kind, s| {
-      cost += self.costs.cost(&self.start, &self.cdfs, kind, s);
+      cost += self.costs.cost(&self.cdfs, kind, s);
     });
     if level > 0 {
       cost += if si == 0 {
-        self.dc_sign[usize::from(signed_level < 0)].cost(&self.start)
+        self.dc_sign[usize::from(signed_level < 0)].cost()
       } else {
         1 << COEFF_RATE_BITS
       };
@@ -456,11 +488,17 @@ mod test {
     assert_eq!(sizes, TxSize::TX_SIZES_ALL);
   }
 
-  fn symbol<const N: usize>(start: &Counter, cdf: &[u16; N], s: usize) -> u32 {
-    let mut w = start.clone();
-    let initial = w.position::<COEFF_RATE_BITS>();
-    w.symbol(s as u32, cdf);
-    (w.position::<COEFF_RATE_BITS>() - initial) as u32
+  fn symbol<const N: usize>(_: &Counter, cdf: &[u16; N], s: usize) -> u32 {
+    let upper = if s == 0 { 32768 } else { cdf[s - 1] };
+    let lower = if s + 1 == N { 0 } else { cdf[s] };
+    let mut p = u32::from(upper - lower).clamp(4, 32767);
+    let mut bits = 0;
+    while p < 16384 {
+      p *= 2;
+      bits += 512;
+    }
+    let normalized = ((p + 64) / 128).min(255);
+    bits + (-512.0 * (f64::from(normalized) / 256.0).log2()).round() as u32
   }
 
   #[test]
