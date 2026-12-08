@@ -39,6 +39,18 @@ pub struct EncoderStats {
   #[cfg(test)]
   #[serde(skip)]
   pub(crate) partition_counts: [usize; 10],
+  #[cfg(test)]
+  #[serde(skip)]
+  pub(crate) high_precision_mv: Option<bool>,
+  #[cfg(test)]
+  #[serde(skip)]
+  pub(crate) reference_hp_areas: [Option<u8>; 2],
+  #[cfg(test)]
+  #[serde(skip)]
+  pub(crate) coded_mv_counts: [usize; 2],
+  #[cfg(test)]
+  #[serde(skip)]
+  pub(crate) compound_mv_blocks: usize,
   /// Stores count of pixels belonging to each block size in this frame
   pub block_size_counts: [usize; BlockSize::BLOCK_SIZES_ALL],
   /// Stores count of pixels belonging to skip blocks in this frame
@@ -76,6 +88,14 @@ impl Default for EncoderStats {
       inferred_global_modes: 0,
       #[cfg(test)]
       partition_counts: [0; 10],
+      #[cfg(test)]
+      high_precision_mv: None,
+      #[cfg(test)]
+      reference_hp_areas: [None; 2],
+      #[cfg(test)]
+      coded_mv_counts: [0; 2],
+      #[cfg(test)]
+      compound_mv_blocks: 0,
       block_size_counts: [0; BlockSize::BLOCK_SIZES_ALL],
       skip_block_count: 0,
       #[cfg(test)]

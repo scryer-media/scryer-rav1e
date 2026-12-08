@@ -91,6 +91,12 @@ pub struct EncoderConfig {
   #[cfg_attr(feature = "serialize", serde(skip))]
   pub(crate) forced_partition:
     Option<(crate::partition::BlockSize, crate::partition::PartitionType)>,
+  /// Use eighth-pixel motion vectors on fine-quantizer inter frames.
+  #[serde(default)]
+  pub eighth_pel: bool,
+  #[cfg(test)]
+  #[serde(skip)]
+  pub(crate) forced_eighth_pel: Option<[bool; 2]>,
   /// The base quantizer to use.
   pub quantizer: usize,
   /// Search frame-level CDEF strengths and damping on the deblocked picture.
@@ -192,6 +198,9 @@ impl EncoderConfig {
       ext_partitions: false,
       #[cfg(test)]
       forced_partition: None,
+      eighth_pel: false,
+      #[cfg(test)]
+      forced_eighth_pel: None,
       quantizer: 100,
       cdef_search: false,
       temporal_filter: false,
@@ -303,6 +312,7 @@ impl fmt::Display for EncoderConfig {
       ("min_quantizer", self.min_quantizer.to_string()),
       ("low_latency", self.low_latency.to_string()),
       ("ext_partitions", self.ext_partitions.to_string()),
+      ("eighth_pel", self.eighth_pel.to_string()),
       ("tune", self.tune.to_string()),
       (
         "rdo_lookahead_frames",

@@ -41,6 +41,8 @@ mod temporal_filter;
 
 #[cfg(test)]
 mod coeff_opt;
+#[cfg(test)]
+mod eighth_pel;
 
 #[cfg(feature = "decode_test")]
 use aom::AomDecoder;

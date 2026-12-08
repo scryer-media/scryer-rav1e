@@ -184,6 +184,9 @@ pub struct CliOptions {
   /// Search extended AV1 partition shapes.
   #[clap(long, help_heading = "ENCODE SETTINGS")]
   pub ext_partitions: bool,
+  /// Use eighth-pixel motion vectors on fine-quantizer inter frames.
+  #[clap(long, help_heading = "ENCODE SETTINGS")]
+  pub eighth_pel: bool,
   /// Disables scene detection entirely.
   /// Has a significant speed-to-quality trade-off in full encodes.
   /// Useful for chunked encoding.
@@ -740,6 +743,7 @@ fn parse_config(matches: &CliOptions) -> Result<EncoderConfig, CliError> {
 
   cfg.low_latency = matches.low_latency;
   cfg.temporal_mv = matches.temporal_mv;
+  cfg.eighth_pel = matches.eighth_pel;
   // Disables scene_detection
   if matches.no_scene_detection {
     cfg.speed_settings.scene_detection_mode = SceneDetectionSpeed::None;

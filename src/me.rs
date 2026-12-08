@@ -20,7 +20,7 @@ use crate::partition::*;
 use crate::predict::PredictionMode;
 use crate::tiling::*;
 use crate::util::ILog;
-use crate::util::{clamp, Pixel};
+use crate::util::{clamp, CastFromPrimitive, Pixel};
 use crate::FrameInvariants;
 
 use arrayvec::*;
@@ -41,14 +41,31 @@ pub struct FrameMEStats {
   pub rows: usize,
 }
 
+#[derive(Debug)]
+pub struct ReferenceMotionStats {
+  grids: [FrameMEStats; REF_FRAMES],
+  pub(crate) high_precision_area_pct: Option<u8>,
+}
+
+impl std::ops::Deref for ReferenceMotionStats {
+  type Target = [FrameMEStats; REF_FRAMES];
+  fn deref(&self) -> &Self::Target {
+    &self.grids
+  }
+}
+
+impl std::ops::DerefMut for ReferenceMotionStats {
+  fn deref_mut(&mut self) -> &mut Self::Target {
+    &mut self.grids
+  }
+}
+
 /// cbindgen:ignore
-pub type RefMEStats = Arc<RwLock<[FrameMEStats; REF_FRAMES]>>;
+pub type RefMEStats = Arc<RwLock<ReferenceMotionStats>>;
 /// cbindgen:ignore
-pub type ReadGuardMEStats<'a> =
-  RwLockReadGuard<'a, [FrameMEStats; REF_FRAMES]>;
+pub type ReadGuardMEStats<'a> = RwLockReadGuard<'a, ReferenceMotionStats>;
 /// cbindgen:ignore
-pub type WriteGuardMEStats<'a> =
-  RwLockWriteGuard<'a, [FrameMEStats; REF_FRAMES]>;
+pub type WriteGuardMEStats<'a> = RwLockWriteGuard<'a, ReferenceMotionStats>;
 
 impl FrameMEStats {
   #[inline]
@@ -65,16 +82,10 @@ impl FrameMEStats {
     }
   }
   pub fn new_arc_array(cols: usize, rows: usize) -> RefMEStats {
-    Arc::new(RwLock::new([
-      FrameMEStats::new(cols, rows),
-      FrameMEStats::new(cols, rows),
-      FrameMEStats::new(cols, rows),
-      FrameMEStats::new(cols, rows),
-      FrameMEStats::new(cols, rows),
-      FrameMEStats::new(cols, rows),
-      FrameMEStats::new(cols, rows),
-      FrameMEStats::new(cols, rows),
-    ]))
+    Arc::new(RwLock::new(ReferenceMotionStats {
+      grids: std::array::from_fn(|_| FrameMEStats::new(cols, rows)),
+      high_precision_area_pct: None,
+    }))
   }
 }
 
@@ -533,25 +544,57 @@ fn get_subset_predictors(
   MotionEstimationSubsets { min_sad, median, subset_b, subset_c }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct MotionPredictors<'a> {
+  pub vectors: [MotionVector; 2],
+  pub costs: Option<&'a crate::context::MvCosts>,
+}
+
 pub fn estimate_motion<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, w: usize, h: usize,
   tile_bo: TileBlockOffset, ref_frame: RefType,
-  pmv: Option<[MotionVector; 2]>, corner: MVSamplingMode,
+  pmv: Option<MotionPredictors<'_>>, corner: MVSamplingMode,
   extensive_search: bool, ssdec: u8, lambda: Option<u32>,
 ) -> Option<MotionSearchResult> {
   if let Some(ref rec) =
     fi.rec_buffer.frames[fi.ref_frames[ref_frame.to_index()] as usize]
   {
     let frame_bo = ts.to_frame_block_offset(tile_bo);
-    let (mvx_min, mvx_max, mvy_min, mvy_max) =
-      get_mv_range(fi.w_in_b, fi.h_in_b, frame_bo, w << ssdec, h << ssdec);
+    let (mvx_min, mvx_max, mvy_min, mvy_max) = if let Some(p) =
+      pmv.filter(|p| p.costs.is_some())
+    {
+      // SAH: md_subpel_search, svt_av1_set_mv_search_range, svt_av1_set_subpel_mv_search_range.
+      // Use this window for the full-pel seed as well, so the search starts in range.
+      let axis =
+        |origin: usize, extent: usize, frame: usize, predictor: i16| {
+          const MAX_FULL_PEL: isize = 1023;
+          const INTERP_EXTEND: isize = 4;
+          let reference = isize::from(predictor);
+          let full = reference >> 3;
+          let min = (-(origin as isize) - (extent as isize) - INTERP_EXTEND)
+            .max(full - MAX_FULL_PEL + isize::from(reference & 7 != 0))
+            .max((crate::context::MV_LOW as isize >> 3) + 1);
+          let max = (frame as isize - origin as isize + INTERP_EXTEND)
+            .min(full + MAX_FULL_PEL)
+            .min((crate::context::MV_UPP as isize >> 3) - 1);
+          (
+            (min * 8).max(reference - MAX_FULL_PEL * 8),
+            (max * 8).min(reference + MAX_FULL_PEL * 8),
+          )
+        };
+      let (xmin, xmax) =
+        axis(frame_bo.0.x * MI_SIZE, w, fi.w_in_b * MI_SIZE, p.vectors[0].col);
+      let (ymin, ymax) =
+        axis(frame_bo.0.y * MI_SIZE, h, fi.h_in_b * MI_SIZE, p.vectors[0].row);
+      (xmin, xmax, ymin, ymax)
+    } else {
+      get_mv_range(fi.w_in_b, fi.h_in_b, frame_bo, w << ssdec, h << ssdec)
+    };
 
     let lambda = lambda.unwrap_or({
       // 0.5 is a fudge factor
       (fi.me_lambda * 256.0 * 0.5) as u32
     });
-
-    let global_mv = [MotionVector { row: 0, col: 0 }; 2];
 
     let po = frame_bo.to_luma_plane_offset();
     let (mvx_min, mvx_max, mvy_min, mvy_max) =
@@ -580,7 +623,7 @@ pub fn estimate_motion<T: Pixel>(
       tile_bo,
       po,
       lambda,
-      pmv.unwrap_or(global_mv),
+      pmv.unwrap_or_default(),
       w,
       h,
       mvx_min,
@@ -593,7 +636,7 @@ pub fn estimate_motion<T: Pixel>(
       ssdec,
     );
 
-    if let Some(pmv) = pmv {
+    if let Some(pmv) = pmv.filter(|_| fi.force_integer_mv == 0) {
       let use_satd: bool = fi.config.speed_settings.motion.use_satd_subpel;
       if use_satd {
         best.rd = get_fullpel_mv_rd(
@@ -642,7 +685,7 @@ fn refine_subsampled_motion_estimate<T: Pixel>(
     let (mvx_min, mvx_max, mvy_min, mvy_max) =
       get_mv_range(fi.w_in_b, fi.h_in_b, frame_bo, w << ssdec, h << ssdec);
 
-    let pmv = [MotionVector { row: 0, col: 0 }; 2];
+    let pmv = MotionPredictors::default();
 
     let po = frame_bo.to_luma_plane_offset();
     let (mvx_min, mvx_max, mvy_min, mvy_max) =
@@ -693,7 +736,7 @@ fn refine_subsampled_motion_estimate<T: Pixel>(
 fn full_pixel_me<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>,
   org_region: &PlaneRegion<T>, p_ref: &Plane<T>, tile_bo: TileBlockOffset,
-  po: PlaneOffset, lambda: u32, pmv: [MotionVector; 2], w: usize, h: usize,
+  po: PlaneOffset, lambda: u32, pmv: MotionPredictors<'_>, w: usize, h: usize,
   mvx_min: isize, mvx_max: isize, mvy_min: isize, mvy_max: isize,
   ref_frame: RefType, corner: MVSamplingMode, extensive_search: bool,
   ssdec: u8,
@@ -842,7 +885,7 @@ fn full_pixel_me<T: Pixel>(
         // the number of search locations stays the same.
         4 >> ssdec,
         lambda,
-        [MotionVector::default(); 2],
+        MotionPredictors::default(),
       );
 
       if results.rd.cost < best.rd.cost {
@@ -856,7 +899,7 @@ fn full_pixel_me<T: Pixel>(
 
 fn sub_pixel_me<T: Pixel>(
   fi: &FrameInvariants<T>, po: PlaneOffset, org_region: &PlaneRegion<T>,
-  p_ref: &Plane<T>, lambda: u32, pmv: [MotionVector; 2], mvx_min: isize,
+  p_ref: &Plane<T>, lambda: u32, pmv: MotionPredictors<'_>, mvx_min: isize,
   mvx_max: isize, mvy_min: isize, mvy_max: isize, w: usize, h: usize,
   use_satd: bool, best: &mut MotionSearchResult, ref_frame: RefType,
 ) {
@@ -884,7 +927,7 @@ fn sub_pixel_me<T: Pixel>(
 fn get_best_predictor<T: Pixel>(
   fi: &FrameInvariants<T>, po: PlaneOffset, org_region: &PlaneRegion<T>,
   p_ref: &Plane<T>, predictors: &[MotionVector], bit_depth: usize,
-  pmv: [MotionVector; 2], lambda: u32, mvx_min: isize, mvx_max: isize,
+  pmv: MotionPredictors<'_>, lambda: u32, mvx_min: isize, mvx_max: isize,
   mvy_min: isize, mvy_max: isize, w: usize, h: usize,
 ) -> MotionSearchResult {
   let mut best: MotionSearchResult = MotionSearchResult::empty();
@@ -955,7 +998,7 @@ const DIAMOND_R1_PATTERN: [MotionVector; 4] = search_pattern!(
 fn fullpel_diamond_search<T: Pixel>(
   fi: &FrameInvariants<T>, po: PlaneOffset, org_region: &PlaneRegion<T>,
   p_ref: &Plane<T>, current: &mut MotionSearchResult, bit_depth: usize,
-  pmv: [MotionVector; 2], lambda: u32, mvx_min: isize, mvx_max: isize,
+  pmv: MotionPredictors<'_>, lambda: u32, mvx_min: isize, mvx_max: isize,
   mvy_min: isize, mvy_max: isize, w: usize, h: usize,
 ) {
   // Define the initial and the final scale (log2) of the diamond.
@@ -1055,7 +1098,7 @@ const SQUARE_REFINE_PATTERN: [MotionVector; 8] = search_pattern!(
 fn hexagon_search<T: Pixel>(
   fi: &FrameInvariants<T>, po: PlaneOffset, org_region: &PlaneRegion<T>,
   p_ref: &Plane<T>, current: &mut MotionSearchResult, bit_depth: usize,
-  pmv: [MotionVector; 2], lambda: u32, mvx_min: isize, mvx_max: isize,
+  pmv: MotionPredictors<'_>, lambda: u32, mvx_min: isize, mvx_max: isize,
   mvy_min: isize, mvy_max: isize, w: usize, h: usize,
 ) {
   // The first iteration of hexagon search is implemented separate from
@@ -1170,7 +1213,7 @@ const UMH_PATTERN: [MotionVector; 16] = search_pattern!(
 fn uneven_multi_hex_search<T: Pixel>(
   fi: &FrameInvariants<T>, po: PlaneOffset, org_region: &PlaneRegion<T>,
   p_ref: &Plane<T>, current: &mut MotionSearchResult, bit_depth: usize,
-  pmv: [MotionVector; 2], lambda: u32, mvx_min: isize, mvx_max: isize,
+  pmv: MotionPredictors<'_>, lambda: u32, mvx_min: isize, mvx_max: isize,
   mvy_min: isize, mvy_max: isize, w: usize, h: usize, me_range: i16,
 ) {
   assert!(!current.is_empty());
@@ -1302,6 +1345,139 @@ fn uneven_multi_hex_search<T: Pixel>(
   );
 }
 
+// libaom: upsampled_pref_error, aom_variance, highbd_10_variance, highbd_12_variance.
+// The prediction is evaluated at the source bit depth; high-bit-depth totals are
+// rounded to the 8-bit scale of the motion vector error cost.
+fn prediction_variance<T: Pixel>(
+  source: &PlaneRegion<T>, prediction: &PlaneRegion<T>, w: usize, h: usize,
+  bit_depth: usize,
+) -> u64 {
+  let mut sum = 0i64;
+  let mut sse = 0u64;
+  for y in 0..h {
+    let (mut row_sum, mut row_sse) = (0i32, 0u32);
+    for (&s, &p) in source[y][..w].iter().zip(&prediction[y][..w]) {
+      let d = i32::cast_from(s) - i32::cast_from(p);
+      row_sum += d;
+      row_sse += (d * d) as u32;
+    }
+    sum += i64::from(row_sum);
+    sse += u64::from(row_sse);
+  }
+  let shift = bit_depth - 8;
+  if shift != 0 {
+    sse = (sse + (1 << (2 * shift - 1))) >> (2 * shift);
+    sum = (sum + (1 << (shift - 1))) >> shift;
+  }
+  (sse as i64 - sum * sum / (w * h) as i64).max(0) as u64
+}
+
+#[test]
+fn prediction_variance_scales_high_bit_depth() {
+  fn variance<T: Pixel>(src: &[u16], pred: &[u16], shift: usize) -> u64 {
+    let to_plane = |v: &[u16]| {
+      let mut p = Plane::<T>::new(8, 4, 0, 0, 0, 0);
+      let stride = p.cfg.stride;
+      for (i, &x) in v.iter().enumerate() {
+        p.data_origin_mut()[i / 8 * stride + i % 8] = T::cast_from(x << shift);
+      }
+      p
+    };
+    let (s, p) = (to_plane(src), to_plane(pred));
+    let area = Area::StartingAt { x: 0, y: 0 };
+    prediction_variance(&s.region(area), &p.region(area), 8, 4, 8 + shift)
+  }
+  let src: Vec<u16> = (0..32).map(|i| (i * 37 % 251) as u16).collect();
+  let pred: Vec<u16> = (0..32).map(|i| (i * 53 % 241) as u16).collect();
+  let mean = |v: &[u16]| v.iter().map(|&x| i64::from(x)).sum::<i64>();
+  let sse: i64 = src
+    .iter()
+    .zip(&pred)
+    .map(|(&a, &b)| (i64::from(a) - i64::from(b)).pow(2))
+    .sum();
+  let sum = mean(&src) - mean(&pred);
+  let expected = (sse - sum * sum / 32) as u64;
+  assert_eq!(variance::<u8>(&src, &pred, 0), expected);
+  assert_eq!(variance::<u16>(&src, &pred, 2), expected);
+  assert_eq!(variance::<u16>(&src, &pred, 4), expected);
+}
+
+#[test]
+fn eighth_pel_tree_stages_and_refinement() {
+  let mv = |row, col| MotionVector { row, col };
+  for hp in [false, true] {
+    let mut result = MotionSearchResult::empty();
+    let mut visited = Vec::new();
+    subpel_tree(&mut result, hp, |v| {
+      visited.push(v);
+      let dy = i32::from(v.row) - 1;
+      let dx = i32::from(v.col) - 7;
+      MVCandidateRD { cost: (dy * dy + dx * dx) as u64, sad: 0 }
+    });
+    assert_eq!(
+      &visited[..9],
+      &[
+        mv(0, 0),
+        mv(0, -4),
+        mv(0, 4),
+        mv(-4, 0),
+        mv(4, 0),
+        mv(4, 4),
+        mv(-4, 4),
+        mv(0, 8),
+        mv(-4, 8)
+      ]
+    );
+    assert_eq!(result.mv, if hp { mv(1, 7) } else { mv(0, 8) });
+    assert_eq!(visited.iter().any(|v| (v.row | v.col) & 1 != 0), hp);
+  }
+}
+
+fn subpel_tree(
+  best: &mut MotionSearchResult, allow_hp: bool,
+  mut score: impl FnMut(MotionVector) -> MVCandidateRD,
+) {
+  best.rd = score(best.mv);
+  // SAH: md_subpel_me_controls, svt_av1_find_best_sub_pixel_tree. Level 1 makes two checks per round.
+  let rounds = if allow_hp { 3 } else { 2 };
+  for round in 0..rounds {
+    let center = best.mv;
+    let step = 4 >> round;
+    let mut check = |best: &mut MotionSearchResult, row: i16, col: i16| {
+      let mv = MotionVector { row, col };
+      let rd = score(mv);
+      if rd.cost < best.rd.cost {
+        *best = MotionSearchResult { mv, rd };
+      }
+      rd.cost
+    };
+    // SAH: svt_first_level_check, get_best_diag_step.
+    let left = check(best, center.row, center.col - step);
+    let right = check(best, center.row, center.col + step);
+    let up = check(best, center.row - step, center.col);
+    let down = check(best, center.row + step, center.col);
+    let mut dc = if left <= right { -step } else { step };
+    let mut dr = if up <= down { -step } else { step };
+    check(best, center.row + dr, center.col + dc);
+    let first = best.mv;
+    if first == center {
+      continue;
+    }
+    // SAH: svt_second_level_check_v2.
+    if center.row == first.row {
+      dr = -dr;
+    } else if center.col == first.col {
+      dc = -dc;
+    }
+    let previous = best.rd.cost;
+    check(best, first.row + dr, first.col);
+    check(best, first.row, first.col + dc);
+    if best.rd.cost < previous {
+      check(best, first.row + dr, first.col + dc);
+    }
+  }
+}
+
 /// Run a subpixel diamond search. The search is run on multiple step sizes.
 ///
 /// For each step size, candidate motion vectors are examined for improvement
@@ -1310,7 +1486,7 @@ fn uneven_multi_hex_search<T: Pixel>(
 #[profiling::function]
 fn subpel_diamond_search<T: Pixel>(
   fi: &FrameInvariants<T>, po: PlaneOffset, org_region: &PlaneRegion<T>,
-  _p_ref: &Plane<T>, bit_depth: usize, pmv: [MotionVector; 2], lambda: u32,
+  _p_ref: &Plane<T>, bit_depth: usize, pmv: MotionPredictors<'_>, lambda: u32,
   mvx_min: isize, mvx_max: isize, mvy_min: isize, mvy_max: isize, w: usize,
   h: usize, use_satd: bool, current: &mut MotionSearchResult,
   ref_frame: RefType,
@@ -1332,6 +1508,66 @@ fn subpel_diamond_search<T: Pixel>(
     Rect { x: 0, y: 0, width: cfg.width, height: cfg.height },
   );
 
+  if let Some(costs) = pmv.costs {
+    // SAH: reset_enc_dec, svt_aom_compute_rd_mult_based_on_qindex, update_lambda.
+    // md_subpel_search takes the 8-bit full lambda, including for high-bit-depth inputs.
+    let q = f64::from(crate::quantize::dc_q(fi.base_q_idx, 0, 8).get());
+    let base = if fi.intra_only {
+      3.3
+    } else if fi.pyramid_level == 0 {
+      3.25
+    } else {
+      3.2
+    };
+    let lambda = ((base + 0.0015 * q) * q * q) as u64;
+    let leaf = !fi.intra_only && fi.pyramid_level != 0 && fi.show_frame;
+    let rdmult = lambda * if leaf { 180 } else { 150 } >> 7;
+    // SAH: svt_init_mv_cost_params, svt_mv_err_cost.
+    let error_per_bit = (rdmult >> 6).max(1);
+    let tile_rect = TileRect { x: 0, y: 0, width: mc_w, height: mc_h };
+    let score = |mv: MotionVector| {
+      if !(mvx_min..=mvx_max).contains(&(mv.col as isize))
+        || !(mvy_min..=mvy_max).contains(&(mv.row as isize))
+      {
+        return MVCandidateRD::empty();
+      }
+      let Some(rate) = costs.cost(mv, pmv.vectors[0]) else {
+        return MVCandidateRD::empty();
+      };
+      // libaom: upsampled_pref_error. Predict with the encoder's own filter kernels.
+      PredictionMode::NEWMV.predict_inter_single(
+        fi,
+        tile_rect,
+        0,
+        po,
+        &mut tmp_region,
+        mc_w,
+        mc_h,
+        ref_frame,
+        mv,
+        // The filter is not known during the search: use the frame's, or
+        //  the regular filter when blocks choose their own.
+        [if fi.is_filter_switchable {
+          crate::mc::FilterMode::REGULAR
+        } else {
+          fi.default_filter
+        }; 2],
+      );
+      let variance = prediction_variance(
+        org_region,
+        &tmp_region.as_const(),
+        w,
+        h,
+        bit_depth,
+      );
+      MVCandidateRD {
+        sad: variance as u32,
+        cost: variance + ((u64::from(rate) * error_per_bit + 8192) >> 14),
+      }
+    };
+    subpel_tree(current, fi.allow_high_precision_mv, score);
+    return;
+  }
   // start at 1/2 pel and end at 1/4 or 1/8 pel
   let (mut diamond_radius_log2, diamond_radius_end_log2) =
     (2u8, u8::from(!fi.allow_high_precision_mv));
@@ -1385,7 +1621,7 @@ fn subpel_diamond_search<T: Pixel>(
 #[inline]
 fn get_fullpel_mv_rd<T: Pixel>(
   fi: &FrameInvariants<T>, po: PlaneOffset, org_region: &PlaneRegion<T>,
-  p_ref: &Plane<T>, bit_depth: usize, pmv: [MotionVector; 2], lambda: u32,
+  p_ref: &Plane<T>, bit_depth: usize, pmv: MotionPredictors<'_>, lambda: u32,
   use_satd: bool, mvx_min: isize, mvx_max: isize, mvy_min: isize,
   mvy_max: isize, w: usize, h: usize, cand_mv: MotionVector,
 ) -> MVCandidateRD {
@@ -1410,7 +1646,7 @@ fn get_fullpel_mv_rd<T: Pixel>(
 
 fn get_subpel_mv_rd<T: Pixel>(
   fi: &FrameInvariants<T>, po: PlaneOffset, org_region: &PlaneRegion<T>,
-  bit_depth: usize, pmv: [MotionVector; 2], lambda: u32, use_satd: bool,
+  bit_depth: usize, pmv: MotionPredictors<'_>, lambda: u32, use_satd: bool,
   mvx_min: isize, mvx_max: isize, mvy_min: isize, mvy_max: isize, w: usize,
   h: usize, cand_mv: MotionVector, tmp_region: &mut PlaneRegionMut<T>,
   ref_frame: RefType,
@@ -1451,7 +1687,7 @@ fn get_subpel_mv_rd<T: Pixel>(
 /// Compute the rate distortion stats for a motion vector.
 #[inline(always)]
 fn compute_mv_rd<T: Pixel>(
-  fi: &FrameInvariants<T>, pmv: [MotionVector; 2], lambda: u32,
+  fi: &FrameInvariants<T>, pmv: MotionPredictors<'_>, lambda: u32,
   use_satd: bool, bit_depth: usize, w: usize, h: usize, cand_mv: MotionVector,
   plane_org: &PlaneRegion<'_, T>, plane_ref: &PlaneRegion<'_, T>,
 ) -> MVCandidateRD {
@@ -1461,18 +1697,29 @@ fn compute_mv_rd<T: Pixel>(
     get_sad(plane_org, plane_ref, w, h, bit_depth, fi.cpu_feature_level)
   };
 
-  let rate1 = get_mv_rate(cand_mv, pmv[0], fi.allow_high_precision_mv);
-  let rate2 = get_mv_rate(cand_mv, pmv[1], fi.allow_high_precision_mv);
-  let rate = rate1.min(rate2 + 1);
-
-  MVCandidateRD { cost: 256 * sad as u64 + rate as u64 * lambda as u64, sad }
+  let rate_cost = if let Some(costs) = pmv.costs {
+    // NEWMV codes its difference against stack entry zero. Its joint and
+    // component symbols use the live tile probabilities at this block.
+    // libaom: mvsad_err_cost. Table rates in 1/512 bit.
+    let Some(rate) = costs.cost(cand_mv, pmv.vectors[0]) else {
+      return MVCandidateRD::empty();
+    };
+    (u64::from(rate) * u64::from(lambda)) >> 9
+  } else {
+    let rate1 =
+      get_mv_rate(cand_mv, pmv.vectors[0], fi.allow_high_precision_mv);
+    let rate2 =
+      get_mv_rate(cand_mv, pmv.vectors[1], fi.allow_high_precision_mv);
+    u64::from(rate1.min(rate2 + 1)) * u64::from(lambda)
+  };
+  MVCandidateRD { cost: 256 * sad as u64 + rate_cost, sad }
 }
 
 #[profiling::function]
 fn full_search<T: Pixel>(
   fi: &FrameInvariants<T>, x_lo: isize, x_hi: isize, y_lo: isize, y_hi: isize,
   w: usize, h: usize, org_region: &PlaneRegion<T>, p_ref: &Plane<T>,
-  po: PlaneOffset, step: usize, lambda: u32, pmv: [MotionVector; 2],
+  po: PlaneOffset, step: usize, lambda: u32, pmv: MotionPredictors<'_>,
 ) -> MotionSearchResult {
   let search_region = p_ref.region(Area::Rect {
     x: x_lo,

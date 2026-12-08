@@ -33,7 +33,7 @@ use crate::lrf::*;
 use crate::mc::{FilterMode, MotionVector};
 use crate::me::estimate_motion;
 use crate::me::MVSamplingMode;
-use crate::me::MotionSearchResult;
+use crate::me::{MotionPredictors, MotionSearchResult};
 use crate::motion_compensate;
 use crate::partition::PartitionType::*;
 use crate::partition::RefType::*;
@@ -1347,6 +1347,9 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
   let mut mv_stacks = ArrayVec::<_, 20>::new();
   let mut mode_contexts = ArrayVec::<_, 7>::new();
 
+  let mv_costs = fi.config.eighth_pel.then(|| {
+    crate::context::MvCosts::new(&cw.fc.nmv_context, fi.mv_precision())
+  });
   for (i, &ref_frames) in ref_frames_set.iter().enumerate() {
     let mut mv_stack = ArrayVec::<CandidateMV, 9>::new();
     mode_contexts.push(cw.find_mvrefs(
@@ -1373,7 +1376,7 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
       bsize.height(),
       tile_bo,
       ref_frames[0],
-      Some(pmv),
+      Some(MotionPredictors { vectors: pmv, costs: mv_costs.as_ref() }),
       MVSamplingMode::CORNER { right: true, bottom: true },
       false,
       0,
