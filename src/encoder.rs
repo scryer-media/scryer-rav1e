@@ -21,6 +21,11 @@ use rayon::iter::*;
 use crate::activity::*;
 use crate::api::*;
 use crate::cdef::*;
+use crate::compound::{
+  interintra_allowed, interintra_blend, interintra_pred_mode, ref_distance,
+  smooth_interintra_weight, subsampled_mask, wedge_mask, CompoundTools,
+  InterBlend,
+};
 use crate::context::*;
 use crate::deblock::*;
 use crate::ec::*;
@@ -307,11 +312,12 @@ impl Sequence {
       reduced_still_picture_hdr: config.still_picture,
       enable_filter_intra: false,
       enable_intra_edge_filter: true,
-      enable_interintra_compound: false,
-      enable_masked_compound: false,
+      enable_interintra_compound: config.compound_modes
+        && !config.still_picture,
+      enable_masked_compound: config.compound_modes && !config.still_picture,
       enable_dual_filter: config.switchable_filters && !config.still_picture,
       enable_order_hint: !config.still_picture,
-      enable_jnt_comp: false,
+      enable_jnt_comp: config.compound_modes && !config.still_picture,
       enable_ref_frame_mvs: config.temporal_mv && !config.still_picture,
       enable_warped_motion: false,
       enable_superres: false,
@@ -1409,6 +1415,66 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
   rdo_type: RDOType,
   need_recon_pixel: bool,
 ) -> (bool, ScaledDistortion) {
+  encode_tx_block_sse(
+    fi,
+    ts,
+    cw,
+    w,
+    p,
+    tile_partition_bo,
+    bx,
+    by,
+    tx_bo,
+    mode,
+    tx_size,
+    tx_type,
+    bsize,
+    po,
+    skip,
+    qidx,
+    ac,
+    pred_intra_param,
+    rdo_type,
+    need_recon_pixel,
+    None,
+  )
+}
+
+/// `encode_tx_block` that also writes the transform-domain SSE of the
+/// coefficients to `tx_sse` when the RDO type measures transform-domain
+/// distortion.
+// libaom: dist_block_tx_domain (sse)
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_tx_block_sse<T: Pixel, W: Writer>(
+  fi: &FrameInvariants<T>,
+  ts: &mut TileStateMut<'_, T>,
+  cw: &mut ContextWriter,
+  w: &mut W,
+  p: usize,
+  // Offset in the luma plane of the partition enclosing this block.
+  tile_partition_bo: TileBlockOffset,
+  // tx block position within a partition, unit: tx block number
+  bx: usize,
+  by: usize,
+  // Offset in the luma plane where this tx block is colocated. Note that for
+  // a chroma block, this offset might be outside of the current partition.
+  // For example in 4:2:0, four 4x4 luma partitions share one 4x4 chroma block,
+  // this block is part of the last 4x4 partition, but its `tx_bo` offset
+  // matches the offset of the first 4x4 partition.
+  tx_bo: TileBlockOffset,
+  mode: PredictionMode,
+  tx_size: TxSize,
+  tx_type: TxType,
+  bsize: BlockSize,
+  po: PlaneOffset,
+  skip: bool,
+  qidx: u8,
+  ac: &[i16],
+  pred_intra_param: IntraParam,
+  rdo_type: RDOType,
+  need_recon_pixel: bool,
+  tx_sse: Option<&mut ScaledDistortion>,
+) -> (bool, ScaledDistortion) {
   let PlaneConfig { xdec, ydec, .. } = ts.input.planes[p].cfg;
   let tile_rect = ts.tile_rect().decimated(xdec, ydec);
   let area = Area::BlockRect {
@@ -1631,6 +1697,18 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
       }
 
       let bias = distortion_scale(fi, ts.to_frame_block_offset(tx_bo), bsize);
+      if let Some(tx_sse) = tx_sse {
+        let raw_sse = coeffs
+          .iter()
+          .map(|&a| {
+            let c = i32::cast_from(a);
+            (c * c) as u64
+          })
+          .sum::<u64>();
+        let raw_sse = (raw_sse + tx_dist_scale_rounding_offset)
+          >> tx_dist_scale_bits;
+        *tx_sse = RawDistortion::new(raw_sse) * bias * fi.dist_scale[p];
+      }
       RawDistortion::new(raw_tx_dist) * bias * fi.dist_scale[p]
     } else {
       ScaledDistortion::zero()
@@ -1647,7 +1725,7 @@ pub fn motion_compensate<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, luma_mode: PredictionMode, ref_frames: [RefType; 2],
   mvs: [MotionVector; 2], filters: [FilterMode; 2], bsize: BlockSize,
-  tile_bo: TileBlockOffset, luma_only: bool,
+  tile_bo: TileBlockOffset, luma_only: bool, blend: InterBlend,
 ) {
   debug_assert!(!luma_mode.is_intra());
 
@@ -1684,14 +1762,33 @@ pub fn motion_compensate<T: Pixel>(
     let tile_rect = luma_tile_rect.decimated(xdec, ydec);
 
     let area = Area::BlockStartingAt { bo: tile_bo.0 };
+    let (width, height) = (plane_bsize.width(), plane_bsize.height());
+
+    // Inter-intra: predict the intra part in place first, since its edges
+    // come from the reconstruction around the block, then keep a copy.
+    // dav1d: recon_tmpl.c mc/interintra; libaom: av1_build_interintra_predictor
+    let mut intra = ArrayVec::<T, { 32 * 32 }>::new();
+    if let InterBlend::InterIntra { mode, .. } = blend {
+      interintra_intra_pred(
+        fi,
+        rec,
+        tile_rect,
+        tile_bo,
+        bsize,
+        plane_bsize,
+        mode,
+        &mut intra,
+      );
+    }
+
     predict_inter_plane(
       fi,
       tile_rect,
       p,
       po,
       &mut rec.subregion_mut(area),
-      plane_bsize.width(),
-      plane_bsize.height(),
+      width,
+      height,
       bsize.width() >> xdec,
       bsize.height() >> ydec,
       luma_mode,
@@ -1701,7 +1798,71 @@ pub fn motion_compensate<T: Pixel>(
       &cw.bc.blocks.as_const(),
       tile_bo,
       compound_buffer,
+      blend,
     );
+
+    if let InterBlend::InterIntra { mode, wedge } = blend {
+      let dst = &mut rec.subregion_mut(area);
+      match wedge {
+        Some(index) => {
+          let mask = wedge_mask(bsize, false, index as usize);
+          interintra_blend(dst, &intra, width, height, |r, c| {
+            subsampled_mask(mask, bsize.width(), r, c, xdec, ydec)
+          });
+        }
+        None => interintra_blend(dst, &intra, width, height, |r, c| {
+          smooth_interintra_weight(mode, r, c, width, height)
+        }),
+      }
+    }
+  }
+}
+
+/// The intra half of an inter-intra prediction of one plane. It is built in
+/// place, since its edges come from the reconstruction around the block, and
+/// copied out to `out`.
+// libaom: av1_build_intra_predictors_for_interintra
+pub(crate) fn interintra_intra_pred<T: Pixel>(
+  fi: &FrameInvariants<T>, rec: &mut PlaneRegionMut<'_, T>,
+  tile_rect: TileRect, tile_bo: TileBlockOffset, bsize: BlockSize,
+  plane_bsize: BlockSize, mode: crate::predict::InterIntraMode,
+  out: &mut ArrayVec<T, { 32 * 32 }>,
+) {
+  let bit_depth = fi.sequence.bit_depth;
+  let po = tile_bo.plane_offset(rec.plane_cfg);
+  let tx_size = max_txsize_rect_lookup[plane_bsize as usize];
+  let pred_mode = interintra_pred_mode(mode);
+  let mut edge_buf = Aligned::uninit_array();
+  let edges = get_intra_edges(
+    &mut edge_buf,
+    &rec.as_const(),
+    tile_bo,
+    0,
+    0,
+    bsize,
+    po,
+    tx_size,
+    bit_depth,
+    Some(pred_mode),
+    fi.sequence.enable_intra_edge_filter,
+    IntraParam::None,
+  );
+  let mut region = rec.subregion_mut(Area::BlockStartingAt { bo: tile_bo.0 });
+  pred_mode.predict_intra(
+    tile_rect,
+    &mut region,
+    tx_size,
+    bit_depth,
+    &[],
+    IntraParam::None,
+    None,
+    &edges,
+    fi.cpu_feature_level,
+  );
+  out.clear();
+  let (width, height) = (plane_bsize.width(), plane_bsize.height());
+  for r in 0..height {
+    out.extend(region[r][..width].iter().copied());
   }
 }
 
@@ -1713,7 +1874,7 @@ pub(crate) fn predict_inter_plane<T: Pixel>(
   part_width: usize, part_height: usize, mode: PredictionMode,
   ref_frames: [RefType; 2], mvs: [MotionVector; 2], filters: [FilterMode; 2],
   blocks: &TileBlocks<'_>, tile_bo: TileBlockOffset,
-  compound_buffer: &mut InterCompoundBuffers,
+  compound_buffer: &mut InterCompoundBuffers, blend: InterBlend,
 ) {
   let cols = (width / part_width) as isize;
   let rows = (height / part_height) as isize;
@@ -1740,9 +1901,13 @@ pub(crate) fn predict_inter_plane<T: Pixel>(
       mvs,
       filters,
       compound_buffer,
+      blend,
     );
     return;
   }
+
+  // Blocks smaller than 8x8 are never compound or inter-intra.
+  debug_assert_eq!(blend, InterBlend::Average);
 
   for y in 0..rows {
     for x in 0..cols {
@@ -1766,6 +1931,7 @@ pub(crate) fn predict_inter_plane<T: Pixel>(
         vectors,
         pair,
         compound_buffer,
+        InterBlend::Average,
       );
     }
   }
@@ -1846,8 +2012,9 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
   cw: &mut ContextWriter, w: &mut W, luma_mode: PredictionMode,
   chroma_mode: PredictionMode, angle_delta: AngleDelta,
   ref_frames: [RefType; 2], mvs: [MotionVector; 2], filters: [FilterMode; 2],
-  bsize: BlockSize, tile_bo: TileBlockOffset, decision: impl Into<BlockSkip>,
-  cfl: CFLParams, tx_size: TxSize, tx_type: TxType, mode_context: usize,
+  blend: InterBlend, bsize: BlockSize, tile_bo: TileBlockOffset,
+  decision: impl Into<BlockSkip>, cfl: CFLParams, tx_size: TxSize,
+  tx_type: TxType, mode_context: usize,
   mv_stack: &[CandidateMV], rdo_type: RDOType, need_recon_pixel: bool,
   enc_stats: Option<&mut EncoderStats>,
 ) -> (bool, ScaledDistortion) {
@@ -1870,6 +2037,12 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
   if is_inter {
     assert!(luma_mode == chroma_mode);
   };
+  // Skip mode implies an average; intra blocks have no blend.
+  let blend = if is_inter && !skip_mode { blend } else { InterBlend::Average };
+  debug_assert!(
+    !blend.is_interintra()
+      || (!luma_mode.is_compound() && interintra_allowed(bsize))
+  );
   let signal_filters = fi.is_filter_switchable
     && !skip_mode
     && luma_mode.needs_interp_filter(
@@ -1908,6 +2081,7 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
   cw.bc.blocks.set_ref_frames(tile_bo, bsize, ref_frames);
   cw.bc.blocks.set_motion_vectors(tile_bo, bsize, mvs);
   cw.bc.blocks.set_interp_filters(tile_bo, bsize, filters);
+  cw.bc.blocks.set_blend(tile_bo, bsize, blend);
 
   //write_q_deltas();
   if cw.bc.code_deltas
@@ -2017,6 +2191,16 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
           assert_eq!(mvs[0].col, mv_stack[0].this_mv.col);
         }
       }
+      let tools = CompoundTools::of(&fi.sequence);
+      if luma_mode.is_compound() {
+        let equal_distance =
+          ref_distance(fi, ref_frames[0]) == ref_distance(fi, ref_frames[1]);
+        cw.write_compound_type(w, tile_bo, bsize, blend, tools, equal_distance);
+      } else if tools.interintra && interintra_allowed(bsize) {
+        cw.write_interintra(w, bsize, blend);
+      } else {
+        debug_assert_eq!(blend, InterBlend::Average);
+      }
       if signal_filters {
         cw.write_interp_filters(w, tile_bo, ref_frames, filters);
       }
@@ -2119,6 +2303,21 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
     if skip {
       enc_stats.skip_block_count += pixels;
     }
+    if is_inter {
+      let kind = match blend {
+        InterBlend::Average if luma_mode.is_compound() => Some(0),
+        InterBlend::Distance => Some(1),
+        InterBlend::Wedge { .. } => Some(2),
+        InterBlend::DiffWtd { .. } => Some(3),
+        InterBlend::Average if interintra_allowed(bsize) => Some(4),
+        InterBlend::InterIntra { wedge: None, .. } => Some(5),
+        InterBlend::InterIntra { wedge: Some(_), .. } => Some(6),
+        InterBlend::Average => None,
+      };
+      if let Some(kind) = kind {
+        enc_stats.compound_blend_counts[kind] += 1;
+      }
+    }
   }
 
   if fi.sequence.enable_intra_edge_filter {
@@ -2141,6 +2340,7 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
   if is_inter {
     motion_compensate(
       fi, ts, cw, luma_mode, ref_frames, mvs, filters, bsize, tile_bo, false,
+      blend,
     );
     write_tx_tree(
       fi,
@@ -2557,6 +2757,7 @@ pub fn encode_block_with_modes<T: Pixel, W: Writer>(
     ref_frames,
     mvs,
     mode_decision.interp_filters,
+    mode_decision.blend,
     bsize,
     tile_bo,
     skip,
@@ -3117,6 +3318,7 @@ fn encode_partition_topdown<T: Pixel, W: Writer>(
         ref_frames,
         mvs,
         part_decision.interp_filters,
+        part_decision.blend,
         bsize,
         tile_bo,
         skip,

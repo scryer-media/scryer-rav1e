@@ -702,7 +702,7 @@ impl ContextWriter<'_> {
     self.bc.left_tx_context[bo.y_in_sb()] as usize
   }
 
-  fn txfm_partition_context(
+  pub(crate) fn txfm_partition_context(
     &self, bo: TileBlockOffset, bsize: BlockSize, tx_size: TxSize, tbx: usize,
     tby: usize,
   ) -> usize {

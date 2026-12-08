@@ -25,6 +25,11 @@ pub struct CDFContext {
   pub comp_mode_cdf: [[u16; 2]; COMP_INTER_CONTEXTS],
   pub comp_ref_cdf: [[[u16; 2]; FWD_REFS - 1]; REF_CONTEXTS],
   pub comp_ref_type_cdf: [[u16; 2]; COMP_REF_TYPE_CONTEXTS],
+  pub compound_idx_cdf: [[u16; 2]; COMP_INDEX_CONTEXTS],
+  pub comp_group_idx_cdf: [[u16; 2]; COMP_GROUP_IDX_CONTEXTS],
+  pub compound_type_cdf: [[u16; 2]; BlockSize::BLOCK_SIZES_ALL],
+  pub interintra_cdf: [[u16; 2]; BLOCK_SIZE_GROUPS],
+  pub wedge_interintra_cdf: [[u16; 2]; BlockSize::BLOCK_SIZES_ALL],
   pub dc_sign_cdf: [[[u16; 2]; DC_SIGN_CONTEXTS]; PLANE_TYPES],
   pub drl_cdfs: [[u16; 2]; DRL_MODE_CONTEXTS],
   pub eob_extra_cdf:
@@ -61,6 +66,11 @@ pub struct CDFContext {
   pub deblock_delta_cdf: [u16; DELTA_LF_PROBS + 1],
   pub deblock_delta_multi_cdf: [[u16; DELTA_LF_PROBS + 1]; FRAME_LF_COUNT],
   pub partition_w8_cdf: [[u16; 4]; PARTITION_TYPES],
+  // Small-log CDFs (len <= 4) must precede the large ones: a large-log
+  // entry copies CDF_LEN_MAX values and would overwrite a following small CDF.
+  pub interintra_mode_cdf:
+    [[u16; crate::predict::InterIntraMode::INTERINTRA_MODES as usize];
+      BLOCK_SIZE_GROUPS],
 
   pub eob_flag_cdf16: [[[u16; 5]; 2]; PLANE_TYPES],
   pub intra_tx_2_cdf: [[[u16; 5]; INTRA_MODES]; TX_SIZE_SQR_CONTEXTS],
@@ -94,6 +104,7 @@ pub struct CDFContext {
 
   pub cfl_alpha_cdf: [[u16; CFL_ALPHABET_SIZE]; CFL_ALPHA_CONTEXTS],
   pub inter_tx_1_cdf: [[u16; TX_TYPES]; TX_SIZE_SQR_CONTEXTS],
+  pub wedge_idx_cdf: [[u16; 16]; BlockSize::BLOCK_SIZES_ALL],
 
   pub nmv_context: NMVContext,
 }
@@ -147,6 +158,13 @@ impl CDFContext {
       drl_cdfs: default_drl_cdf,
       switchable_interp_cdf: default_switchable_interp_cdf,
       compound_mode_cdf: default_compound_mode_cdf,
+      compound_idx_cdf: default_compound_idx_cdfs,
+      comp_group_idx_cdf: default_comp_group_idx_cdfs,
+      compound_type_cdf: default_compound_type_cdf,
+      wedge_idx_cdf: default_wedge_idx_cdf,
+      interintra_cdf: default_interintra_cdf,
+      interintra_mode_cdf: default_interintra_mode_cdf,
+      wedge_interintra_cdf: default_wedge_interintra_cdf,
       nmv_context: default_nmv_context,
       deblock_delta_multi_cdf: default_delta_lf_multi_cdf,
       deblock_delta_cdf: default_delta_lf_cdf,
@@ -245,6 +263,13 @@ impl CDFContext {
     reset_2d!(self.drl_cdfs);
     reset_2d!(self.switchable_interp_cdf);
     reset_2d!(self.compound_mode_cdf);
+    reset_2d!(self.compound_idx_cdf);
+    reset_2d!(self.comp_group_idx_cdf);
+    reset_2d!(self.compound_type_cdf);
+    reset_2d!(self.wedge_idx_cdf);
+    reset_2d!(self.interintra_cdf);
+    reset_2d!(self.interintra_mode_cdf);
+    reset_2d!(self.wedge_interintra_cdf);
     reset_2d!(self.deblock_delta_multi_cdf);
     reset_1d!(self.deblock_delta_cdf);
     reset_2d!(self.spatial_segmentation_cdfs);
@@ -406,6 +431,12 @@ impl CDFContext {
       self.compound_mode_cdf.first().unwrap().as_ptr() as usize;
     let compound_mode_cdf_end =
       compound_mode_cdf_start + size_of_val(&self.compound_mode_cdf);
+    macro_rules! span {
+      ($field:ident) => {{
+        let start = self.$field.first().unwrap().as_ptr() as usize;
+        (stringify!($field), start, start + size_of_val(&self.$field))
+      }};
+    }
     let nmv_context_start = &self.nmv_context as *const NMVContext as usize;
     let nmv_context_end = nmv_context_start + size_of_val(&self.nmv_context);
     let deblock_delta_multi_cdf_start =
@@ -524,6 +555,13 @@ impl CDFContext {
       ("drl_cdfs", drl_cdfs_start, drl_cdfs_end),
       ("switchable_interp_cdf", interp_start, interp_end),
       ("compound_mode_cdf", compound_mode_cdf_start, compound_mode_cdf_end),
+      span!(compound_idx_cdf),
+      span!(comp_group_idx_cdf),
+      span!(compound_type_cdf),
+      span!(wedge_idx_cdf),
+      span!(interintra_cdf),
+      span!(interintra_mode_cdf),
+      span!(wedge_interintra_cdf),
       ("nmv_context", nmv_context_start, nmv_context_end),
       (
         "deblock_delta_multi_cdf",

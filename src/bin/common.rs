@@ -119,6 +119,9 @@ pub struct CliOptions {
   /// Search vertical and horizontal interpolation filters per inter block
   #[clap(long, help_heading = "ENCODE SETTINGS")]
   pub switchable_filters: bool,
+  /// Search masked, distance-weighted and inter-intra compound prediction
+  #[clap(long, help_heading = "ENCODE SETTINGS")]
+  pub compound_modes: bool,
   /// Minimum quantizer (0-255) to use in bitrate mode [default: 0]
   #[clap(long, value_parser, help_heading = "ENCODE SETTINGS")]
   pub min_quantizer: Option<u8>,
@@ -479,6 +482,7 @@ pub fn parse_cli() -> Result<ParsedCliOptions, CliError> {
   let mut enc = enc.map_or_else(|| parse_config(&matches), Ok)?;
   enc.cdef_search |= matches.cdef_search;
   enc.switchable_filters |= matches.switchable_filters;
+  enc.compound_modes |= matches.compound_modes;
   enc.ext_partitions |= matches.ext_partitions;
 
   let verbose = if matches.quiet {

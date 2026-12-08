@@ -99,6 +99,10 @@ pub struct EncoderConfig {
   /// Search and signal separate vertical and horizontal interpolation filters.
   #[cfg_attr(feature = "serialize", serde(default))]
   pub switchable_filters: bool,
+  /// Search distance-weighted, wedge and difference-weighted compound
+  /// prediction, and smooth and wedge inter-intra prediction.
+  #[cfg_attr(feature = "serialize", serde(default))]
+  pub compound_modes: bool,
   /// The minimum allowed base quantizer to use in bitrate mode.
   pub min_quantizer: u8,
   /// The target bitrate for the bitrate mode.
@@ -186,6 +190,7 @@ impl EncoderConfig {
       quantizer: 100,
       cdef_search: false,
       switchable_filters: false,
+      compound_modes: false,
       bitrate: 0,
       tune: Tune::default(),
       film_grain_params: None,
