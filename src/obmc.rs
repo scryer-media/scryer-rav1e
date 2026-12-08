@@ -542,7 +542,9 @@ pub fn obmc_motion_search<T: Pixel>(
   // Full pel: libaom obmc_refining_search_sad, range 8, no diagonals.
   let plane = &rec.frame.planes[0];
   let po = frame_bo.to_luma_plane_offset();
-  let sad_lambda = (fi.me_lambda * 256.0 * 0.5) as u64;
+  // SAH: svt_aom_obmc_motion_refinement takes the block's lambda.
+  let sad_lambda =
+    (crate::rdo::md_me_lambda(fi, frame_bo, bsize) * 256.0 * 0.5) as u64;
   let full_cost = |m: MotionVector| {
     let pre = plane.region(Area::StartingAt {
       x: po.x + (m.col / 8) as isize,
@@ -586,8 +588,8 @@ pub fn obmc_motion_search<T: Pixel>(
   // is USE_4_TAPS from speed 1), and one iteration per step
   // (subpel_iters_per_step is 1 from speed 2). The block is still predicted
   // with its own filters once the vector is chosen.
-  let sse_lambda =
-    fi.lambda / f64::from(1 << (2 * (fi.sequence.bit_depth - 8)));
+  let sse_lambda = crate::rdo::block_lambda(fi, frame_bo, bsize)
+    / f64::from(1 << (2 * (fi.sequence.bit_depth - 8)));
   let mut tmp = Plane::new(bw, bh, 0, 0, 0, 0);
   let err = |m: MotionVector| -> f64 {
     if !in_range(m) {

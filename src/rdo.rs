@@ -726,6 +726,19 @@ pub fn block_lambda<T: Pixel>(
     .map_or(fi.lambda, |scale| fi.lambda / f64::from(scale))
 }
 
+/// The motion search lambda of a coding block in mode decision: the frame's
+/// motion search lambda times the block's ratio of [`block_lambda`] to the
+/// frame lambda. It is `fi.me_lambda` without variance boost and `sah_tune`.
+/// The lookahead and tile motion searches keep the frame's lambda.
+// SAH: svt_aom_set_tuned_blk_lambda (fast_lambda_md and full_lambda_md take
+// the same factor), md_full_pel_search, md_sub_pel_search,
+// svt_init_mv_cost_params
+pub fn md_me_lambda<T: Pixel>(
+  fi: &FrameInvariants<T>, frame_bo: PlaneBlockOffset, bsize: BlockSize,
+) -> f64 {
+  fi.me_lambda * (block_lambda(fi, frame_bo, bsize) / fi.lambda)
+}
+
 /// `scale` with the motion search factor of the 64x64 block at `frame_bo`.
 fn with_me_lambda_scale<T: Pixel>(
   fi: &FrameInvariants<T>, frame_bo: PlaneBlockOffset, scale: DistortionScale,
@@ -1909,6 +1922,8 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
       pmv[1] = mv_stack[1].this_mv;
     }
 
+    // SAH: md_full_pel_search, md_sub_pel_search
+    let me_lambda = md_me_lambda(fi, ts.to_frame_block_offset(tile_bo), bsize);
     let res = estimate_motion(
       fi,
       ts,
@@ -1920,7 +1935,7 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
       MVSamplingMode::CORNER { right: true, bottom: true },
       false,
       0,
-      None,
+      Some((me_lambda * 256.0 * 0.5) as u32),
     )
     .unwrap_or_else(MotionSearchResult::empty);
 
@@ -3737,6 +3752,36 @@ mod block_lambda_test {
     let bo = |x| PlaneBlockOffset(BlockOffset { x, y: 0 });
     for x in [0, 16, 32] {
       assert_eq!(block_lambda(&fi, bo(x), BlockSize::BLOCK_64X64), fi.lambda);
+    }
+  }
+
+  /// The mode decision search's SAD lambda of the three 64x64 blocks of
+  /// `fi`, as the NEWMV search takes it.
+  fn md_sad_lambdas(fi: &FrameInvariants<u8>) -> [u32; 3] {
+    [0, 16, 32].map(|x| {
+      let bo = PlaneBlockOffset(BlockOffset { x, y: 0 });
+      (md_me_lambda(fi, bo, BlockSize::BLOCK_64X64) * 256.0 * 0.5) as u32
+    })
+  }
+
+  #[test]
+  fn md_motion_search_takes_the_block_lambda() {
+    // SAH: update_lambda scales fast_lambda_md by factor / 128 as it does
+    // full_lambda_md. At a motion search lambda of 4.0 the frame's SAD
+    // lambda is 4.0 * 256 * 0.5 = 512; the distortion scales 13981 and 20972
+    // give 512 * 16384 / 13981 = 600.0005 and 512 * 16384 / 20972 = 399.99,
+    // truncated to 600 and 399 (SAH: 512 * 150 >> 7 = 600, 512 * 100 >> 7 =
+    // 400).
+    let mut fi = frame(true, false);
+    fi.me_lambda = 4.0;
+    assert_eq!(md_sad_lambdas(&fi), [512, 600, 399]);
+    // Without sah_tune the factor does not apply: the frame's lambda.
+    let mut fi = frame(false, false);
+    fi.me_lambda = 4.0;
+    assert_eq!(md_sad_lambdas(&fi), [512; 3]);
+    let bo = |x| PlaneBlockOffset(BlockOffset { x, y: 0 });
+    for x in [0, 16, 32] {
+      assert_eq!(md_me_lambda(&fi, bo(x), BlockSize::BLOCK_64X64), 4.0);
     }
   }
 }
