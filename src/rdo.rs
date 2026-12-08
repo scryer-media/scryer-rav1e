@@ -712,6 +712,20 @@ pub fn coding_block_scale<T: Pixel>(
   Some(with_me_lambda_scale(fi, frame_bo, scale))
 }
 
+/// The mode decision lambda of a coding block, for searches that rank raw
+/// distortion: the frame lambda divided by the scale mode decision applies
+/// to the block's distortion. It is the frame lambda without variance boost
+/// and `sah_tune`.
+// SAH: av1_lambda_assign_md, svt_aom_mode_decision_configure_sb,
+// svt_aom_set_tuned_blk_lambda (full_lambda_md)
+pub fn block_lambda<T: Pixel>(
+  fi: &FrameInvariants<T>, frame_bo: PlaneBlockOffset, bsize: BlockSize,
+) -> f64 {
+  coding_block_scale(fi, frame_bo, bsize)
+    .or_else(|| crate::encoder::me_lambda_scale(fi, frame_bo))
+    .map_or(fi.lambda, |scale| fi.lambda / f64::from(scale))
+}
+
 /// `scale` with the motion search factor of the 64x64 block at `frame_bo`.
 fn with_me_lambda_scale<T: Pixel>(
   fi: &FrameInvariants<T>, frame_bo: PlaneBlockOffset, scale: DistortionScale,
@@ -1738,10 +1752,8 @@ fn rank_interp_filters<T: Pixel>(
   // The model uses the frame quantizer; the lambda is the coding block's,
   // with its superblock quantizer and motion search factor.
   // SAH: model_rd_for_sb, interpolation_filter_search, update_lambda
-  let frame_bo = ts.to_frame_block_offset(tile_bo);
-  let frame_lambda = coding_block_scale(fi, frame_bo, bsize)
-    .or_else(|| crate::encoder::me_lambda_scale(fi, frame_bo))
-    .map_or(fi.lambda, |scale| fi.lambda / f64::from(scale));
+  let frame_lambda =
+    block_lambda(fi, ts.to_frame_block_offset(tile_bo), bsize);
   let qstep = u64::from(crate::quantize::ac_q(fi.base_q_idx, 0, depth).get())
     >> (depth - 5);
   let psy = fi.config.psy_rd.then(|| {
@@ -3660,6 +3672,72 @@ mod psy_rd_test {
     });
     assert!(psy > 0);
     assert_eq!(with_psy, plain + psy);
+  }
+}
+
+#[cfg(test)]
+mod block_lambda_test {
+  use super::compound_me::block_rdmult;
+  use super::*;
+  use crate::encoder::{FrameState, Sequence};
+  use std::sync::Arc;
+
+  fn frame(sah_tune: bool, variance_boost: bool) -> FrameInvariants<u8> {
+    let config = EncoderConfig {
+      width: 192,
+      height: 64,
+      chroma_sampling: ChromaSampling::Cs400,
+      sah_tune,
+      variance_boost,
+      ..EncoderConfig::with_speed_preset(2)
+    };
+    let seq = Arc::new(Sequence::new(&config));
+    let mut fi =
+      FrameInvariants::new_key_frame(Arc::new(config), seq, 0, Box::new([]));
+    // RDCOST's rate multiplier at this lambda is 2.0 * 2048 = 4096.
+    fi.lambda = 2.0;
+    fi.coded_frame_data.as_mut().unwrap().sb_lambda_factors =
+      Box::new([128, 150, 100]);
+    fi
+  }
+
+  /// The rate multipliers of the three 64x64 blocks of `fi`.
+  fn rdmults(fi: &FrameInvariants<u8>) -> [u64; 3] {
+    let mut fs = FrameState::new(fi);
+    fs.apply_tile_state_mut(|ts| {
+      [0, 16, 32].map(|x| {
+        let bo = TileBlockOffset(BlockOffset { x, y: 0 });
+        block_rdmult(fi, ts, bo, BlockSize::BLOCK_64X64)
+      })
+    })
+  }
+
+  #[test]
+  fn compound_searches_take_the_block_lambda() {
+    // SAH: update_lambda scales full_lambda_md by factor / 128:
+    // 4096 * 150 >> 7 = 4800 and 4096 * 100 >> 7 = 3200. The distortion
+    // scales 13981 and 20972 give 2.0 * 16384 / 13981 * 2048 = 4800.005 and
+    // 2.0 * 16384 / 20972 * 2048 = 3199.93, which round to the same.
+    assert_eq!(rdmults(&frame(true, false)), [4096, 4800, 3200]);
+    // With variance boost and no superblock quantizers the block scale is
+    // neutral, and the motion search factor still applies.
+    assert_eq!(rdmults(&frame(true, true)), [4096, 4800, 3200]);
+    // Without sah_tune the factor does not apply: the frame lambda.
+    assert_eq!(rdmults(&frame(false, false)), [4096; 3]);
+    assert_eq!(rdmults(&frame(false, true)), [4096; 3]);
+    // A frame that signals delta-q keys lambda to its superblock quantizers.
+    let mut fi = frame(true, false);
+    fi.delta_q_present = true;
+    assert_eq!(rdmults(&fi), [4096; 3]);
+  }
+
+  #[test]
+  fn block_lambda_is_the_frame_lambda_without_the_options() {
+    let fi = frame(false, false);
+    let bo = |x| PlaneBlockOffset(BlockOffset { x, y: 0 });
+    for x in [0, 16, 32] {
+      assert_eq!(block_lambda(&fi, bo(x), BlockSize::BLOCK_64X64), fi.lambda);
+    }
   }
 }
 

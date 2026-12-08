@@ -22,11 +22,23 @@ use crate::predict::PredictionMode;
 use crate::tiling::*;
 use crate::util::{CastFromPrimitive, Pixel};
 
-/// The rate multiplier at eight-bit scale, as RDCOST uses it.
+/// The rate multiplier of `lambda` at eight-bit scale, as RDCOST uses it.
 // libaom: x->rdmult
-pub(super) fn rdmult<T: Pixel>(fi: &FrameInvariants<T>) -> u64 {
+pub(super) fn rdmult<T: Pixel>(fi: &FrameInvariants<T>, lambda: f64) -> u64 {
   let norm = 1u64 << (2 * (fi.sequence.bit_depth - 8));
-  (fi.lambda * f64::from(16 * 128)).round() as u64 / norm
+  (lambda * f64::from(16 * 128)).round() as u64 / norm
+}
+
+/// The rate multiplier of a coding block's mode decision lambda, for
+/// searches that rank raw distortion.
+// libaom: x->rdmult (setup_block_rdmult); SAH: full_lambda_md
+pub(super) fn block_rdmult<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, tile_bo: TileBlockOffset,
+  bsize: BlockSize,
+) -> u64 {
+  let lambda =
+    super::block_lambda(fi, ts.to_frame_block_offset(tile_bo), bsize);
+  rdmult(fi, lambda)
 }
 
 /// Symbol costs of one motion vector component, in Q9.
@@ -253,8 +265,8 @@ impl<'a, T: Pixel> CompoundMe<'a, T> {
       .collect();
 
     let depth = fi.sequence.bit_depth;
-    let rdmult = rdmult(fi);
-    // libaom: av1_set_error_per_bit
+    let rdmult = block_rdmult(fi, ts, tile_bo, bsize);
+    // libaom: av1_set_error_per_bit; SAH: svt_init_mv_cost_params
     let errorperbit = (rdmult >> 6).max(1);
     // libaom: av1_set_sad_per_bit, init_me_luts_bd, av1_convert_qindex_to_q
     let qidx = get_qidx(fi, ts, cw, tile_bo);

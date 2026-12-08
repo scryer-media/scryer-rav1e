@@ -11,7 +11,7 @@
 
 use arrayvec::ArrayVec;
 
-use super::compound_me::{rdmult, CompoundMe};
+use super::compound_me::{block_rdmult, rdmult, CompoundMe};
 use super::curvfit::model_rd_curvfit;
 use super::{
   clip_visible_bsize, distortion_scale, sse_wxh, RDOType, ScaledDistortion,
@@ -226,7 +226,11 @@ impl Model {
     // dequant_QTX[1] >> (bd - 5)
     let qstep =
       u64::from(crate::quantize::ac_q(qidx, 0, depth).get()) >> (depth - 5);
-    Model { rdmult: rdmult(fi), qstep, bsize, qidx, bit_depth: depth }
+    // The model ranks raw distortion, so it takes the block's lambda.
+    // SAH: pick_wedge, pick_interinter_seg, model_rd_for_sb_with_curvfit
+    // (full_lambda_md)
+    let rdmult = block_rdmult(fi, ts, tile_bo, bsize);
+    Model { rdmult, qstep, bsize, qidx, bit_depth: depth }
   }
 
   fn rdcost(&self, rate: u32, dist: u64) -> i64 {
@@ -407,13 +411,16 @@ pub(super) fn check_txfm_eval(
 }
 
 /// The skip RD of a mode in libaom units: its rate in Q9 without the
-/// residual, and the SSE of its prediction at the coded bit depth.
+/// residual, and the SSE of its prediction at the coded bit depth. The SSE
+/// is already scaled by the block's distortion scale, so the rate takes the
+/// frame lambda.
 // libaom: RDCOST(x->rdmult, rate, sse << 4) with get_sse rounding
 pub(super) fn skip_rdcost<T: Pixel>(
   fi: &FrameInvariants<T>, rate_q9: u32, sse: u64,
 ) -> i64 {
   let sse = round_sse(sse, fi.sequence.bit_depth);
-  (((u64::from(rate_q9) * rdmult(fi) + 256) >> 9) + (sse << 4 << 7)) as i64
+  let rdmult = rdmult(fi, fi.lambda);
+  (((u64::from(rate_q9) * rdmult + 256) >> 9) + (sse << 4 << 7)) as i64
 }
 
 /// The constant mask the distance-weighted type refines its motion vectors
