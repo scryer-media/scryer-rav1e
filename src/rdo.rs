@@ -687,7 +687,7 @@ fn compute_tx_distortion<T: Pixel>(
 /// the 16x16 blocks the coding block covers. `None` without variance boost
 /// or per-superblock quantizers.
 // SAH: av1_lambda_assign_md, svt_aom_set_tuned_blk_lambda
-pub fn coding_block_scale<T: Pixel>(
+pub fn quantizer_block_scale<T: Pixel>(
   fi: &FrameInvariants<T>, frame_bo: PlaneBlockOffset, bsize: BlockSize,
 ) -> Option<DistortionScale> {
   let Some(sbq) = fi.sb_quantizers.as_deref() else {
@@ -701,8 +701,27 @@ pub fn coding_block_scale<T: Pixel>(
   Some(sbq.coding_block_scale(x, y, w, h).map_or(sb, |block| sb * block))
 }
 
-/// Compute a scaling factor to multiply the distortion of a block by,
-/// this factor is determined using temporal RDO.
+/// The mode decision distortion scale of a whole coding block: the
+/// quantizer scale of [`quantizer_block_scale`] and the motion search
+/// factor of its 64x64 block. `None` without variance boost or per-superblock
+/// quantizers.
+pub fn coding_block_scale<T: Pixel>(
+  fi: &FrameInvariants<T>, frame_bo: PlaneBlockOffset, bsize: BlockSize,
+) -> Option<DistortionScale> {
+  let scale = quantizer_block_scale(fi, frame_bo, bsize)?;
+  Some(with_me_lambda_scale(fi, frame_bo, scale))
+}
+
+/// `scale` with the motion search factor of the 64x64 block at `frame_bo`.
+fn with_me_lambda_scale<T: Pixel>(
+  fi: &FrameInvariants<T>, frame_bo: PlaneBlockOffset, scale: DistortionScale,
+) -> DistortionScale {
+  crate::encoder::me_lambda_scale(fi, frame_bo).map_or(scale, |me| scale * me)
+}
+
+/// Compute a scaling factor to multiply the distortion of a block by in
+/// mode decision. It is the frame's scale from [`frame_distortion_scale`]
+/// with the motion search factor of the block's 64x64 block.
 ///
 /// # Panics
 ///
@@ -711,13 +730,30 @@ pub fn coding_block_scale<T: Pixel>(
 pub fn distortion_scale<T: Pixel>(
   fi: &FrameInvariants<T>, frame_bo: PlaneBlockOffset, bsize: BlockSize,
 ) -> DistortionScale {
-  let x = frame_bo.0.x >> IMPORTANCE_BLOCK_TO_BLOCK_SHIFT;
-  let y = frame_bo.0.y >> IMPORTANCE_BLOCK_TO_BLOCK_SHIFT;
-
-  // Variance boost replaces the temporal scales below.
+  // Variance boost replaces the temporal scales.
   if let Some(scale) = coding_block_scale(fi, frame_bo, bsize) {
     return scale;
   }
+  with_me_lambda_scale(
+    fi,
+    frame_bo,
+    frame_distortion_scale(fi, frame_bo, bsize),
+  )
+}
+
+/// The temporal RDO scale of a block, without the per-block lambda
+/// modulation of mode decision.
+///
+/// # Panics
+///
+/// - If called with `bsize` of 8x8 or smaller
+/// - If the coded frame data doesn't exist on the `FrameInvariants`
+pub fn frame_distortion_scale<T: Pixel>(
+  fi: &FrameInvariants<T>, frame_bo: PlaneBlockOffset, bsize: BlockSize,
+) -> DistortionScale {
+  let x = frame_bo.0.x >> IMPORTANCE_BLOCK_TO_BLOCK_SHIFT;
+  let y = frame_bo.0.y >> IMPORTANCE_BLOCK_TO_BLOCK_SHIFT;
+
   if !fi.config.temporal_rdo() {
     return DistortionScale::default();
   }
@@ -1699,12 +1735,13 @@ fn rank_interp_filters<T: Pixel>(
   let norm = 1u64 << (2 * (depth - 8));
   let width = bsize.width();
   let height = bsize.height();
-  // The model uses the frame quantizer; with variance boost the lambda is
-  // the coding block's.
-  // SAH: model_rd_for_sb, interpolation_filter_search
-  let frame_lambda =
-    coding_block_scale(fi, ts.to_frame_block_offset(tile_bo), bsize)
-      .map_or(fi.lambda, |scale| fi.lambda / f64::from(scale));
+  // The model uses the frame quantizer; the lambda is the coding block's,
+  // with its superblock quantizer and motion search factor.
+  // SAH: model_rd_for_sb, interpolation_filter_search, update_lambda
+  let frame_bo = ts.to_frame_block_offset(tile_bo);
+  let frame_lambda = coding_block_scale(fi, frame_bo, bsize)
+    .or_else(|| crate::encoder::me_lambda_scale(fi, frame_bo))
+    .map_or(fi.lambda, |scale| fi.lambda / f64::from(scale));
   let qstep = u64::from(crate::quantize::ac_q(fi.base_q_idx, 0, depth).get())
     >> (depth - 5);
   let psy = fi.config.psy_rd.then(|| {
@@ -4564,13 +4601,13 @@ pub(crate) fn frame_loop_plane_error<T: Pixel>(
         // area)
         let frame_bo =
           base.with_offset(loop_bo.0.x as isize, loop_bo.0.y as isize);
-        // With variance boost the reference searches loop filters with
-        // the frame lambda.
+        // The reference searches loop filters with the frame lambda, without
+        // the superblock and motion search lambdas of mode decision.
         // SAH: svt_aom_lambda_assign
         let bias = if fi.config.variance_boost {
           DistortionScale::default()
         } else {
-          distortion_scale(fi, frame_bo, BlockSize::BLOCK_8X8)
+          frame_distortion_scale(fi, frame_bo, BlockSize::BLOCK_8X8)
         };
 
         let src_region =

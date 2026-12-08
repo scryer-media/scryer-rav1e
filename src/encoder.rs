@@ -1825,8 +1825,9 @@ fn ref_intra_percentage<T: Pixel>(
   }
 }
 
-/// Collect the statistics that modulate the coefficient optimisation lambda.
-fn prepare_coeff_opt_lambda<T: Pixel>(
+/// Collect the statistics that modulate the mode decision and coefficient
+/// optimisation lambdas.
+fn prepare_lambda_modulation<T: Pixel>(
   fi: &mut FrameInvariants<T>, fs: &FrameState<T>,
 ) {
   let refs = coeff_opt_refs(fi);
@@ -1897,6 +1898,36 @@ fn sah_frame_lambda<T: Pixel>(fi: &FrameInvariants<T>) -> f64 {
   lambda as f64 / f64::from(16 * 128)
 }
 
+/// The motion search lambda factor of the 64x64 block at `bo`, out of 128.
+// SAH: update_lambda
+fn me_lambda_factor<T: Pixel>(
+  fi: &FrameInvariants<T>, bo: PlaneBlockOffset,
+) -> Option<u8> {
+  let factors = &fi.coded_frame_data.as_ref()?.sb_lambda_factors;
+  if factors.is_empty() {
+    return None;
+  }
+  let cols = fi.w_in_b.div_ceil(B64_IN_MI);
+  Some(factors[(bo.0.y / B64_IN_MI) * cols + bo.0.x / B64_IN_MI])
+}
+
+/// With `sah_tune`, the mode decision distortion scale of the 64x64 block at
+/// `bo` from its motion search factor, on frames whose lambda follows
+/// neither superblock quantizers nor tuned block lambdas. `None` where the
+/// factor does not apply or is neutral.
+// SAH: update_lambda, svt_aom_mode_decision_configure_sb, av1_lambda_assign_md
+pub(crate) fn me_lambda_scale<T: Pixel>(
+  fi: &FrameInvariants<T>, bo: PlaneBlockOffset,
+) -> Option<DistortionScale> {
+  if !fi.config.sah_tune || fi.delta_q_present || block_lambda_tuning(fi) {
+    return None;
+  }
+  // The lambda scales by factor / 128; the distortion by its inverse.
+  me_lambda_factor(fi, bo)
+    .filter(|&factor| factor != 128)
+    .map(|factor| DistortionScale::new(128, u64::from(factor)))
+}
+
 fn coeff_opt_lambda<T: Pixel>(
   fi: &FrameInvariants<T>, bo: PlaneBlockOffset, width: usize, height: usize,
   plane: usize, block_scale: Option<DistortionScale>,
@@ -1909,12 +1940,11 @@ fn coeff_opt_lambda<T: Pixel>(
   if let Some(data) = fi.coded_frame_data.as_ref() {
     // SAH: update_lambda. Each 64x64 block's motion search statistics. A
     // frame that signals delta-q keys the factor to the superblock's
-    // quantizer instead, which the block scale carries.
+    // quantizer instead, which the block scale carries. `block_scale` does
+    // not carry the motion search factor, so it applies here once.
     let me_factors = !(fi.config.sah_tune && (fi.delta_q_present || tuned));
-    if me_factors && !data.sb_lambda_factors.is_empty() {
-      let cols = fi.w_in_b.div_ceil(B64_IN_MI);
-      let index = (bo.0.y / B64_IN_MI) * cols + bo.0.x / B64_IN_MI;
-      lambda = (lambda * u64::from(data.sb_lambda_factors[index])) >> 7;
+    if let Some(factor) = me_lambda_factor(fi, bo).filter(|_| me_factors) {
+      lambda = (lambda * u64::from(factor)) >> 7;
     }
     // SAH: av1_lambda_assign_md.
     if data.ref_intra_lambda && !tuned {
@@ -2201,7 +2231,8 @@ pub(crate) fn encode_tx_block_sse<T: Pixel, W: Writer>(
   };
 
   let frame_bo = ts.to_frame_block_offset(tx_bo);
-  let block_scale = crate::rdo::coding_block_scale(
+  // The coefficient lambda applies the motion search factor itself.
+  let block_scale = crate::rdo::quantizer_block_scale(
     fi,
     ts.to_frame_block_offset(tile_partition_bo),
     bsize,
@@ -4610,7 +4641,7 @@ fn encode_tile_group<T: Pixel>(
   for tile_stats in stats {
     fs.enc_stats += &tile_stats;
   }
-  if fi.config.coeff_opt && !fi.intra_only {
+  if (fi.config.coeff_opt || fi.config.sah_tune) && !fi.intra_only {
     // SAH: update_b counts the intra area for later frames' lambda.
     let intra = (0..blocks.rows)
       .map(|y| blocks[y].iter().filter(|b| !b.is_inter()).count())
@@ -5601,8 +5632,8 @@ pub fn encode_frame<T: Pixel>(
     )));
   }
   // After variance boost, so the statistics key to the final base quantizer.
-  if fi.config.coeff_opt {
-    prepare_coeff_opt_lambda(fi, fs);
+  if fi.config.coeff_opt || fi.config.sah_tune {
+    prepare_lambda_modulation(fi, fs);
   }
   // SAH: av1_lambda_assign_md. The search lambda keeps its own derivation.
   if fi.config.sah_tune {
@@ -5923,6 +5954,85 @@ mod test {
     }));
     assert_eq!(coeff_opt_lambda(&fi, bo(16), 0, 0, 1, None), base);
     assert_eq!(sah_frame_lambda(&fi), base as f64 / 2048.0);
+  }
+
+  fn sah_tune_frame(
+    sah_tune: bool, variance_boost: bool,
+  ) -> FrameInvariants<u8> {
+    let mut config = EncoderConfig::with_speed_preset(2);
+    config.width = 192;
+    config.height = 64;
+    config.tune = Tune::Psnr;
+    config.sah_tune = sah_tune;
+    config.variance_boost = variance_boost;
+    let sequence = Arc::new(Sequence::new(&config));
+    let mut fi = FrameInvariants::<u8>::new_key_frame(
+      Arc::new(config),
+      sequence,
+      0,
+      Box::new([]),
+    );
+    fi.base_q_idx = 100;
+    fi.coded_frame_data.as_mut().unwrap().sb_lambda_factors =
+      Box::new([128, 150, 100]);
+    fi
+  }
+
+  #[test]
+  fn sah_tune_me_factor_scales_mode_decision_distortion() {
+    // SAH: update_lambda. The lambda of each 64x64 block is scaled by its
+    // factor / 128, so its distortion by 128 / factor in Q14:
+    // (128 << 14 + 75) / 150 = 13981 and (128 << 14 + 50) / 100 = 20972.
+    use crate::rdo::{coding_block_scale, frame_distortion_scale};
+    let bo = |x| PlaneBlockOffset(BlockOffset { x, y: 0 });
+    let md = |fi: &FrameInvariants<u8>, x| {
+      distortion_scale(fi, bo(x), BlockSize::BLOCK_8X8).0
+    };
+    let mut fi = sah_tune_frame(true, false);
+    assert!(me_lambda_scale(&fi, bo(0)).is_none());
+    assert_eq!(me_lambda_scale(&fi, bo(16)).map(|s| s.0), Some(13_981));
+    assert_eq!(me_lambda_scale(&fi, bo(47)).map(|s| s.0), Some(20_972));
+    assert_eq!(
+      [md(&fi, 0), md(&fi, 16), md(&fi, 32)],
+      [16_384, 13_981, 20_972]
+    );
+    // The loop filter searches keep the frame lambda.
+    assert_eq!(
+      frame_distortion_scale(&fi, bo(16), BlockSize::BLOCK_8X8).0,
+      16_384
+    );
+    // With variance boost, the coding block scale carries the factor too.
+    let vb = sah_tune_frame(true, true);
+    assert_eq!(
+      coding_block_scale(&vb, bo(16), BlockSize::BLOCK_64X64).map(|s| s.0),
+      Some(13_981)
+    );
+    // Without sah_tune, or on a frame that signals delta-q, it does not apply.
+    assert_eq!(md(&sah_tune_frame(false, false), 16), 16_384);
+    fi.delta_q_present = true;
+    assert!(me_lambda_scale(&fi, bo(16)).is_none());
+    assert_eq!(md(&fi, 16), 16_384);
+  }
+
+  #[test]
+  fn coeff_opt_and_sah_tune_apply_the_me_factor_once() {
+    // With both options, the coefficient lambda applies the factor itself
+    // and takes the block scale without it: picture lambda, times the qp 25
+    // lambda weight 150 / 128, times the factor 150 / 128, once.
+    let fi = sah_tune_frame(true, true);
+    let bo = PlaneBlockOffset(BlockOffset { x: 16, y: 0 });
+    let block =
+      crate::rdo::quantizer_block_scale(&fi, bo, BlockSize::BLOCK_64X64);
+    assert_eq!(block.map(|s| s.0), Some(16_384));
+    let weighted = (picture_rd_mult(&fi) * 150) >> 7;
+    assert_eq!(
+      coeff_opt_lambda(&fi, bo, 0, 0, 1, block),
+      (weighted * 150) >> 7
+    );
+    // The mode decision block scale already carries the factor; dividing
+    // the coefficient lambda by it would apply the factor twice.
+    let md = crate::rdo::coding_block_scale(&fi, bo, BlockSize::BLOCK_64X64);
+    assert_ne!(coeff_opt_lambda(&fi, bo, 0, 0, 1, md), (weighted * 150) >> 7);
   }
 
   #[test]
