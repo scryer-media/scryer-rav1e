@@ -52,6 +52,12 @@ pub struct CDFContext {
   pub zeromv_cdf: [[u16; 2]; GLOBALMV_MODE_CONTEXTS],
   pub tx_size_8x8_cdf: [[u16; MAX_TX_DEPTH]; TX_SIZE_CONTEXTS],
   pub inter_tx_3_cdf: [[u16; 2]; TX_SIZE_SQR_CONTEXTS],
+  pub palette_color_2_cdf:
+    [[[u16; 2]; PALETTE_COLOR_INDEX_CONTEXTS]; PLANE_TYPES],
+  pub palette_color_3_cdf:
+    [[[u16; 3]; PALETTE_COLOR_INDEX_CONTEXTS]; PLANE_TYPES],
+  pub palette_color_4_cdf:
+    [[[u16; 4]; PALETTE_COLOR_INDEX_CONTEXTS]; PLANE_TYPES],
 
   pub coeff_base_eob_cdf:
     [[[[u16; 3]; SIG_COEF_CONTEXTS_EOB]; PLANE_TYPES]; TxSize::TX_SIZES],
@@ -98,6 +104,17 @@ pub struct CDFContext {
   pub eob_flag_cdf1024: [[[u16; 11]; 2]; PLANE_TYPES],
 
   pub inter_tx_2_cdf: [[u16; 12]; TX_SIZE_SQR_CONTEXTS],
+
+  pub palette_size_cdf:
+    [[[u16; PALETTE_SIZES]; PALETTE_BSIZE_CTXS]; PLANE_TYPES],
+  pub palette_color_5_cdf:
+    [[[u16; 5]; PALETTE_COLOR_INDEX_CONTEXTS]; PLANE_TYPES],
+  pub palette_color_6_cdf:
+    [[[u16; 6]; PALETTE_COLOR_INDEX_CONTEXTS]; PLANE_TYPES],
+  pub palette_color_7_cdf:
+    [[[u16; 7]; PALETTE_COLOR_INDEX_CONTEXTS]; PLANE_TYPES],
+  pub palette_color_8_cdf:
+    [[[u16; 8]; PALETTE_COLOR_INDEX_CONTEXTS]; PLANE_TYPES],
 
   pub kf_y_cdf: [[[u16; INTRA_MODES]; KF_MODE_CONTEXTS]; KF_MODE_CONTEXTS],
   pub y_mode_cdf: [[u16; INTRA_MODES]; BLOCK_SIZE_GROUPS],
@@ -159,6 +176,14 @@ impl CDFContext {
       filter_intra_mode_cdf: default_filter_intra_mode_cdf,
       palette_y_mode_cdfs: default_palette_y_mode_cdfs,
       palette_uv_mode_cdfs: default_palette_uv_mode_cdfs,
+      palette_size_cdf: default_palette_size_cdf,
+      palette_color_2_cdf: default_palette_color_2_cdf,
+      palette_color_3_cdf: default_palette_color_3_cdf,
+      palette_color_4_cdf: default_palette_color_4_cdf,
+      palette_color_5_cdf: default_palette_color_5_cdf,
+      palette_color_6_cdf: default_palette_color_6_cdf,
+      palette_color_7_cdf: default_palette_color_7_cdf,
+      palette_color_8_cdf: default_palette_color_8_cdf,
       comp_mode_cdf: default_comp_mode_cdf,
       comp_ref_type_cdf: default_comp_ref_type_cdf,
       comp_ref_cdf: default_comp_ref_cdf,
@@ -268,6 +293,14 @@ impl CDFContext {
     reset_1d!(self.filter_intra_mode_cdf);
     reset_3d!(self.palette_y_mode_cdfs);
     reset_2d!(self.palette_uv_mode_cdfs);
+    reset_3d!(self.palette_size_cdf);
+    reset_3d!(self.palette_color_2_cdf);
+    reset_3d!(self.palette_color_3_cdf);
+    reset_3d!(self.palette_color_4_cdf);
+    reset_3d!(self.palette_color_5_cdf);
+    reset_3d!(self.palette_color_6_cdf);
+    reset_3d!(self.palette_color_7_cdf);
+    reset_3d!(self.palette_color_8_cdf);
     reset_2d!(self.comp_mode_cdf);
     reset_2d!(self.comp_ref_type_cdf);
     reset_3d!(self.comp_ref_cdf);
@@ -594,6 +627,14 @@ impl CDFContext {
       span!(interintra_cdf),
       span!(interintra_mode_cdf),
       span!(wedge_interintra_cdf),
+      span!(palette_size_cdf),
+      span!(palette_color_2_cdf),
+      span!(palette_color_3_cdf),
+      span!(palette_color_4_cdf),
+      span!(palette_color_5_cdf),
+      span!(palette_color_6_cdf),
+      span!(palette_color_7_cdf),
+      span!(palette_color_8_cdf),
       ("nmv_context", nmv_context_start, nmv_context_end),
       (
         "deblock_delta_multi_cdf",
@@ -866,6 +907,14 @@ mod test {
     add(o, fc, "obmc_cdf", &fc.obmc_cdf);
     add(o, fc, "palette_uv_mode_cdfs", &fc.palette_uv_mode_cdfs);
     add(o, fc, "palette_y_mode_cdfs", fc.palette_y_mode_cdfs.as_flattened());
+    add(o, fc, "palette_size_cdf", fc.palette_size_cdf.as_flattened());
+    add(o, fc, "palette_color_2_cdf", fc.palette_color_2_cdf.as_flattened());
+    add(o, fc, "palette_color_3_cdf", fc.palette_color_3_cdf.as_flattened());
+    add(o, fc, "palette_color_4_cdf", fc.palette_color_4_cdf.as_flattened());
+    add(o, fc, "palette_color_5_cdf", fc.palette_color_5_cdf.as_flattened());
+    add(o, fc, "palette_color_6_cdf", fc.palette_color_6_cdf.as_flattened());
+    add(o, fc, "palette_color_7_cdf", fc.palette_color_7_cdf.as_flattened());
+    add(o, fc, "palette_color_8_cdf", fc.palette_color_8_cdf.as_flattened());
     add(o, fc, "refmv_cdf", &fc.refmv_cdf);
     add(o, fc, "single_ref_cdfs", fc.single_ref_cdfs.as_flattened());
     add(o, fc, "skip_mode_cdfs", &fc.skip_mode_cdfs);
@@ -906,6 +955,12 @@ mod test {
     add(o, fc, "deblock_delta_multi_cdf", &fc.deblock_delta_multi_cdf);
     add(o, fc, "partition_w8_cdf", &fc.partition_w8_cdf);
     add(o, fc, "eob_flag_cdf16", fc.eob_flag_cdf16.as_flattened());
+    add(
+      o,
+      fc,
+      "filter_intra_mode_cdf",
+      std::slice::from_ref(&fc.filter_intra_mode_cdf),
+    );
     add(o, fc, "intra_tx_2_cdf", fc.intra_tx_2_cdf.as_flattened());
     add(o, fc, "eob_flag_cdf32", fc.eob_flag_cdf32.as_flattened());
     add(o, fc, "angle_delta_cdf", &fc.angle_delta_cdf);
