@@ -45,8 +45,6 @@ mod restoration;
 mod temporal;
 #[cfg(test)]
 mod temporal_filter;
-#[cfg(test)]
-mod temporal_filter;
 
 #[cfg(test)]
 mod coeff_opt;
@@ -54,9 +52,11 @@ mod coeff_opt;
 mod eighth_pel;
 #[cfg(test)]
 mod grain;
-mod psy;
 #[cfg(test)]
 mod tx_search;
+
+#[cfg(test)]
+mod filter_intra;
 
 #[cfg(feature = "decode_test")]
 use aom::AomDecoder;
@@ -90,7 +90,6 @@ fn read_frame_batch<T: Pixel>(
 
 pub(crate) enum DecodeResult {
   Done,
-  NotDone,
   Corrupted(usize),
 }
 
@@ -170,7 +169,6 @@ pub(crate) trait TestDecoder<T: Pixel> {
             DecodeResult::Done => {
               break;
             }
-            DecodeResult::NotDone => {}
             DecodeResult::Corrupted(corrupted) => {
               corrupted_count += corrupted;
             }

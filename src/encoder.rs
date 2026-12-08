@@ -40,8 +40,8 @@ use crate::partition::RefType::*;
 use crate::partition::*;
 use crate::predict::MotionMode;
 use crate::predict::{
-  luma_ac, AngleDelta, InterCompoundBuffers, IntraEdgeFilterParameters,
-  IntraParam, PredictionMode,
+  luma_ac, AngleDelta, FilterIntraMode, InterCompoundBuffers,
+  IntraEdgeFilterParameters, IntraParam, PredictionMode,
 };
 use crate::quantize::*;
 use crate::rate::{
@@ -342,7 +342,7 @@ impl Sequence {
       force_integer_mv: 2,
       still_picture: config.still_picture,
       reduced_still_picture_hdr: config.still_picture,
-      enable_filter_intra: false,
+      enable_filter_intra: config.filter_intra,
       enable_intra_edge_filter: true,
       enable_interintra_compound: config.compound_modes
         && !config.still_picture,
@@ -2308,6 +2308,12 @@ pub(crate) fn encode_tx_block_sse<T: Pixel, W: Writer>(
   let frame_clipped_txh = (((fi.h_in_b - frame_bo.0.y) << MI_SIZE_LOG2)
     >> ydec)
     .min(tx_size.height());
+  // libaom: av1_get_tx_type, fimode_to_intradir. A filter-intra block codes
+  // its transform type in the context of the mode's intra direction.
+  let coeff_mode = match pred_intra_param {
+    IntraParam::Filter(filter) => filter.intra_direction(),
+    _ => mode,
+  };
   let optimize =
     fi.config.coeff_opt && qidx != 0 && tx_type != TxType::WHT_WHT;
   let eob = if optimize {
@@ -2315,7 +2321,7 @@ pub(crate) fn encode_tx_block_sse<T: Pixel, W: Writer>(
       cw.coeff_rate_model(
         p,
         tx_bo,
-        mode,
+        coeff_mode,
         tx_size,
         tx_type,
         plane_bsize,
@@ -2392,7 +2398,7 @@ pub(crate) fn encode_tx_block_sse<T: Pixel, W: Writer>(
         tx_bo,
         qcoeffs,
         eob,
-        mode,
+        coeff_mode,
         tx_size,
         tx_type,
         plane_bsize,
@@ -2409,7 +2415,7 @@ pub(crate) fn encode_tx_block_sse<T: Pixel, W: Writer>(
         tx_bo,
         qcoeffs,
         eob,
-        mode,
+        coeff_mode,
         tx_size,
         tx_type,
         plane_bsize,
@@ -2486,7 +2492,9 @@ pub(crate) fn encode_tx_block_sse<T: Pixel, W: Writer>(
     let scale_bits = 2 * (3 - get_log_tx_scale(tx_size));
     let raw_tx_dist = if rdo_type == RDOType::QmTxDistRealRate {
       qm_tx_distortion(coeffs, rcoeffs, matrix, tx_size, scale_bits)
-    } else if fi.config.coeff_opt {
+    } else if fi.config.coeff_opt
+      || matches!(pred_intra_param, IntraParam::Filter(_))
+    {
       tx_coefficient_distortion::<_, true>(coeffs, rcoeffs, scale_bits)
     } else {
       tx_coefficient_distortion::<_, false>(coeffs, rcoeffs, scale_bits)
@@ -2873,11 +2881,12 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, w: &mut W, luma_mode: PredictionMode,
   chroma_mode: PredictionMode, angle_delta: AngleDelta,
-  ref_frames: [RefType; 2], mvs: [MotionVector; 2], filters: [FilterMode; 2],
-  motion_mode: MotionMode, blend: InterBlend, bsize: BlockSize,
-  tile_bo: TileBlockOffset, decision: impl Into<BlockSkip>, cfl: CFLParams,
-  tx_size: TxSize, tx_type: TxTypes, mode_context: usize,
-  mv_stack: &[CandidateMV], rdo_type: RDOType, need_recon_pixel: bool,
+  filter_intra: Option<FilterIntraMode>, ref_frames: [RefType; 2],
+  mvs: [MotionVector; 2], filters: [FilterMode; 2], motion_mode: MotionMode,
+  blend: InterBlend, bsize: BlockSize, tile_bo: TileBlockOffset,
+  decision: impl Into<BlockSkip>, cfl: CFLParams, tx_size: TxSize,
+  tx_type: TxTypes, mode_context: usize, mv_stack: &[CandidateMV],
+  rdo_type: RDOType, need_recon_pixel: bool,
   enc_stats: Option<&mut EncoderStats>,
 ) -> (bool, ScaledDistortion) {
   let decision = decision.into();
@@ -2975,7 +2984,7 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
       is_inter && mode_context & TEMPORAL_CANDIDATE != 0;
   }
   cw.bc.blocks.set_block_size(tile_bo, bsize);
-  cw.bc.blocks.set_mode(tile_bo, bsize, luma_mode);
+  cw.bc.blocks.set_mode(tile_bo, bsize, luma_mode, filter_intra);
   cw.bc.blocks.set_tx_size(tile_bo, bsize, tx_size);
   cw.bc.blocks.set_ref_frames(tile_bo, bsize, ref_frames);
   cw.bc.blocks.set_motion_vectors(tile_bo, bsize, mvs);
@@ -3171,10 +3180,9 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
 
     if fi.sequence.enable_filter_intra
       && luma_mode == PredictionMode::DC_PRED
-      && bsize.width() <= 32
-      && bsize.height() <= 32
+      && FilterIntraMode::allowed(bsize)
     {
-      cw.write_use_filter_intra(w, false, bsize); // turn off FILTER_INTRA
+      cw.write_filter_intra(w, filter_intra, bsize);
     }
   }
 
@@ -3293,6 +3301,7 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
       luma_mode,
       chroma_mode,
       angle_delta,
+      filter_intra,
       tile_bo,
       bsize,
       tx_size,
@@ -3313,9 +3322,9 @@ pub fn write_tx_blocks<T: Pixel, W: Writer>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, w: &mut W, luma_mode: PredictionMode,
   chroma_mode: PredictionMode, angle_delta: AngleDelta,
-  tile_bo: TileBlockOffset, bsize: BlockSize, tx_size: TxSize,
-  tx_type: TxTypes, skip: bool, cfl: CFLParams, luma_only: bool,
-  rdo_type: RDOType, need_recon_pixel: bool,
+  filter_intra: Option<FilterIntraMode>, tile_bo: TileBlockOffset,
+  bsize: BlockSize, tx_size: TxSize, tx_type: TxTypes, skip: bool,
+  cfl: CFLParams, luma_only: bool, rdo_type: RDOType, need_recon_pixel: bool,
 ) -> (bool, ScaledDistortion) {
   let bw = bsize.width_mi() / tx_size.width_mi();
   let bh = bsize.height_mi() / tx_size.height_mi();
@@ -3370,7 +3379,8 @@ pub fn write_tx_blocks<T: Pixel, W: Writer>(
         skip,
         qidx,
         &[],
-        IntraParam::AngleDelta(angle_delta.y),
+        filter_intra
+          .map_or(IntraParam::AngleDelta(angle_delta.y), IntraParam::Filter),
         rdo_type,
         need_recon_pixel,
       );
@@ -3661,6 +3671,7 @@ pub fn encode_block_with_modes<T: Pixel, W: Writer>(
         bsize,
         tile_bo,
         mode_luma,
+        mode_decision.filter_intra,
         ref_frames,
         mvs,
         mode_decision.interp_filters,
@@ -3688,6 +3699,7 @@ pub fn encode_block_with_modes<T: Pixel, W: Writer>(
     mode_luma,
     mode_chroma,
     mode_decision.angle_delta,
+    mode_decision.filter_intra,
     ref_frames,
     mvs,
     mode_decision.interp_filters,
@@ -4005,6 +4017,15 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
   if bsize == BlockSize::BLOCK_64X64 && fi.is_filter_switchable {
     count_interp_filters(fi, &cw.bc.blocks.as_const(), tile_bo, enc_stats);
   }
+  #[cfg(test)]
+  if bsize == BlockSize::BLOCK_64X64 && fi.sequence.enable_filter_intra {
+    count_filter_intra_blocks(
+      &cw.bc.blocks.as_const(),
+      &ts.coded_block_info,
+      tile_bo,
+      enc_stats,
+    );
+  }
   rdo_output
 }
 
@@ -4132,6 +4153,7 @@ fn encode_partition_topdown<T: Pixel, W: Writer>(
         bsize,
         tile_bo,
         mode_luma,
+        part_decision.filter_intra,
         ref_frames,
         mvs,
         part_decision.interp_filters,
@@ -4291,6 +4313,7 @@ fn encode_partition_topdown<T: Pixel, W: Writer>(
         mode_luma,
         mode_chroma,
         part_decision.angle_delta,
+        part_decision.filter_intra,
         ref_frames,
         mvs,
         part_decision.interp_filters,
@@ -4382,6 +4405,37 @@ fn encode_partition_topdown<T: Pixel, W: Writer>(
   }
   if bsize == BlockSize::BLOCK_64X64 && fi.is_filter_switchable {
     count_interp_filters(fi, &cw.bc.blocks.as_const(), tile_bo, enc_stats);
+  }
+  #[cfg(test)]
+  if bsize == BlockSize::BLOCK_64X64 && fi.sequence.enable_filter_intra {
+    count_filter_intra_blocks(
+      &cw.bc.blocks.as_const(),
+      &ts.coded_block_info,
+      tile_bo,
+      enc_stats,
+    );
+  }
+}
+
+// Inspect each final block origin once, after all partition trials and recodes.
+#[cfg(test)]
+fn count_filter_intra_blocks(
+  blocks: &TileBlocks<'_>, info: &MiTileState, bo: TileBlockOffset,
+  stats: &mut EncoderStats,
+) {
+  for y in bo.0.y..(bo.0.y + MIB_SIZE).min(blocks.rows()) {
+    for x in bo.0.x..(bo.0.x + MIB_SIZE).min(blocks.cols()) {
+      let block = &blocks[y][x];
+      if x % block.bsize.width_mi() == 0 && y % block.bsize.height_mi() == 0 {
+        if let Some(mode) = block.filter_intra {
+          stats.filter_intra_blocks[mode as usize] += 1;
+          stats.filter_intra_split_blocks +=
+            usize::from(block.txsize.block_size() != block.bsize);
+          stats.filter_intra_cfl_blocks +=
+            usize::from(info[y][x].chroma_mode.is_cfl());
+        }
+      }
+    }
   }
 }
 

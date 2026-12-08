@@ -55,7 +55,6 @@ impl<T: Pixel> TestDecoder<T> for Dav1dDecoder<T> {
     h: usize, chroma_sampling: ChromaSampling, bit_depth: usize, verify: bool,
     mut score: Option<&mut LumaScore<T>>, mut luma: Option<&mut Vec<u16>>,
   ) -> DecodeResult {
-    let mut corrupted_count = 0;
     let ret = if packet.is_empty() {
       0 // Drain any pictures delayed by frame threading.
     } else {
@@ -63,52 +62,44 @@ impl<T: Pixel> TestDecoder<T> for Dav1dDecoder<T> {
     };
     debug!("Decoded. -> {}", ret);
     if ret != 0 {
-      corrupted_count += 1;
+      return DecodeResult::Corrupted(1);
     }
+    loop {
+      let mut pic = SafeDav1dPicture::default();
+      debug!("Retrieving frame");
+      let ret = pic.get(self.dec);
+      debug!("Retrieved.");
+      if ret == DAV1D_ERR_AGAIN {
+        return DecodeResult::Done;
+      }
+      if ret != 0 {
+        panic!("Decode fail");
+      }
 
-    if ret == 0 {
-      loop {
-        let mut pic = SafeDav1dPicture::default();
-        debug!("Retrieving frame");
-        let ret = pic.get(self.dec);
-        debug!("Retrieved.");
-        if ret == DAV1D_ERR_AGAIN {
-          return DecodeResult::Done;
-        }
-        if ret != 0 {
-          panic!("Decode fail");
-        }
-
-        if let Some(dst) = luma.as_deref_mut() {
-          unsafe {
-            copy_luma(
-              dst,
-              pic.0.data[0].cast(),
-              pic.0.stride[0] as usize,
-              w,
-              h,
-              bit_depth > 8,
-            );
-          }
-        }
-        if verify {
-          let rec = rec_fifo.pop_front().unwrap();
-          compare_pic(
-            &pic.0,
-            &rec,
-            bit_depth,
+      if let Some(dst) = luma.as_deref_mut() {
+        unsafe {
+          copy_luma(
+            dst,
+            pic.0.data[0].cast(),
+            pic.0.stride[0] as usize,
             w,
             h,
-            chroma_sampling,
-            score.as_deref_mut(),
+            bit_depth > 8,
           );
         }
       }
-    }
-    if corrupted_count > 0 {
-      DecodeResult::Corrupted(corrupted_count)
-    } else {
-      DecodeResult::NotDone
+      if verify {
+        let rec = rec_fifo.pop_front().unwrap();
+        compare_pic(
+          &pic.0,
+          &rec,
+          bit_depth,
+          w,
+          h,
+          chroma_sampling,
+          score.as_deref_mut(),
+        );
+      }
     }
   }
 }

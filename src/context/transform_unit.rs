@@ -582,9 +582,6 @@ impl ContextWriter<'_> {
         }
       } else {
         let intra_dir = y_mode;
-        // TODO: Once use_filter_intra is enabled,
-        // intra_dir =
-        // fimode_to_intradir[mbmi->filter_intra_mode_info.filter_intra_mode];
 
         let s = av1_tx_ind[tx_set as usize][tx_type as usize] as u32;
         if tx_set_index == 1 {

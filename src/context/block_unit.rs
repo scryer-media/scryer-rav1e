@@ -17,7 +17,7 @@ use crate::cpu_features::CpuFeatureLevel;
 use crate::ec::WriterCounter;
 use crate::global_motion::global_mvs;
 use crate::mc::FilterMode;
-use crate::predict::{MotionMode, PredictionMode};
+use crate::predict::{FilterIntraMode, MotionMode, PredictionMode};
 
 pub const MAX_PLANES: usize = 3;
 
@@ -174,6 +174,7 @@ pub(crate) const TEMPORAL_CANDIDATE: usize = 1 << 15;
 #[derive(Copy, Clone)]
 pub struct Block {
   pub mode: PredictionMode,
+  pub filter_intra: Option<FilterIntraMode>,
   pub partition: PartitionType,
   pub skip: bool,
   pub(crate) skip_mode: bool,
@@ -214,6 +215,7 @@ impl Default for Block {
   fn default() -> Block {
     Block {
       mode: PredictionMode::DC_PRED,
+      filter_intra: None,
       partition: PartitionType::PARTITION_NONE,
       skip: false,
       skip_mode: false,
@@ -804,11 +806,19 @@ impl ContextWriter<'_> {
     symbol_with_update!(self, w, active as u32, cdf);
   }
 
-  pub fn write_use_filter_intra<W: Writer>(
-    &mut self, w: &mut W, enable: bool, block_size: BlockSize,
+  pub fn write_filter_intra<W: Writer>(
+    &mut self, w: &mut W, mode: Option<FilterIntraMode>, block_size: BlockSize,
   ) {
     let cdf = &self.fc.filter_intra_cdfs[block_size as usize];
-    symbol_with_update!(self, w, enable as u32, cdf);
+    symbol_with_update!(self, w, mode.is_some() as u32, cdf);
+    if let Some(mode) = mode {
+      symbol_with_update!(
+        self,
+        w,
+        mode as u32,
+        &self.fc.filter_intra_mode_cdf
+      );
+    }
   }
 
   /// # Panics

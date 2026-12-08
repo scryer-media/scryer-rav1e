@@ -85,6 +85,15 @@ pub struct EncoderStats {
   #[cfg(test)]
   #[serde(skip)]
   pub(crate) lrf_units: [usize; 3],
+  #[cfg(test)]
+  #[serde(skip)]
+  pub(crate) filter_intra_blocks: [usize; 5],
+  #[cfg(test)]
+  #[serde(skip)]
+  pub(crate) filter_intra_split_blocks: usize,
+  #[cfg(test)]
+  #[serde(skip)]
+  pub(crate) filter_intra_cfl_blocks: usize,
 }
 
 impl Default for EncoderStats {
@@ -124,6 +133,12 @@ impl Default for EncoderStats {
       perceptual_distortion: 0,
       #[cfg(test)]
       lrf_units: [0; 3],
+      #[cfg(test)]
+      filter_intra_blocks: [0; 5],
+      #[cfg(test)]
+      filter_intra_split_blocks: 0,
+      #[cfg(test)]
+      filter_intra_cfl_blocks: 0,
     }
   }
 }
@@ -212,6 +227,13 @@ impl AddAssign<&Self> for EncoderStats {
       }
       for (total, added) in self.lrf_units.iter_mut().zip(rhs.lrf_units) {
         *total += added;
+      }
+      self.filter_intra_split_blocks += rhs.filter_intra_split_blocks;
+      self.filter_intra_cfl_blocks += rhs.filter_intra_cfl_blocks;
+      for (count, extra) in
+        self.filter_intra_blocks.iter_mut().zip(rhs.filter_intra_blocks)
+      {
+        *count += extra;
       }
     }
   }

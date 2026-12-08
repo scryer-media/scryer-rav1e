@@ -803,7 +803,10 @@ pub fn get_intra_edges<'a, T: Pixel>(
     let mut needs_bottomleft = true;
     let mut needs_topleft_filter = false;
 
-    if let Some(mut mode) = opt_mode {
+    if matches!(intra_param, IntraParam::Filter(_)) {
+      needs_topright = false;
+      needs_bottomleft = false;
+    } else if let Some(mut mode) = opt_mode {
       mode = match mode {
         PredictionMode::PAETH_PRED => match (x, y) {
           (0, 0) => PredictionMode::DC_PRED,
