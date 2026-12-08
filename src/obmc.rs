@@ -508,7 +508,7 @@ fn upsampled_pred_4tap<T: Pixel>(
 /// Refine a NEWMV motion vector for OBMC: a full-pel cross search over the
 /// weighted target, then a sub-pel tree search scored with the 4-tap filter.
 ///
-/// libaom (speed 1 profile, the same as SAH at preset 2): av1_single_motion_search
+/// libaom (speed 2 profile): av1_single_motion_search
 /// for OBMC_CAUSAL, av1_obmc_full_pixel_search with obmc_refining_search_sad,
 /// av1_find_best_obmc_sub_pixel_tree_up; SAH: svt_aom_obmc_motion_refinement.
 /// The motion vector rate uses this encoder's motion search rate model in
@@ -583,12 +583,13 @@ pub fn obmc_motion_search<T: Pixel>(
 
   // Sub pel: libaom av1_find_best_obmc_sub_pixel_tree_up, scoring each
   // candidate with the 4-tap regular prediction (use_accurate_subpel_search
-  // is USE_4_TAPS from speed 1), and two iterations per step. The block is
-  // still predicted with its own filters once the vector is chosen.
+  // is USE_4_TAPS from speed 1), and one iteration per step
+  // (subpel_iters_per_step is 1 from speed 2). The block is still predicted
+  // with its own filters once the vector is chosen.
   let sse_lambda =
     fi.lambda / f64::from(1 << (2 * (fi.sequence.bit_depth - 8)));
   let mut tmp = Plane::new(bw, bh, 0, 0, 0, 0);
-  let mut err = |m: MotionVector| -> f64 {
+  let err = |m: MotionVector| -> f64 {
     if !in_range(m) {
       return f64::MAX;
     }
@@ -605,71 +606,47 @@ pub fn obmc_motion_search<T: Pixel>(
     );
     target.variance(&tmp.as_region()) as f64 + sse_lambda * rate(m) as f64
   };
+  obmc_subpel_tree(best, fi.allow_high_precision_mv, err)
+}
+
+/// The OBMC sub-pel tree search from `start`, at libaom speed 2: the force
+/// stop is EIGHTH_PEL, so the round count is 3, or 2 without high precision,
+/// and one iteration per step, so each round checks only the four cardinal
+/// points and one diagonal. `err` scores a candidate; the center is scored
+/// first.
+///
+/// libaom: av1_find_best_obmc_sub_pixel_tree_up, obmc_first_level_check
+fn obmc_subpel_tree(
+  start: MotionVector, allow_hp: bool,
+  mut err: impl FnMut(MotionVector) -> f64,
+) -> MotionVector {
+  let mut best = start;
   let mut best_err = err(best);
-  let mut check = |m: MotionVector,
-                   best: &mut MotionVector,
-                   best_err: &mut f64,
-                   better: &mut bool|
-   -> f64 {
+  let mut check = |m: MotionVector, best: &mut MotionVector| -> f64 {
     let e = err(m);
-    if e < *best_err {
-      *best_err = e;
+    if e < best_err {
+      best_err = e;
       *best = m;
-      *better = true;
     }
     e
   };
-  let rounds = 3 - usize::from(!fi.allow_high_precision_mv);
+  let rounds = 3 - usize::from(!allow_hp);
   let mut step = 4i16;
   for _ in 0..rounds {
     let center = best;
-    let mut unused = false;
     // libaom: obmc_first_level_check
     let at = |r: i16, c: i16| MotionVector {
       row: center.row + r,
       col: center.col + c,
     };
-    let left = check(at(0, -step), &mut best, &mut best_err, &mut unused);
-    let right = check(at(0, step), &mut best, &mut best_err, &mut unused);
-    let up = check(at(-step, 0), &mut best, &mut best_err, &mut unused);
-    let down = check(at(step, 0), &mut best, &mut best_err, &mut unused);
+    let left = check(at(0, -step), &mut best);
+    let right = check(at(0, step), &mut best);
+    let up = check(at(-step, 0), &mut best);
+    let down = check(at(step, 0), &mut best);
     // libaom: get_best_diag_step
-    let mut diag = MotionVector {
-      row: if up <= down { -step } else { step },
-      col: if left <= right { -step } else { step },
-    };
-    check(at(diag.row, diag.col), &mut best, &mut best_err, &mut unused);
-
-    // libaom: obmc_second_level_check_v2
-    if best != center {
-      if center.row == best.row {
-        diag.row = -diag.row;
-      } else if center.col == best.col {
-        diag.col = -diag.col;
-      }
-      let b = best;
-      let mut better = false;
-      check(
-        MotionVector { row: b.row + diag.row, col: b.col },
-        &mut best,
-        &mut best_err,
-        &mut better,
-      );
-      check(
-        MotionVector { row: b.row, col: b.col + diag.col },
-        &mut best,
-        &mut best_err,
-        &mut better,
-      );
-      if better {
-        check(
-          MotionVector { row: b.row + diag.row, col: b.col + diag.col },
-          &mut best,
-          &mut best_err,
-          &mut better,
-        );
-      }
-    }
+    let diag_row = if up <= down { -step } else { step };
+    let diag_col = if left <= right { -step } else { step };
+    check(at(diag_row, diag_col), &mut best);
     step >>= 1;
   }
   best
@@ -872,5 +849,39 @@ mod tests {
         (0..h).any(|r| real.as_region()[r][..w] != got.as_region()[r][..w]);
     }
     assert!(differs);
+  }
+
+  #[test]
+  fn subpel_tree_checks_one_level_per_round() {
+    // libaom speed 2: four cardinal points and one diagonal per round, no
+    // second-level points, three rounds with high precision and two without.
+    let mv = |row: i16, col: i16| MotionVector { row, col };
+    let run = |allow_hp: bool| {
+      let mut seen = Vec::new();
+      let best = obmc_subpel_tree(mv(0, 0), allow_hp, |m| {
+        seen.push(m);
+        let (r, c) = (f64::from(m.row - 3), f64::from(m.col + 5));
+        r * r + c * c
+      });
+      (best, seen)
+    };
+    let rounds = [
+      [mv(0, -4), mv(0, 4), mv(-4, 0), mv(4, 0), mv(4, -4)],
+      [mv(4, -6), mv(4, -2), mv(2, -4), mv(6, -4), mv(2, -6)],
+      [mv(4, -5), mv(4, -3), mv(3, -4), mv(5, -4), mv(3, -5)],
+    ];
+    let expected = |n: usize| {
+      let mut v = vec![mv(0, 0)];
+      v.extend(rounds[..n].iter().flatten().copied());
+      v
+    };
+
+    let (best, seen) = run(true);
+    assert_eq!(seen, expected(3));
+    assert_eq!(best, mv(3, -5));
+
+    let (best, seen) = run(false);
+    assert_eq!(seen, expected(2));
+    assert_eq!(best, mv(4, -4));
   }
 }
