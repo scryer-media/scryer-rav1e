@@ -432,6 +432,89 @@ fn rk(own: f64, inherited: f64) -> Option<f64> {
   (own > 0.0).then(|| own / (own + inherited))
 }
 
+/// Propagation results of the reconstruction-based temporal dependency
+/// model for one frame.
+#[derive(Clone, Debug)]
+pub struct TplSbModel {
+  /// Propagation strength of each superblock, in raster order.
+  pub beta: Vec<f64>,
+  /// Rate-distortion multiplier factor of each 16x16 block, in raster order.
+  pub factors: Vec<f64>,
+  /// Width and height of the 16x16 block grid.
+  pub cols: usize,
+  pub rows: usize,
+  /// Whether the frame is intra coded.
+  pub intra: bool,
+  /// Whether the model's superblock quantizers are coded with delta-q.
+  pub signal: bool,
+}
+
+/// The source of the propagation statistics that adjust the superblock
+/// quantizers and block lambdas.
+pub enum Propagation<'a> {
+  /// The lookahead's 8x8 intra costs and importances.
+  Lookahead(&'a TemporalStats<'a>),
+  /// The temporal dependency model.
+  Model(&'a TplSbModel),
+}
+
+/// Superblock and 16x16 block propagation strengths.
+struct BlockModel {
+  beta: Vec<f64>,
+  factors: Vec<f64>,
+  cols: usize,
+  rows: usize,
+  is_intra: bool,
+}
+
+impl BlockModel {
+  fn from_lookahead(
+    t: &TemporalStats, n_sb: usize, sb_cols: usize, kind: RdFrameKind,
+  ) -> Self {
+    let r0 = t.r0();
+    let beta = (0..n_sb)
+      .map(|i| {
+        let (x0, y0) =
+          ((i % sb_cols) * SB_IN_IMP_B, (i / sb_cols) * SB_IN_IMP_B);
+        let (own, inherited) = t.sums(x0, y0, SB_IN_IMP_B, SB_IN_IMP_B);
+        rk(own, inherited).map_or(1.0, |rk| r0 / rk)
+      })
+      .collect();
+    // SAH: generate_lambda_scaling_factor
+    let cols = t.w.div_ceil(TPL_BLOCK_IN_IMP_B);
+    let rows = t.h.div_ceil(TPL_BLOCK_IN_IMP_B);
+    let factors = (0..rows * cols)
+      .map(|b| {
+        let (x, y) = (b % cols, b / cols);
+        let (own, inherited) = t.sums(
+          x * TPL_BLOCK_IN_IMP_B,
+          y * TPL_BLOCK_IN_IMP_B,
+          TPL_BLOCK_IN_IMP_B,
+          TPL_BLOCK_IN_IMP_B,
+        );
+        TPL_LAMBDA_BASE + rk(own, inherited).map_or(0.0, |rk| rk / r0)
+      })
+      .collect();
+    BlockModel {
+      beta,
+      factors,
+      cols,
+      rows,
+      is_intra: kind == RdFrameKind::Key,
+    }
+  }
+
+  fn from_model(m: &TplSbModel) -> Self {
+    BlockModel {
+      beta: m.beta.clone(),
+      factors: m.factors.clone(),
+      cols: m.cols,
+      rows: m.rows,
+      is_intra: m.intra,
+    }
+  }
+}
+
 /// The qindex offset for a superblock's propagation strength `beta`.
 // SAH: svt_av1_get_deltaq_offset
 fn deltaq_offset(
@@ -520,14 +603,19 @@ impl SbQuantizers {
 
 /// Choose the quantizer of every superblock.
 ///
-/// `min_segment_delta` is the lowest segment quantizer delta a coded block
-/// can use; superblock quantizers are raised so no block reaches qindex 0.
-/// `temporal`, when given, adds the propagation-based offset on top of the
-/// boost and tunes the lambda of each 16x16 block.
+/// `boost` applies variance boost. `min_segment_delta` is the lowest segment
+/// quantizer delta a coded block can use; superblock quantizers are raised so
+/// no block reaches qindex 0. `propagation`, when given, adds the
+/// propagation-based offset on top of the boost and tunes the lambda of each
+/// 16x16 block.
 ///
 /// `frame_q_idx` is the frame's quantizer index before the boost and
 /// `seq_q_idx` the encoder's configured one, which sets the delta-q
-/// resolution.
+/// resolution with variance boost. Without it the resolution is 1.
+///
+/// Superblock quantizers are coded with delta-q with variance boost, or when
+/// the temporal dependency model asks for it. Otherwise only the lambdas
+/// follow them.
 ///
 /// Returns `None` when the frame keeps its quantizer and neither delta-q
 /// nor block lambdas are used.
@@ -535,50 +623,49 @@ impl SbQuantizers {
 pub fn choose_sb_quantizers(
   stats: &[SbStats], sb_cols: usize, frame_q_idx: u8, seq_q_idx: u8,
   bit_depth: usize, curve: Curve, kind: RdFrameKind, min_segment_delta: i16,
-  temporal: Option<&TemporalStats>,
+  boost: bool, propagation: Option<Propagation>,
 ) -> Option<SbQuantizers> {
   // Qindex zero must stay lossless.
   if frame_q_idx == 0 {
     return None;
   }
-  let boosts: Vec<i32> =
-    stats.iter().map(|s| sb_boost(frame_q_idx, s, bit_depth, curve)).collect();
-  let (mut qidx, base_q_idx) = adjust_qp(frame_q_idx, &boosts, curve);
+  let (mut qidx, base_q_idx) = if boost {
+    let boosts: Vec<i32> = stats
+      .iter()
+      .map(|s| sb_boost(frame_q_idx, s, bit_depth, curve))
+      .collect();
+    adjust_qp(frame_q_idx, &boosts, curve)
+  } else {
+    let Some(Propagation::Model(m)) = &propagation else { return None };
+    (vec![frame_q_idx; m.beta.len()], frame_q_idx)
+  };
+  // SAH: svt_av1_variance_adjust_qp, svt_aom_sb_qp_derivation_tpl_la
+  let signal =
+    boost || matches!(propagation, Some(Propagation::Model(m)) if m.signal);
 
   // SAH: svt_aom_sb_qp_derivation_tpl_la, sb_setup_lambda
   let mut lambda_qidx = None;
   let mut block_scale = None;
   let mut block_cols = 0;
   let mut block_rows = 0;
-  if let Some(t) = temporal {
-    let r0 = t.r0();
-    let is_intra = kind == RdFrameKind::Key;
-    for (i, q) in qidx.iter_mut().enumerate() {
-      let (x0, y0) =
-        ((i % sb_cols) * SB_IN_IMP_B, (i / sb_cols) * SB_IN_IMP_B);
-      let (own, inherited) = t.sums(x0, y0, SB_IN_IMP_B, SB_IN_IMP_B);
-      let beta = rk(own, inherited).map_or(1.0, |rk| r0 / rk);
-      let offset = deltaq_offset(bit_depth, *q, beta, is_intra).clamp(-35, 35);
+  if let Some(p) = propagation {
+    let model = match p {
+      Propagation::Lookahead(t) => {
+        BlockModel::from_lookahead(t, qidx.len(), sb_cols, kind)
+      }
+      Propagation::Model(m) => BlockModel::from_model(m),
+    };
+    for (q, &beta) in qidx.iter_mut().zip(&model.beta) {
+      let offset =
+        deltaq_offset(bit_depth, *q, beta, model.is_intra).clamp(-35, 35);
       *q = (*q as i32 + offset).clamp(1, 255) as u8;
     }
     // The block lambdas follow the quantizers before normalization.
     lambda_qidx = Some(qidx.clone());
 
-    // SAH: generate_lambda_scaling_factor
-    block_cols = t.w.div_ceil(TPL_BLOCK_IN_IMP_B);
-    block_rows = t.h.div_ceil(TPL_BLOCK_IN_IMP_B);
-    let factors: Vec<f64> = (0..block_rows * block_cols)
-      .map(|b| {
-        let (x, y) = (b % block_cols, b / block_cols);
-        let (own, inherited) = t.sums(
-          x * TPL_BLOCK_IN_IMP_B,
-          y * TPL_BLOCK_IN_IMP_B,
-          TPL_BLOCK_IN_IMP_B,
-          TPL_BLOCK_IN_IMP_B,
-        );
-        TPL_LAMBDA_BASE + rk(own, inherited).map_or(0.0, |rk| rk / r0)
-      })
-      .collect();
+    block_cols = model.cols;
+    block_rows = model.rows;
+    let factors = &model.factors;
     // Each block's multiplier relative to the geometric mean of its
     // superblock, so the superblock as a whole keeps its own lambda.
     let per_sb = SB_IN_IMP_B / TPL_BLOCK_IN_IMP_B;
@@ -604,8 +691,13 @@ pub fn choose_sb_quantizers(
     block_scale = Some(scales);
   }
 
+  // Without delta-q every superblock is coded at the frame's quantizer.
+  if !signal {
+    qidx.fill(base_q_idx);
+  }
+
   // SAH: get_delta_q_res
-  let res_log2 = delta_q_res_log2(seq_q_idx);
+  let res_log2 = if boost { delta_q_res_log2(seq_q_idx) } else { 0 };
   normalize_sb_delta_q(base_q_idx, res_log2, &mut qidx);
 
   let res = 1i32 << res_log2;
@@ -817,7 +909,8 @@ mod test {
       Curve::Default,
       kind,
       0,
-      Some(&t),
+      true,
+      Some(Propagation::Lookahead(&t)),
     )
     .unwrap();
     let without = choose_sb_quantizers(
@@ -829,6 +922,7 @@ mod test {
       Curve::Default,
       kind,
       0,
+      true,
       None,
     )
     .unwrap();
@@ -870,7 +964,8 @@ mod test {
       Curve::Default,
       RdFrameKind::Inter,
       0,
-      Some(&t),
+      true,
+      Some(Propagation::Lookahead(&t)),
     )
     .unwrap();
     let scales = q.block_scale.as_ref().unwrap();
@@ -892,5 +987,130 @@ mod test {
       .sum::<f64>()
       / scales.len() as f64;
     assert!(log_mean.abs() < 1e-3, "{log_mean}");
+  }
+
+  /// Four superblocks in a 2x2 layout over an 8x8 grid of 16x16 blocks.
+  /// Block (0, 0) feeds later frames twice as much as the rest.
+  fn model(intra: bool, signal: bool) -> TplSbModel {
+    let mut factors = vec![1.2; 64];
+    factors[0] = 2.4;
+    TplSbModel {
+      beta: vec![4.0, 0.25, 1.0, 1.5],
+      factors,
+      cols: 8,
+      rows: 8,
+      intra,
+      signal,
+    }
+  }
+
+  fn choose_with_model(
+    stats: &[SbStats], frame_q: u8, boost: bool, m: &TplSbModel,
+  ) -> SbQuantizers {
+    choose_sb_quantizers(
+      stats,
+      2,
+      frame_q,
+      140,
+      8,
+      Curve::Default,
+      RdFrameKind::Key,
+      0,
+      boost,
+      Some(Propagation::Model(m)),
+    )
+    .unwrap()
+  }
+
+  #[test]
+  fn model_delta_q_from_beta() {
+    // Base qindex 100 has dc step 93.
+    // beta 4, intra: target 93 / 2 = 46.5, rounded to even 46; the first
+    //   qindex at or below it is 46, offset -54, clamped to -35: 65.
+    // beta 0.25: target 186; the first qindex at or above it is 148
+    //   (dc 187), offset 48, clamped to 35: 135.
+    // beta 1: no change.
+    // beta 1.5, intra: target 93 / sqrt(1.5) = 75.93, rounded to 76; the
+    //   first qindex at or below it is 83 (dc 76): offset -17.
+    let m = model(true, true);
+    let q = choose_with_model(&[], 100, false, &m);
+    // Without variance boost the resolution is 1 and the base stays.
+    assert_eq!(q.qidx, [65, 135, 100, 83]);
+    assert_eq!(q.base_q_idx, 100);
+    assert_eq!(q.res_log2, 0);
+    assert!(q.delta_q);
+    // rdmult(100) = 3.4395 * 93^2 = 29748 at factor 128;
+    // rdmult(65) = 3.393 * 62^2 = 13042, times 90 >> 7 = 9170 (qdiff -35);
+    // scale = 29748 / 9170 in Q14, rounded: 53151.
+    assert_eq!(q.dist_scale[0].0, 53151);
+    assert_eq!(q.dist_scale[2].0, 1 << 14);
+    // Inter frames lower the quantizer less: beta 1.5 gives target
+    // 93 / 1.5^0.25 = 84.04, rounded to 84; qindex 93 (dc 84): offset -7.
+    let q = choose_with_model(&[], 100, false, &model(false, true));
+    assert_eq!(q.qidx[3], 93);
+  }
+
+  #[test]
+  fn model_without_signal_tunes_lambda_only() {
+    let q = choose_with_model(&[], 100, false, &model(true, false));
+    // Every superblock is coded at the frame's quantizer ...
+    assert_eq!(q.qidx, [100; 4]);
+    assert!(!q.delta_q);
+    // ... and its lambda follows the model's quantizer.
+    assert_eq!(q.dist_scale[0].0, 53151);
+    // Block (0, 0) against the geometric mean of its superblock,
+    // 1.2 * 2^(1/16): 2^(1/16) / 2 = 0.52214, 8554.8 in Q14. The other
+    // blocks of the superblock get 2^(1/16) = 1.04427, 17109.5 in Q14.
+    let scales = q.block_scale.as_ref().unwrap();
+    assert!(scales[0].0.abs_diff(8555) <= 1, "{}", scales[0].0);
+    assert!(scales[1].0.abs_diff(17109) <= 1, "{}", scales[1].0);
+    assert!(scales[8 + 3].0.abs_diff(17109) <= 1);
+    // Superblock 1 is uniform.
+    assert_eq!(scales[4].0, 1 << 14);
+  }
+
+  #[test]
+  fn model_offsets_follow_variance_boost() {
+    // Flat superblocks: a uniform boost of 58 moves the base from 140 to
+    // 82 (dc step 75), and the offsets apply on top of it.
+    // beta 4: target 37.5, rounded to even 38; qindex 37 (dc 38), offset
+    //   -45, clamped: 47.
+    // beta 0.25: target 150; qindex 133 (dc 150), offset 51, clamped: 117.
+    // beta 1.5: target 75 / sqrt(1.5) = 61.24, rounded to 61; qindex 64.
+    // The configured qindex 140 sets a resolution of 4. Base 82 leaves a
+    // remainder of 2 and no adjustment, so each quantizer is moved onto
+    // 4k + 2: 46, 118, 82, 66.
+    let stats = vec![sb_stats(|_, _| 100); 4];
+    let q = choose_with_model(&stats, 140, true, &model(true, false));
+    assert_eq!(q.base_q_idx, 82);
+    assert_eq!(q.res_log2, 2);
+    assert_eq!(q.qidx, [46, 118, 82, 66]);
+    assert!(q.delta_q);
+    // The lambdas follow the quantizers before normalization.
+    assert_eq!(
+      q.dist_scale[1].0,
+      sb_dist_scale(117, 82, 8, RdFrameKind::Key).0
+    );
+    assert_eq!(
+      q.dist_scale[3].0,
+      sb_dist_scale(64, 82, 8, RdFrameKind::Key).0
+    );
+  }
+
+  #[test]
+  fn no_model_and_no_boost_changes_nothing() {
+    assert!(choose_sb_quantizers(
+      &[],
+      2,
+      100,
+      100,
+      8,
+      Curve::Default,
+      RdFrameKind::Key,
+      0,
+      false,
+      None,
+    )
+    .is_none());
   }
 }

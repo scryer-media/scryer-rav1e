@@ -241,3 +241,43 @@ cpu_function_lookup_table!(
   default: [None; CDEF_DIST_KERNEL_FNS_LENGTH],
   [AVX2]
 );
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+mod x86_abi {
+  use super::*;
+  use crate::asm::x86::abi::{check, levels};
+
+  #[test]
+  fn cdef_dist_x86_abi() {
+    const STRIDE: usize = 64;
+    let src = vec![0x2bu8; STRIDE * 8];
+    let dst = vec![0x3cu8; STRIDE * 8];
+    let mut ret = [0u32; 8];
+    for level in levels() {
+      for (i, f) in CDEF_DIST_KERNEL_FNS[level.as_index()].iter().enumerate() {
+        if let Some(f) = f {
+          // SAFETY: The entry reads at most 8x8 samples from each buffer and
+          // writes its sums to ret.
+          unsafe {
+            check(
+              *f as *const (),
+              [
+                src.as_ptr() as usize,
+                STRIDE,
+                dst.as_ptr() as usize,
+                STRIDE,
+                ret.as_mut_ptr() as usize,
+                0,
+                0,
+                0,
+                0,
+                0,
+              ],
+              &format!("CDEF distortion {level:?} entry {i}"),
+            );
+          }
+        }
+      }
+    }
+  }
+}

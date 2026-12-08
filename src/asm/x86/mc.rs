@@ -853,3 +853,148 @@ mod test {
     (row_frac, col_frac, rec_plane.slice(qo).clamp().subslice(3, 3))
   }
 }
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+mod x86_abi {
+  use super::*;
+  use crate::asm::x86::abi::{check, levels};
+
+  const STRIDE: usize = 256;
+  const ORIGIN: usize = 8 * STRIDE + 8;
+  const FRACS: [(usize, usize); 4] = [(0, 0), (8, 0), (0, 8), (8, 8)];
+
+  #[test]
+  fn motion_compensation_x86_abi() {
+    let src = Aligned::new([0x80u8; STRIDE * STRIDE]);
+    let src16 = Aligned::new([0x200u16; STRIDE * STRIDE]);
+    let mut dst = Aligned::new([0u8; 128 * 128]);
+    let mut dst16 = Aligned::new([0u16; 128 * 128]);
+    let mut tmp = Aligned::new([0i16; 128 * 128]);
+    let tmp1 = Aligned::new([0x800i16; 128 * 128]);
+    let tmp2 = Aligned::new([0x7f0i16; 128 * 128]);
+    let s = src.data[ORIGIN..].as_ptr() as usize;
+    let s16 = src16.data[ORIGIN..].as_ptr() as usize;
+    for level in levels() {
+      let l = level.as_index();
+      for mode in 0..16 {
+        for w in [2usize, 4, 8, 16, 32, 64, 128] {
+          for (mx, my) in FRACS {
+            let label =
+              format!("{level:?} mode {mode} {w}x{w} frac {mx},{my}");
+            // SAFETY: The source covers the block plus the filter taps on
+            // every side, and each destination covers 128x128 samples.
+            unsafe {
+              if let Some(f) = PUT_FNS[l][mode] {
+                check(
+                  f as *const (),
+                  [
+                    dst.data.as_mut_ptr() as usize,
+                    128,
+                    s,
+                    STRIDE,
+                    w,
+                    w,
+                    mx,
+                    my,
+                    0,
+                    0,
+                  ],
+                  &format!("put {label}"),
+                );
+              }
+              if let Some(f) = PUT_HBD_FNS[l][mode] {
+                check(
+                  f as *const (),
+                  [
+                    dst16.data.as_mut_ptr() as usize,
+                    256,
+                    s16,
+                    2 * STRIDE,
+                    w,
+                    w,
+                    mx,
+                    my,
+                    1023,
+                    0,
+                  ],
+                  &format!("put HBD {label}"),
+                );
+              }
+              if w < 4 {
+                continue;
+              }
+              if let Some(f) = PREP_FNS[l][mode] {
+                check(
+                  f as *const (),
+                  [
+                    tmp.data.as_mut_ptr() as usize,
+                    s,
+                    STRIDE,
+                    w,
+                    w,
+                    mx,
+                    my,
+                    0,
+                    0,
+                    0,
+                  ],
+                  &format!("prep {label}"),
+                );
+              }
+              if let Some(f) = PREP_HBD_FNS[l][mode] {
+                check(
+                  f as *const (),
+                  [
+                    tmp.data.as_mut_ptr() as usize,
+                    s16,
+                    2 * STRIDE,
+                    w,
+                    w,
+                    mx,
+                    my,
+                    1023,
+                    0,
+                    0,
+                  ],
+                  &format!("prep HBD {label}"),
+                );
+              }
+            }
+          }
+        }
+      }
+      for w in [4usize, 8, 16, 32, 64, 128] {
+        let (t1, t2) =
+          (tmp1.data.as_ptr() as usize, tmp2.data.as_ptr() as usize);
+        // SAFETY: Both intermediates and the destinations cover 128x128.
+        unsafe {
+          if let Some(f) = AVG_FNS[l] {
+            check(
+              f as *const (),
+              [dst.data.as_mut_ptr() as usize, 128, t1, t2, w, w, 0, 0, 0, 0],
+              &format!("avg {level:?} {w}x{w}"),
+            );
+          }
+          if let Some(f) = AVG_HBD_FNS[l] {
+            check(
+              f as *const (),
+              [
+                dst16.data.as_mut_ptr() as usize,
+                256,
+                t1,
+                t2,
+                w,
+                w,
+                1023,
+                0,
+                0,
+                0,
+              ],
+              &format!("avg HBD {level:?} {w}x{w}"),
+            );
+          }
+        }
+      }
+    }
+  }
+}

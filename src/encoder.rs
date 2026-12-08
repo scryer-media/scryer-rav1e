@@ -104,6 +104,7 @@ pub struct ReferenceFrame<T: Pixel> {
   /// The estimated film grain the decoder holds for this reference.
   pub(crate) film_grain: Option<Arc<GrainTableSegment>>,
   pub global_motion: [GlobalMotion; INTER_REFS_PER_FRAME],
+  pub pyramid_level: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -323,7 +324,13 @@ impl Sequence {
       frame_id_length: FRAME_ID_LENGTH,
       delta_frame_id_length: DELTA_FRAME_ID_LENGTH,
       use_128x128_superblock,
-      order_hint_bits_minus_1: 5,
+      // Deep groups reference frames up to 127 frames away (see
+      //  `api::deep`), so they use the maximum of 8 order hint bits.
+      order_hint_bits_minus_1: if config.deep_pyramids && !config.low_latency {
+        7
+      } else {
+        5
+      },
       force_screen_content_tools: if config.still_picture { 2 } else { 0 },
       force_integer_mv: 2,
       still_picture: config.still_picture,
@@ -393,6 +400,9 @@ pub struct FrameState<T: Pixel> {
   pub(crate) saved_field: Option<Arc<crate::temporal_mv::SavedField>>,
   pub enc_stats: EncoderStats,
   pub(crate) intra_coded_area: Option<u8>,
+  /// For each block size, the final blocks that could use OBMC, by whether
+  /// they do. libaom: rd_counts.obmc_used
+  pub(crate) obmc_used: [[u32; 2]; BlockSize::BLOCK_SIZES_ALL],
 }
 
 impl<T: Pixel> FrameState<T> {
@@ -438,6 +448,7 @@ impl<T: Pixel> FrameState<T> {
       restoration: rs,
       frame_me_stats: me_stats,
       enc_stats: Default::default(),
+      obmc_used: [[0; 2]; BlockSize::BLOCK_SIZES_ALL],
       saved_field: Default::default(),
       intra_coded_area: None,
     }
@@ -488,6 +499,7 @@ impl<T: Pixel> FrameState<T> {
         FrameMEStats::new_arc_array(fi.w_in_b, fi.h_in_b)
       },
       enc_stats: Default::default(),
+      obmc_used: [[0; 2]; BlockSize::BLOCK_SIZES_ALL],
       saved_field: Default::default(),
       intra_coded_area: None,
     }
@@ -663,6 +675,9 @@ pub struct FrameInvariants<T: Pixel> {
   pub sb_quantizers: Option<Arc<crate::variance_boost::SbQuantizers>>,
   /// Source AC energies for the psychovisual distortion term.
   pub psy_source: Option<Arc<crate::ac_bias::SourceEnergy>>,
+  /// Superblock results of the temporal dependency model, for frames whose
+  /// superblock quantizers and lambdas follow it.
+  pub tpl_model: Option<Arc<crate::variance_boost::TplSbModel>>,
   pub ref_frames: [u8; INTER_REFS_PER_FRAME],
   pub ref_frame_sign_bias: [bool; INTER_REFS_PER_FRAME],
   pub rec_buffer: ReferenceFramesSet<T>,
@@ -678,6 +693,13 @@ pub struct FrameInvariants<T: Pixel> {
   pub use_tx_domain_rate: bool,
   pub idx_in_group_output: u64,
   pub pyramid_level: u64,
+  /// The level of the default 4-frame pyramid that selects the frame's
+  ///  sub-type for quantizer selection and rate control; the pyramid level,
+  ///  except in deep groups (see `api::deep::rc_level`).
+  pub(crate) rc_level: u64,
+  /// The length of the deep group holding the frame and the frame's
+  ///  position in it, for frames of deep groups.
+  pub(crate) deep_group: Option<(u64, u64)>,
   pub enable_early_exit: bool,
   pub tx_mode_select: bool,
   pub enable_inter_txfm_split: bool,
@@ -687,6 +709,8 @@ pub struct FrameInvariants<T: Pixel> {
   pub(crate) source_grain: Option<Arc<GrainTableSegment>>,
   /// Target CPU feature level.
   pub cpu_feature_level: crate::cpu_features::CpuFeatureLevel,
+  /// Statistics of earlier frames that prune this frame's search.
+  pub motion_stats: crate::motion_stats::FrameMotionStats,
 
   // These will be set if this is a coded (non-SEF) frame.
   // We do not need them for SEFs.
@@ -955,6 +979,7 @@ impl<T: Pixel> FrameInvariants<T> {
       delta_q_present: false,
       sb_quantizers: None,
       psy_source: None,
+      tpl_model: None,
       ref_frames: [0; INTER_REFS_PER_FRAME],
       ref_frame_sign_bias: [false; INTER_REFS_PER_FRAME],
       rec_buffer: ReferenceFramesSet::new(),
@@ -974,10 +999,13 @@ impl<T: Pixel> FrameInvariants<T> {
       use_tx_domain_rate,
       idx_in_group_output: 0,
       pyramid_level: 0,
+      deep_group: None,
+      rc_level: 0,
       enable_early_exit: true,
       tx_mode_select: false,
       default_filter: FilterMode::REGULAR,
       cpu_feature_level: Default::default(),
+      motion_stats: Default::default(),
       enable_segmentation: config.speed_settings.segmentation
         != SegmentationLevel::Disabled
         // With variance boost the quantizer follows the reference's
@@ -1045,6 +1073,7 @@ impl<T: Pixel> FrameInvariants<T> {
       inter_cfg.get_order_hint(output_frameno_in_gop, fi.idx_in_group_output);
 
     fi.pyramid_level = inter_cfg.get_level(fi.idx_in_group_output);
+    fi.rc_level = fi.pyramid_level;
 
     fi.frame_type = if (inter_cfg.switch_frame_interval > 0)
       && (output_frameno_in_gop % inter_cfg.switch_frame_interval == 0)
@@ -1174,6 +1203,80 @@ impl<T: Pixel> FrameInvariants<T> {
     Some(fi)
   }
 
+  /// Creates the `FrameInvariants` of a frame planned in a deep group.
+  /// `order_hint` is relative to the start of the keyframe group.
+  pub(crate) fn new_deep_inter_frame(
+    previous_coded_fi: &Self, frame: &crate::api::deep::DeepFrame,
+    order_hint: u32, error_resilient: bool, t35_metadata: Box<[T35]>,
+  ) -> Self {
+    let mut fi = previous_coded_fi.clone_without_coded_data();
+    fi.intra_only = false;
+    fi.force_integer_mv = 0; // note: should be 1 if fi.intra_only is true
+    fi.idx_in_group_output = frame.idx_in_group_output;
+    // SAH: svt_aom_sig_deriv_mode_decision_config, TX_MODE_SELECT when
+    // txs_level is set
+    fi.tx_mode_select = fi.enable_inter_txfm_split || fi.config.tx_search;
+    if !frame.show_existing_frame {
+      fi.coded_frame_data.clone_from(&previous_coded_fi.coded_frame_data);
+    }
+    fi.order_hint = order_hint;
+    fi.pyramid_level = frame.level;
+    fi.rc_level = frame.rc_level;
+    fi.deep_group = Some((frame.group_len, frame.offset));
+    fi.frame_type = FrameType::INTER;
+    fi.error_resilient = error_resilient;
+    // As for the default pyramid: the clone carries the key frame's values.
+    fi.use_ref_frame_mvs =
+      fi.sequence.enable_ref_frame_mvs && !fi.error_resilient;
+    // AV1: allow_warped_motion is coded only without error resilience.
+    fi.allow_warped_motion =
+      fi.sequence.enable_warped_motion && !fi.error_resilient;
+
+    fi.frame_size_override_flag = if fi.sequence.reduced_still_picture_hdr {
+      false
+    } else if !fi.error_resilient && fi.render_and_frame_size_different {
+      // force frame_size_with_refs() code path if render size != frame size
+      true
+    } else {
+      fi.width as u32 != fi.sequence.max_frame_width
+        || fi.height as u32 != fi.sequence.max_frame_height
+    };
+
+    fi.show_frame = frame.show_frame;
+    fi.t35_metadata = if fi.show_frame { t35_metadata } else { Box::new([]) };
+    fi.frame_to_show_map_idx = frame.frame_to_show_map_idx;
+    fi.refresh_frame_flags = frame.refresh_frame_flags;
+    fi.ref_frames = frame.ref_frames;
+    fi.primary_ref_frame = if fi.error_resilient {
+      PRIMARY_REF_NONE
+    } else {
+      frame.primary_ref_frame
+    };
+    fi.set_ref_frame_sign_bias();
+    fi.reference_mode = if frame.reference_select {
+      ReferenceMode::SELECT
+    } else {
+      ReferenceMode::SINGLE
+    };
+    fi.input_frameno = frame.input_frameno;
+    fi.me_range_scale = frame.me_range_scale;
+
+    if fi.config.film_grain == 0 && (fi.show_frame || fi.showable_frame) {
+      let cur_frame_time = fi.frame_timestamp();
+      // Increment the film grain seed for the next frame
+      if let Some(params) =
+        Arc::make_mut(&mut fi.config).get_film_grain_mut_at(cur_frame_time)
+      {
+        params.random_seed = params.random_seed.wrapping_add(3248);
+        if params.random_seed == 0 {
+          params.random_seed = DEFAULT_GRAIN_SEED;
+        }
+      }
+    }
+
+    fi
+  }
+
   pub fn is_show_existing_frame(&self) -> bool {
     self.coded_frame_data.is_none()
   }
@@ -1243,6 +1346,7 @@ impl<T: Pixel> FrameInvariants<T> {
       delta_q_present: self.delta_q_present,
       sb_quantizers: None,
       psy_source: None,
+      tpl_model: None,
       ref_frames: self.ref_frames,
       ref_frame_sign_bias: self.ref_frame_sign_bias,
       rec_buffer: self.rec_buffer.clone(),
@@ -1258,6 +1362,8 @@ impl<T: Pixel> FrameInvariants<T> {
       use_tx_domain_rate: self.use_tx_domain_rate,
       idx_in_group_output: self.idx_in_group_output,
       pyramid_level: self.pyramid_level,
+      rc_level: self.rc_level,
+      deep_group: self.deep_group,
       enable_early_exit: self.enable_early_exit,
       tx_mode_select: self.tx_mode_select,
       enable_inter_txfm_split: self.enable_inter_txfm_split,
@@ -1266,6 +1372,7 @@ impl<T: Pixel> FrameInvariants<T> {
       t35_metadata: self.t35_metadata.clone(),
       source_grain: self.source_grain.clone(),
       cpu_feature_level: self.cpu_feature_level,
+      motion_stats: self.motion_stats,
     }
   }
 
@@ -1314,7 +1421,7 @@ impl<T: Pixel> FrameInvariants<T> {
     if self.frame_type == FrameType::KEY {
       FRAME_SUBTYPE_I
     } else {
-      FRAME_SUBTYPE_P + (self.pyramid_level as usize)
+      FRAME_SUBTYPE_P + (self.rc_level as usize)
     }
   }
 
@@ -4124,6 +4231,7 @@ fn encode_tile_group<T: Pixel>(
   }
   // Count each final block once, at its top-left 4x4, after every partition
   // trial has been rolled back.
+  fs.obmc_used = [[0; 2]; BlockSize::BLOCK_SIZES_ALL];
   if fi.is_motion_mode_switchable {
     for y in 0..blocks.rows {
       for (x, b) in blocks[y].iter().enumerate() {
@@ -4134,6 +4242,10 @@ fn encode_tile_group<T: Pixel>(
         {
           if let Some(m) = b.motion_mode {
             fs.enc_stats.motion_mode_counts[m as usize] += 1;
+            // libaom: update_state counts blocks whose motion_mode_allowed
+            // reaches OBMC_CAUSAL.
+            fs.obmc_used[b.bsize as usize]
+              [usize::from(m == MotionMode::OBMC_CAUSAL)] += 1;
           }
         }
       }
@@ -4966,22 +5078,31 @@ fn variance_boost_quantizers<T: Pixel>(
   } else {
     RdFrameKind::Inter
   };
-  let stats = frame_sb_stats(
-    &fs.input.planes[0],
-    fi.width,
-    fi.height,
-    fi.sequence.bit_depth,
-    fi.sb_width,
-    fi.sb_height,
-  );
+  let stats = if fi.config.variance_boost {
+    // The variances come from the source picture, before temporal filtering.
+    // SAH: compute_picture_spatial_statistics runs in picture analysis.
+    let source = fs.unfiltered_input.as_deref().unwrap_or(&fs.input);
+    frame_sb_stats(
+      &source.planes[0],
+      fi.width,
+      fi.height,
+      fi.sequence.bit_depth,
+      fi.sb_width,
+      fi.sb_height,
+    )
+  } else {
+    Vec::new()
+  };
   // Propagation statistics adjust the quantizers and block lambdas of the
   // base layer only, as the reference does for a three-level hierarchy.
+  // With the temporal dependency model, the model decides which frames.
   // SAH: svt_aom_initial_rate_control_kernel_iter (r0_delta_qp_md)
   let temporal = fi
     .coded_frame_data
     .as_ref()
     .filter(|cd| {
-      fi.pyramid_level == 0
+      !fi.config.tpl_recon
+        && fi.pyramid_level == 0
         && cd.lookahead_intra_costs.len() == cd.w_in_imp_b * cd.h_in_imp_b
     })
     .map(|cd| TemporalStats {
@@ -4990,6 +5111,11 @@ fn variance_boost_quantizers<T: Pixel>(
       w: cd.w_in_imp_b,
       h: cd.h_in_imp_b,
     });
+  let propagation = match (&temporal, fi.tpl_model.as_deref()) {
+    (_, Some(model)) => Some(Propagation::Model(model)),
+    (Some(t), None) => Some(Propagation::Lookahead(t)),
+    (None, None) => None,
+  };
   crate::variance_boost::choose_sb_quantizers(
     &stats,
     fi.sb_width,
@@ -4999,7 +5125,8 @@ fn variance_boost_quantizers<T: Pixel>(
     curve,
     kind,
     min_segment_delta,
-    temporal.as_ref(),
+    fi.config.variance_boost,
+    propagation,
   )
 }
 
@@ -5034,10 +5161,12 @@ pub fn encode_frame<T: Pixel>(
     fs.segmentation = get_initial_segmentation(fi);
     segmentation_optimize(fi, fs);
   }
-  if fi.config.variance_boost {
+  if fi.config.variance_boost || fi.tpl_model.is_some() {
     fi.sb_quantizers = variance_boost_quantizers(fi, fs).map(Arc::new);
     fi.delta_q_present =
       fi.sb_quantizers.as_deref().is_some_and(|sbq| sbq.delta_q);
+  }
+  if fi.config.variance_boost {
     if let Some(base) = fi.sb_quantizers.as_deref().map(|sbq| sbq.base_q_idx) {
       // The frame lambda follows the new base quantizer.
       // SAH: svt_av1_variance_adjust_qp, svt_aom_lambda_assign
@@ -5141,6 +5270,7 @@ pub fn update_rec_buffer<T: Pixel>(
     intra_coded_area: fs.intra_coded_area,
     film_grain: fi.film_grain_params().and(fi.source_grain.clone()),
     global_motion: fi.global_motion,
+    pyramid_level: fi.pyramid_level,
   });
   for i in 0..REF_FRAMES {
     if (fi.refresh_frame_flags & (1 << i)) != 0 {
@@ -5153,6 +5283,51 @@ pub fn update_rec_buffer<T: Pixel>(
 #[cfg(test)]
 mod test {
   use super::*;
+
+  #[test]
+  fn variance_boost_reads_the_unfiltered_source() {
+    let (w, h) = (128, 128);
+    let config = EncoderConfig {
+      width: w,
+      height: h,
+      chroma_sampling: ChromaSampling::Cs400,
+      quantizer: 160,
+      variance_boost: true,
+      ..EncoderConfig::with_speed_preset(2)
+    };
+    let seq = Arc::new(Sequence::new(&config));
+    let fi =
+      FrameInvariants::new_key_frame(Arc::new(config), seq, 0, Box::new([]));
+    // The source has texture in the first superblock only; the filtered
+    // picture is flat everywhere.
+    let picture = |textured: bool| {
+      let mut f = Frame::<u8>::new(w, h, ChromaSampling::Cs400);
+      let plane = &mut f.planes[0];
+      let stride = plane.cfg.stride;
+      let mut seed = 7u32;
+      for y in 0..h {
+        for x in 0..w {
+          seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+          let noise = if textured && x < 64 && y < 64 {
+            ((seed >> 16) % 61) as i32 - 30
+          } else {
+            0
+          };
+          plane.data_origin_mut()[y * stride + x] = (100 + noise) as u8;
+        }
+      }
+      Arc::new(f)
+    };
+    let quantizers = |input: Arc<Frame<u8>>, unfiltered: Option<_>| {
+      let mut fs = FrameState::new_with_frame(&fi, input);
+      fs.unfiltered_input = unfiltered;
+      variance_boost_quantizers(&fi, &fs).unwrap().qidx
+    };
+    let from_source = quantizers(picture(true), None);
+    let from_filtered = quantizers(picture(false), None);
+    assert_ne!(from_source, from_filtered);
+    assert_eq!(quantizers(picture(false), Some(picture(true))), from_source);
+  }
 
   #[test]
   fn interp_filter_requires_unanimous_symbols() {

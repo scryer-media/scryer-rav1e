@@ -394,7 +394,7 @@ impl<T: Pixel> Context<T> {
   /// It is useful mainly to preserve space when saving
   /// both Rate Control Summary and Frame Packets in a single file.
   pub fn rc_summary_size(&self) -> usize {
-    crate::rate::TWOPASS_HEADER_SZ
+    self.inner.rc_state.summary_size()
   }
 
   /// Return the first pass data

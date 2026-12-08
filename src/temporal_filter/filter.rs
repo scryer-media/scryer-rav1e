@@ -7,7 +7,7 @@
 
 use super::motion::{self, Prediction, Source};
 use super::weights;
-use crate::encoder::{FrameInvariants, Tune};
+use crate::encoder::FrameInvariants;
 use crate::frame::{Frame, FramePad};
 use crate::util::{CastFromPrimitive, Pixel};
 use rayon::iter::*;
@@ -137,7 +137,7 @@ impl<T: Pixel> Block<T> {
 pub(super) fn filter_frame<T: Pixel>(
   fi: &FrameInvariants<T>, centre: &Frame<T>,
   neighbours: &[(usize, &Frame<T>)], noise: [i32; 3], key_diff: u32,
-  avg_variance: u32,
+  levels: u64,
 ) -> Frame<T> {
   let (width, height, depth) = (fi.width, fi.height, fi.sequence.bit_depth);
   let mut output = centre.clone();
@@ -154,10 +154,9 @@ pub(super) fn filter_frame<T: Pixel>(
   let decay = weights::decay(
     noise,
     key_diff,
-    avg_variance,
-    fi.config.tune == Tune::Psychovisual,
     fi.intra_only,
     fi.pyramid_level as usize,
+    levels,
     weights::configured_tf_qindex(fi.config.quantizer as u8),
     depth,
   );
@@ -287,14 +286,7 @@ mod tests {
     };
     let clean = make_frame(0, false);
     let noise = weights::noise_levels(&clean, w, h, 8);
-    let restored = filter_frame(
-      &fi,
-      &clean,
-      &[(1, &clean)],
-      noise,
-      0,
-      weights::average_variance(&clean, w, h, 8),
-    );
+    let restored = filter_frame(&fi, &clean, &[(1, &clean)], noise, 0, 2);
     let sse = |img: &Frame<u8>| -> u64 {
       (0..h)
         .flat_map(|y| (0..w).map(move |x| (x, y)))
@@ -314,14 +306,7 @@ mod tests {
     let noise = weights::noise_levels(mid, w, h, 8);
     let refs =
       [(2, &frames[0]), (1, &frames[1]), (1, &frames[3]), (2, &frames[4])];
-    let out = filter_frame(
-      &fi,
-      mid,
-      &refs,
-      noise,
-      0,
-      weights::average_variance(mid, w, h, 8),
-    );
+    let out = filter_frame(&fi, mid, &refs, noise, 0, 2);
     assert!(
       sse(&out) < sse(mid),
       "filtered {}, source {}",

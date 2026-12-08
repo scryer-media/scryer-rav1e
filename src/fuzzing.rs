@@ -234,6 +234,7 @@ impl Arbitrary<'_> for ArbitraryEncoder {
       temporal_filter: false,
       tx_search: false,
       restoration_search: None,
+      tpl_recon: false,
       switchable_filters: false,
       quant_matrices: false,
       coeff_opt: false,
@@ -279,6 +280,7 @@ impl Arbitrary<'_> for ArbitraryEncoder {
       film_grain_params: None,
       film_grain: 0,
       film_grain_denoise: false,
+      deep_pyramids: Arbitrary::arbitrary(u)?,
     };
 
     let frame_count =

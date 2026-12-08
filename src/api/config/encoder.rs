@@ -81,6 +81,16 @@ pub struct EncoderConfig {
   ///
   /// In this mode the frame reordering is disabled.
   pub low_latency: bool,
+  /// Flag to enable deep hierarchical frame groups.
+  ///
+  /// When set (and [`low_latency`] is not), the encoder codes adaptive
+  /// mini-GOPs of up to 32 frames (pyramid depth up to 5) instead of the
+  /// fixed 4-frame group. The group length is chosen per group from a cheap
+  /// motion analysis of the lookahead.
+  ///
+  /// [`low_latency`]: #structfield.low_latency
+  #[cfg_attr(feature = "serialize", serde(default))]
+  pub deep_pyramids: bool,
   /// Enable temporal motion-vector projection and block skip mode.
   #[serde(default)]
   pub temporal_mv: bool,
@@ -113,6 +123,10 @@ pub struct EncoderConfig {
   /// restoration type per frame, with the given search shape.
   #[cfg_attr(feature = "serialize", serde(default))]
   pub restoration_search: Option<RestorationSearch>,
+  /// Drive frame quantizers and block lambdas from a quantizer-aware,
+  /// reconstruction-based temporal dependency model.
+  #[cfg_attr(feature = "serialize", serde(default))]
+  pub tpl_recon: bool,
   /// Search and signal separate vertical and horizontal interpolation filters.
   #[cfg_attr(feature = "serialize", serde(default))]
   pub switchable_filters: bool,
@@ -245,6 +259,7 @@ impl EncoderConfig {
       min_quantizer: 0,
       reservoir_frame_delay: None,
       low_latency: false,
+      deep_pyramids: false,
       temporal_mv: false,
       ext_partitions: false,
       #[cfg(test)]
@@ -257,6 +272,7 @@ impl EncoderConfig {
       temporal_filter: false,
       tx_search: false,
       restoration_search: None,
+      tpl_recon: false,
       switchable_filters: false,
       quant_matrices: false,
       coeff_opt: false,
@@ -372,6 +388,7 @@ impl fmt::Display for EncoderConfig {
       ("bitrate", self.bitrate.to_string()),
       ("min_quantizer", self.min_quantizer.to_string()),
       ("low_latency", self.low_latency.to_string()),
+      ("deep_pyramids", self.deep_pyramids.to_string()),
       ("ext_partitions", self.ext_partitions.to_string()),
       ("eighth_pel", self.eighth_pel.to_string()),
       ("tune", self.tune.to_string()),

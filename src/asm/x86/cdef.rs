@@ -575,3 +575,110 @@ mod test {
     cdef_dir_all_tiers::<u16>(12);
   }
 }
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+mod x86_abi {
+  use super::*;
+  use crate::asm::x86::abi::{check, levels};
+
+  #[test]
+  fn cdef_filter_and_direction_x86_abi() {
+    const TMP_STRIDE: usize = 64;
+    let tmp = Aligned::new([0x80u16; TMP_STRIDE * 16]);
+    let mut dst = Aligned::new([0u8; 64 * 8]);
+    let mut dst16 = Aligned::new([0u16; 64 * 8]);
+    let block = Aligned::new([0x5au8; 64 * 8]);
+    let block16 = Aligned::new([0x15au16; 64 * 8]);
+    let mut var = 0u32;
+    let tmp_ptr = tmp.data[3 * TMP_STRIDE..].as_ptr() as usize;
+    for level in levels() {
+      let l = level.as_index();
+      for (i, f) in CDEF_FILTER_FNS[l].iter().enumerate() {
+        if let Some(f) = f {
+          // SAFETY: The filter reads an 8x8 block with a two-sample border
+          // from tmp and writes at most 8x8 samples to dst.
+          unsafe {
+            check(
+              *f as *const (),
+              [
+                dst.data.as_mut_ptr() as usize,
+                64,
+                tmp_ptr,
+                TMP_STRIDE,
+                4,
+                2,
+                3,
+                4,
+                0,
+                0,
+              ],
+              &format!("CDEF filter {level:?} entry {i}"),
+            );
+          }
+        }
+      }
+      for (i, f) in CDEF_FILTER_HBD_FNS[l].iter().enumerate() {
+        if let Some(f) = f {
+          // SAFETY: As above, for 16-bit samples.
+          unsafe {
+            check(
+              *f as *const (),
+              [
+                dst16.data.as_mut_ptr() as usize,
+                128,
+                tmp_ptr,
+                TMP_STRIDE,
+                4,
+                2,
+                3,
+                4,
+                1023,
+                0,
+              ],
+              &format!("CDEF filter HBD {level:?} entry {i}"),
+            );
+          }
+        }
+      }
+      // SAFETY: The direction search reads one 8x8 block and writes var.
+      unsafe {
+        if let Some(f) = CDEF_DIR_LBD_FNS[l] {
+          check(
+            f as *const (),
+            [
+              block.data.as_ptr() as usize,
+              64,
+              &mut var as *mut u32 as usize,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+            ],
+            &format!("CDEF direction {level:?}"),
+          );
+        }
+        if let Some(f) = CDEF_DIR_HBD_FNS[l] {
+          check(
+            f as *const (),
+            [
+              block16.data.as_ptr() as usize,
+              128,
+              &mut var as *mut u32 as usize,
+              1023,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+            ],
+            &format!("CDEF direction HBD {level:?}"),
+          );
+        }
+      }
+    }
+  }
+}

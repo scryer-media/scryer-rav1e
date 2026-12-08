@@ -18,6 +18,9 @@ struct Options {
   hdr: bool,
   stack: bool,
   sah_tune: bool,
+  /// Deep groups with the temporal filter.
+  deep: bool,
+  tpl_recon: bool,
 }
 
 fn packets<T: Pixel>(
@@ -39,6 +42,9 @@ fn packets<T: Pixel>(
   enc.psy_rd = opts.psy_rd;
   enc.cdef_search = opts.cdef_search;
   enc.switchable_filters = opts.switchable_filters;
+  enc.deep_pyramids = opts.deep;
+  enc.temporal_filter = opts.deep;
+  enc.tpl_recon = opts.tpl_recon;
   if opts.stack {
     enc.temporal_mv = true;
     enc.ext_partitions = true;
@@ -157,6 +163,8 @@ const BOOST: Options = Options {
   hdr: false,
   stack: false,
   sah_tune: false,
+  deep: false,
+  tpl_recon: false,
 };
 const PSY: Options = Options {
   variance_boost: false,
@@ -166,6 +174,8 @@ const PSY: Options = Options {
   hdr: false,
   stack: false,
   sah_tune: false,
+  deep: false,
+  tpl_recon: false,
 };
 const ALL: Options = Options {
   variance_boost: true,
@@ -175,6 +185,8 @@ const ALL: Options = Options {
   hdr: false,
   stack: false,
   sah_tune: false,
+  deep: false,
+  tpl_recon: false,
 };
 const BOOST_HDR: Options = Options {
   variance_boost: true,
@@ -184,6 +196,8 @@ const BOOST_HDR: Options = Options {
   hdr: true,
   stack: false,
   sah_tune: false,
+  deep: false,
+  tpl_recon: false,
 };
 
 const STACK_PSY: Options = Options {
@@ -194,6 +208,8 @@ const STACK_PSY: Options = Options {
   hdr: false,
   stack: true,
   sah_tune: false,
+  deep: false,
+  tpl_recon: false,
 };
 const SAH_TUNE: Options = Options { sah_tune: true, ..STACK_PSY };
 const SAH_TUNE_HDR: Options = Options { hdr: true, ..SAH_TUNE };
@@ -243,4 +259,48 @@ fn options_change_the_stream() {
   assert_ne!(data(&stack), data(&tune));
   // Lowering the quantizer of flat superblocks spends more bits.
   assert!(total_bytes(&boost) > total_bytes(&off));
+}
+
+const DEEP_TPL: Options = Options {
+  variance_boost: false,
+  psy_rd: false,
+  cdef_search: false,
+  switchable_filters: false,
+  hdr: false,
+  stack: false,
+  sah_tune: false,
+  deep: true,
+  tpl_recon: true,
+};
+
+/// Deep groups with the model: a key frame, a 32-frame group and a shorter
+/// one, so the model window spans two mini-GOPs and stops at the stream end.
+fn deep_tpl_reconstruction<T: Pixel>(decoder: &str, depth: usize) {
+  for tiles in [1, 2] {
+    let packets = packets::<T>(DEEP_TPL, 140, depth, tiles, 6, 50);
+    verify(decoder, &packets, depth);
+  }
+}
+
+#[cfg_attr(feature = "decode_test", interpolate_test(aom, "aom"))]
+#[cfg_attr(feature = "decode_test_dav1d", interpolate_test(dav1d, "dav1d"))]
+fn deep_tpl_8b(decoder: &str) {
+  deep_tpl_reconstruction::<u8>(decoder, 8);
+}
+
+#[cfg_attr(feature = "decode_test", interpolate_test(aom, "aom"))]
+#[cfg_attr(feature = "decode_test_dav1d", interpolate_test(dav1d, "dav1d"))]
+fn deep_tpl_10b(decoder: &str) {
+  deep_tpl_reconstruction::<u16>(decoder, 10);
+}
+
+#[test]
+fn deep_tpl_changes_the_stream() {
+  let deep = Options { tpl_recon: false, ..DEEP_TPL };
+  let off = packets::<u8>(deep, 140, 8, 1, 6, 40);
+  let tpl = packets::<u8>(DEEP_TPL, 140, 8, 1, 6, 40);
+  let q =
+    |p: &[Packet<u8>]| -> Vec<u8> { p.iter().map(|pkt| pkt.qp).collect() };
+  // The model sets frame quantizers in place of the hierarchy table.
+  assert_ne!(q(&off), q(&tpl));
 }

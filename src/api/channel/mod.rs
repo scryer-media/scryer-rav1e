@@ -270,7 +270,11 @@ impl Config {
 
     let (mut send_rc_pass1, rc_data_receiver) = if rc.emit_pass_data {
       let (send_rc_pass1, receive_rc_pass1) = unbounded();
-      (Some(send_rc_pass1), Some(RcDataReceiver(receive_rc_pass1)))
+      let summary_size = inner.rc_state.summary_size();
+      (
+        Some(send_rc_pass1),
+        Some(RcDataReceiver(receive_rc_pass1, summary_size)),
+      )
     } else {
       (None, None)
     };

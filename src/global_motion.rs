@@ -11,8 +11,8 @@
 //! from feature corners and a dense optical flow, its parameter coding, and
 //! the motion vector and warp it gives a block.
 //!
-//! The estimation follows libaom at its speed 0 and 1 settings: the DISFLOW
-//! method on FAST-9 corners, RANSAC for ROTZOOM models, five refinement
+//! The estimation follows libaom at its speed 2 settings: the DISFLOW method
+//! on FAST-9 corners, RANSAC for ROTZOOM models, two parameter refinement
 //! steps and an error advantage threshold of 0.65.
 
 use arrayvec::ArrayVec;
@@ -25,7 +25,7 @@ use crate::header::PRIMARY_REF_NONE;
 use crate::mc::MotionVector;
 use crate::partition::RefType::*;
 use crate::partition::{
-  BlockSize, GlobalMVMode, RefType, ALL_INTER_REFS, INTER_REFS_PER_FRAME,
+  BlockSize, GlobalMVMode, RefType, INTER_REFS_PER_FRAME,
 };
 use crate::predict::PredictionMode;
 use crate::util::*;
@@ -47,11 +47,11 @@ const GM_ALPHA_PREC_DIFF: u32 = WARPEDMODEL_PREC_BITS - GM_ALPHA_PREC_BITS;
 const GM_TRANS_MAX: i32 = 1 << GM_ABS_TRANS_BITS;
 const GM_ALPHA_MAX: i32 = 1 << GM_ABS_ALPHA_BITS;
 
-// libaom: global_motion.h, global_motion_facade.c (speed 0 and 1)
+// libaom: set_good_speed_features_framesize_independent
 const ERRORADV_TR: f64 = 0.65;
 const ERRORADV_EARLY_TR: f64 = 0.70;
 const ERRORADV_PROD_TR: f64 = 20000.0;
-const NUM_REFINEMENT_STEPS: u32 = 5;
+const NUM_REFINEMENT_STEPS: u32 = 2;
 const AV1_PROB_COST_SHIFT: u32 = 9;
 
 // libaom: warped_motion.h
@@ -1411,7 +1411,7 @@ impl<T: Pixel> ErrorContext<'_, T> {
   /// libaom: av1_refine_integerized_param
   fn refine(
     &mut self, fi: &FrameInvariants<T>, rf: RefType, gm: &mut GlobalMotion,
-    ref_frame_error: i64,
+    ref_frame_error: i64, n_refinements: u32,
   ) -> i64 {
     let wmtype = gm.wmtype;
     let n_params = match wmtype {
@@ -1422,14 +1422,20 @@ impl<T: Pixel> ErrorContext<'_, T> {
     };
     force_wmtype(gm, wmtype);
     gm.wmtype = get_wmtype(&gm.mat);
+    if n_refinements == 0 {
+      // The error may stop early once the model cannot be accepted.
+      let threshold =
+        (ref_frame_error as f64 * ERRORADV_TR).round_ties_even() as i64;
+      return self.warp_error(fi, rf, &gm.mat, threshold);
+    }
     let threshold =
       (ref_frame_error as f64 * ERRORADV_EARLY_TR).round_ties_even() as i64;
     let mut best_error = self.warp_error(fi, rf, &gm.mat, threshold);
     if best_error > threshold {
       return i64::MAX;
     }
-    let mut step = 1 << (NUM_REFINEMENT_STEPS - 1);
-    for _ in 0..NUM_REFINEMENT_STEPS {
+    let mut step = 1 << (n_refinements - 1);
+    for _ in 0..n_refinements {
       for p in 0..n_params {
         let mut step_dir = 0;
         let curr = gm.mat[p];
@@ -1512,7 +1518,8 @@ fn global_motion_for_ref<T: Pixel>(
   if ref_frame_error == 0 {
     return best;
   }
-  let warp_error = ctx.refine(fi, rf, &mut gm, ref_frame_error);
+  let warp_error =
+    ctx.refine(fi, rf, &mut gm, ref_frame_error, NUM_REFINEMENT_STEPS);
   if gm.wmtype <= GlobalMVMode::TRANSLATION {
     return best;
   }
@@ -1532,40 +1539,77 @@ fn global_motion_for_ref<T: Pixel>(
   best
 }
 
-/// The references to search, past then future, each nearest first.
+// libaom: get_ref_frame_flags (ref_frame_priority_order)
+const REF_PRIORITY: [RefType; INTER_REFS_PER_FRAME] = [
+  LAST_FRAME,
+  ALTREF_FRAME,
+  BWDREF_FRAME,
+  GOLDEN_FRAME,
+  ALTREF2_FRAME,
+  LAST2_FRAME,
+  LAST3_FRAME,
+];
+
+/// The references to search, past then future, each nearest first, by the
+/// name the mode search gives each frame buffer.
+///
+/// The skip and pruning rules read the name libaom keeps for the buffer,
+/// the first in its priority order: libaom turns the other names of a
+/// buffer off.
 ///
 /// libaom: update_valid_ref_frames_for_gm, do_gm_search_logic,
-/// setup_global_motion_info_params. The candidates are the references the
-/// mode search uses, one per frame buffer.
+/// prune_ref_by_selective_ref_frame, setup_global_motion_info_params
 fn search_refs<T: Pixel>(
   fi: &FrameInvariants<T>, inter_cfg: &InterConfig, boosted: bool,
 ) -> [ArrayVec<RefType, INTER_REFS_PER_FRAME>; 2] {
+  // The default structure uses LAST3 only for probs; deep groups list a
+  // real reference there.
+  let used = |r: RefType| r != LAST3_FRAME || inter_cfg.deep;
+  let allowed = inter_cfg.allowed_ref_frames();
+  let slot = |r: RefType| fi.ref_frames[r.to_index()];
+  let order_hint = |r: RefType| {
+    fi.rec_buffer.frames[slot(r) as usize].as_ref().map(|rec| rec.order_hint)
+  };
+  let before = |r: RefType, anchor: RefType| {
+    matches!(
+      (order_hint(r), order_hint(anchor)),
+      (Some(a), Some(b)) if fi.sequence.get_relative_dist(a, b) < 0
+    )
+  };
   let mut slots = ArrayVec::<u8, INTER_REFS_PER_FRAME>::new();
-  let mut searched = ArrayVec::<RefType, INTER_REFS_PER_FRAME>::new();
-  for &r in inter_cfg.allowed_ref_frames() {
-    if r == LAST3_FRAME {
-      continue;
-    }
-    let slot = fi.ref_frames[r.to_index()];
-    if !slots.contains(&slot) {
-      slots.push(slot);
-      searched.push(r);
-    }
-  }
   let mut dirs: [ArrayVec<(i32, RefType), INTER_REFS_PER_FRAME>; 2] =
     Default::default();
-  for &r in ALL_INTER_REFS.iter().rev() {
-    if !searched.contains(&r)
-      || (boosted && matches!(r, LAST2_FRAME | LAST3_FRAME | ALTREF2_FRAME))
+  for &r in allowed {
+    if !used(r) || slots.contains(&slot(r)) {
+      continue;
+    }
+    slots.push(slot(r));
+    let name = REF_PRIORITY
+      .into_iter()
+      .find(|&p| allowed.contains(&p) && used(p) && slot(p) == slot(r))
+      .unwrap_or(r);
+    // libaom: do_gm_search_logic (GM_REDUCED_REF_SEARCH_SKIP_L2_L3_ARF2)
+    if boosted && matches!(name, LAST2_FRAME | LAST3_FRAME | ALTREF2_FRAME) {
+      continue;
+    }
+    // libaom: is_frame_eligible_for_ref_pruning, selective_ref_frame 3
+    if !boosted
+      && match name {
+        LAST2_FRAME | LAST3_FRAME => before(name, GOLDEN_FRAME),
+        ALTREF2_FRAME | BWDREF_FRAME => before(name, LAST_FRAME),
+        _ => false,
+      }
     {
       continue;
     }
-    let Some(rec) =
-      fi.rec_buffer.frames[fi.ref_frames[r.to_index()] as usize].as_ref()
-    else {
+    let Some(rec) = fi.rec_buffer.frames[slot(r) as usize].as_ref() else {
       continue;
     };
     if rec.width as usize != fi.width || rec.height as usize != fi.height {
+      continue;
+    }
+    // libaom: a reference above the frame in the pyramid is not searched.
+    if rec.pyramid_level > fi.pyramid_level {
       continue;
     }
     let dist = fi.sequence.get_relative_dist(rec.order_hint, fi.order_hint);
@@ -1599,13 +1643,16 @@ pub fn estimate_global_motion<T: Pixel>(
   fi.global_motion = [GlobalMotion::IDENTITY; INTER_REFS_PER_FRAME];
   fi.globalmv_transformation_type =
     [GlobalMVMode::IDENTITY; INTER_REFS_PER_FRAME];
-  if !fi.config.motion_modes || fi.frame_type != crate::api::FrameType::INTER {
+  if !fi.config.motion_modes
+    || fi.frame_type != crate::api::FrameType::INTER
+    || fi.motion_stats.gm_search_disabled
+  {
     return;
   }
   // libaom: frame_is_boosted selects GM_REDUCED_REF_SEARCH_SKIP_L2_L3_ARF2
   // without pruning; other frames search the closest references and stop in
   // a direction at the first reference without a model.
-  let boosted = fi.pyramid_level == 0;
+  let boosted = crate::motion_stats::is_boosted(fi);
   let dirs = search_refs(fi, inter_cfg, boosted);
   if dirs.iter().all(|d| d.is_empty()) {
     return;
@@ -1716,8 +1763,56 @@ mod tests {
       global_motion: Default::default(),
       intra_coded_area: None,
       film_grain: None,
+      pyramid_level: 0,
     }));
     fi
+  }
+
+  // A deep-structure frame at order hint 8 whose references sit in slots
+  // 1..=6 at the given order hints, named by `names` (slot per name, in
+  // LAST..ALTREF order).
+  fn refs_frame(
+    hints: [u32; 6], names: [u8; INTER_REFS_PER_FRAME],
+  ) -> (FrameInvariants<u8>, InterConfig) {
+    let rf = frame(ref_px);
+    let mut fi = invariants(&rf);
+    let base = fi.rec_buffer.frames[0].clone().expect("a reference");
+    for (i, &order_hint) in hints.iter().enumerate() {
+      let mut r = (*base).clone();
+      r.order_hint = order_hint;
+      fi.rec_buffer.frames[i + 1] = Some(Arc::new(r));
+    }
+    fi.ref_frames = names;
+    fi.order_hint = 8;
+    let config = EncoderConfig {
+      width: W,
+      height: H,
+      deep_pyramids: true,
+      ..Default::default()
+    };
+    (fi, InterConfig::new(&config))
+  }
+
+  // libaom: get_ref_frame_flags names a shared buffer by its priority order,
+  // and GM_REDUCED_REF_SEARCH_SKIP_L2_L3_ARF2 skips by that name.
+  #[test]
+  fn boosted_search_skips_by_the_libaom_name() {
+    // LAST 6, LAST2 = GOLDEN 0, LAST3 2, BWDREF 12, ALTREF2 = ALTREF 16.
+    let (fi, cfg) = refs_frame([6, 0, 2, 12, 16, 0], [1, 2, 3, 2, 4, 5, 5]);
+    let dirs = search_refs(&fi, &cfg, true);
+    assert_eq!(dirs[0].as_slice(), &[LAST_FRAME, LAST2_FRAME]);
+    assert_eq!(dirs[1].as_slice(), &[BWDREF_FRAME, ALTREF2_FRAME]);
+  }
+
+  // libaom: prune_ref_by_selective_ref_frame at selective_ref_frame 3 drops
+  // LAST2 and LAST3 before GOLDEN, and ALTREF2 and BWDREF before LAST.
+  #[test]
+  fn other_frames_prune_by_selective_ref_frame() {
+    // LAST = LAST3 = ALTREF 2, LAST2 4, GOLDEN 6, BWDREF 3, ALTREF2 1.
+    let (fi, cfg) = refs_frame([2, 4, 6, 3, 1, 0], [1, 2, 1, 3, 4, 5, 1]);
+    let dirs = search_refs(&fi, &cfg, false);
+    assert_eq!(dirs[0].as_slice(), &[GOLDEN_FRAME, BWDREF_FRAME]);
+    assert!(dirs[1].is_empty());
   }
 
   const EXPECTED_SUBEXP: [u32; 9] = [4, 13, 15, 23, 22, 4, 16, 4, 4];
@@ -1753,6 +1848,14 @@ mod tests {
   const EXPECTED_REFINED: (usize, i64, i64, GlobalMVMode, [i32; 6]) = (
     48,
     2_985_416,
+    410_668,
+    GlobalMVMode::ROTZOOM,
+    [396_288, -178_176, 67_480, 682, -682, 67_480],
+  );
+  // The same model with no parameter refinement, and with the two steps of
+  // speed 2.
+  const EXPECTED_UNREFINED_ERROR: i64 = 411_675;
+  const EXPECTED_SPEED2_REFINED: (i64, GlobalMVMode, [i32; 6]) = (
     410_668,
     GlobalMVMode::ROTZOOM,
     [396_288, -178_176, 67_480, 682, -682, 67_480],
@@ -1857,7 +1960,20 @@ mod tests {
     };
     let set = seg.map.iter().filter(|&&v| v != 0).count();
     let ref_error = ctx.segmented_frame_error(&rf.planes[0]);
-    let warp_error = ctx.refine(&fi, LAST_FRAME, &mut gm, ref_error);
+    let mut unrefined = gm;
+    let error = ctx.refine(&fi, LAST_FRAME, &mut unrefined, ref_error, 0);
+    assert_eq!(error, EXPECTED_UNREFINED_ERROR);
+    assert_eq!((unrefined.wmtype, unrefined.mat), EXPECTED_CONVERTED);
+    let mut speed2 = gm;
+    let error = ctx.refine(
+      &fi,
+      LAST_FRAME,
+      &mut speed2,
+      ref_error,
+      NUM_REFINEMENT_STEPS,
+    );
+    assert_eq!((error, speed2.wmtype, speed2.mat), EXPECTED_SPEED2_REFINED);
+    let warp_error = ctx.refine(&fi, LAST_FRAME, &mut gm, ref_error, 5);
     assert_eq!(
       (set, ref_error, warp_error, gm.wmtype, gm.mat),
       EXPECTED_REFINED

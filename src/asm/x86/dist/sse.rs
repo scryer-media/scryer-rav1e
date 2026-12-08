@@ -222,3 +222,47 @@ cpu_function_lookup_table!(
   default: [None; DIST_FNS_LENGTH],
   [SSE2]
 );
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+mod x86_abi {
+  use super::*;
+  use crate::asm::x86::abi::{check, levels};
+
+  #[test]
+  fn weighted_sse_x86_abi() {
+    const STRIDE: usize = 128;
+    // The wide kernels load rows and scales with aligned vector loads.
+    let src = Aligned::new([0x02b1u16; STRIDE * STRIDE]);
+    let dst = Aligned::new([0x03c7u16; STRIDE * STRIDE]);
+    let scales = Aligned::new([256u32; 32 * 32]);
+    let (s, d, sc) = (
+      src.data.as_ptr() as usize,
+      dst.data.as_ptr() as usize,
+      scales.data.as_ptr() as usize,
+    );
+    let sc_stride = 32 * std::mem::size_of::<u32>();
+    for level in levels() {
+      let l = level.as_index();
+      for i in 0..DIST_FNS_LENGTH {
+        // SAFETY: Each entry is a weighted SSE kernel for the block size at
+        // this index; the buffers cover the largest block and its scales.
+        unsafe {
+          if let Some(f) = SSE_FNS[l][i] {
+            check(
+              f as *const (),
+              [s, STRIDE, d, STRIDE, sc, sc_stride, 0, 0, 0, 0],
+              &format!("weighted SSE {level:?} entry {i}"),
+            );
+          }
+          if let Some(f) = SSE_HBD_FNS[l][i] {
+            check(
+              f as *const (),
+              [s, 2 * STRIDE, d, 2 * STRIDE, sc, sc_stride, 0, 0, 0, 0],
+              &format!("weighted SSE HBD {level:?} entry {i}"),
+            );
+          }
+        }
+      }
+    }
+  }
+}

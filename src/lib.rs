@@ -108,6 +108,7 @@ mod lrf;
 mod lrf_search;
 mod mc;
 mod me;
+mod motion_stats;
 mod obmc;
 mod rate;
 mod recon_intra;

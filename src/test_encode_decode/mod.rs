@@ -32,6 +32,9 @@ mod aom;
 mod cdef;
 #[cfg(feature = "decode_test_dav1d")]
 mod dav1d;
+mod psy;
+#[cfg(test)]
+mod temporal_filter;
 #[cfg(test)]
 mod motion_mode;
 #[cfg(test)]
@@ -1341,4 +1344,284 @@ fn film_grain_table_chroma(decoder: &str) {
       random_seed: 7391,
     }]),
   );
+}
+
+mod deep_pyramids {
+  use super::*;
+  use crate::data::FrameType;
+  use crate::frame::{FrameParameters, FrameTypeOverride};
+
+  /// A clip with steady horizontal motion over a smooth random texture, with
+  ///  new content, coded as a keyframe, from each frame in `cuts` on. Steady motion lets the
+  ///  encoder pick long groups, so every pyramid depth is exercised.
+  fn fill_moving_frame<T: Pixel>(
+    frame: &mut Frame<T>, frameno: usize, cuts: &[usize], bit_depth: usize,
+  ) {
+    let scene = cuts.iter().filter(|&&c| c <= frameno).count() as u64;
+    let mut ra = ChaChaRng::seed_from_u64(scene);
+    let texture: Vec<u8> = (0..64 * 64).map(|_| ra.random()).collect();
+    let sample = |x: usize, y: usize| {
+      // A 2x2 box filter keeps the texture predictable at subpixel steps.
+      let t = |x: usize, y: usize| texture[(y % 64) * 64 + x % 64] as u32;
+      ((t(x, y) + t(x + 1, y) + t(x, y + 1) + t(x + 1, y + 1)) / 4) as u16
+    };
+    for (pli, plane) in frame.planes.iter_mut().enumerate() {
+      let stride = plane.cfg.stride;
+      let shift = frameno * 2 >> plane.cfg.xdec;
+      for (y, row) in plane.data.chunks_mut(stride).enumerate() {
+        for (x, pixel) in row.iter_mut().enumerate() {
+          let v = sample(x + shift + 17 * pli, y);
+          *pixel = T::cast_from(v << (bit_depth - 8));
+        }
+      }
+    }
+  }
+
+  fn encode_decode_deep<T: Pixel>(
+    decoder: &str, limit: usize, cuts: &[usize], bit_depth: usize,
+    chroma_sampling: ChromaSampling, bitrate: i32, error_resilient: bool,
+    tile_cols_log2: usize, tile_rows_log2: usize,
+  ) {
+    encode_decode_deep_filtered::<T>(
+      decoder,
+      limit,
+      cuts,
+      bit_depth,
+      chroma_sampling,
+      bitrate,
+      error_resilient,
+      tile_cols_log2,
+      tile_rows_log2,
+      false,
+    );
+  }
+
+  fn encode_decode_deep_filtered<T: Pixel>(
+    decoder: &str, limit: usize, cuts: &[usize], bit_depth: usize,
+    chroma_sampling: ChromaSampling, bitrate: i32, error_resilient: bool,
+    tile_cols_log2: usize, tile_rows_log2: usize, temporal_filter: bool,
+  ) {
+    let (w, h) = (64, 80);
+    let mut enc = EncoderConfig::with_speed_preset(10);
+    enc.quantizer = 100;
+    enc.min_key_frame_interval = 0;
+    enc.max_key_frame_interval = 240;
+    enc.deep_pyramids = true;
+    enc.temporal_filter = temporal_filter;
+    enc.error_resilient = error_resilient;
+    enc.width = w;
+    enc.height = h;
+    enc.bit_depth = bit_depth;
+    enc.chroma_sampling = chroma_sampling;
+    enc.bitrate = bitrate;
+    enc.tile_cols = 1 << tile_cols_log2;
+    enc.tile_rows = 1 << tile_rows_log2;
+    let cfg = Config::new().with_encoder_config(enc).with_threads(2);
+    let mut ctx: Context<T> = cfg.new_context().unwrap();
+
+    for frameno in 0..limit {
+      let mut input = ctx.new_frame();
+      fill_moving_frame(&mut input, frameno, cuts, bit_depth);
+      // Cuts are forced, so they are keyframes whatever scene detection
+      //  makes of the synthetic content.
+      let frame_type_override = if cuts.contains(&frameno) {
+        FrameTypeOverride::Key
+      } else {
+        FrameTypeOverride::No
+      };
+      let params = FrameParameters {
+        frame_type_override,
+        opaque: None,
+        t35_metadata: Box::new([]),
+      };
+      ctx.send_frame((input, params)).unwrap();
+    }
+    ctx.flush();
+
+    let mut dec = get_decoder::<T>(decoder, w, h);
+    let mut rec_fifo = VecDeque::new();
+    let mut shown = Vec::new();
+    let mut keyframes = Vec::new();
+    loop {
+      match ctx.receive_packet() {
+        Ok(pkt) => {
+          if pkt.frame_type == FrameType::KEY {
+            keyframes.push(pkt.input_frameno as usize);
+          }
+          if let Some(rec) = pkt.rec {
+            shown.push(pkt.input_frameno as usize);
+            rec_fifo.push_back((*rec).clone());
+          }
+          if let DecodeResult::Corrupted(n) = dec.decode_packet(
+            &pkt.data,
+            &mut rec_fifo,
+            w,
+            h,
+            chroma_sampling,
+            bit_depth,
+            true,
+          ) {
+            panic!(
+              "{n} corrupted frames at input frame {}",
+              pkt.input_frameno
+            );
+          }
+        }
+        Err(EncoderStatus::Encoded) => {}
+        Err(EncoderStatus::LimitReached) => break,
+        Err(e) => panic!("unexpected encoder status {e:?}"),
+      }
+    }
+    assert_eq!(shown, (0..limit).collect::<Vec<_>>());
+    assert!(rec_fifo.is_empty(), "every shown frame was decoded");
+    let mut expected_keyframes = vec![0];
+    expected_keyframes.extend(cuts.iter().filter(|&&c| c < limit));
+    assert_eq!(keyframes, expected_keyframes);
+  }
+
+  #[cfg_attr(feature = "decode_test", interpolate_test(aom, "aom"))]
+  #[cfg_attr(feature = "decode_test_dav1d", interpolate_test(dav1d, "dav1d"))]
+  fn clip_lengths(decoder: &str) {
+    for limit in [1, 2, 3, 5, 17, 33, 100] {
+      encode_decode_deep::<u8>(
+        decoder,
+        limit,
+        &[],
+        8,
+        ChromaSampling::Cs420,
+        0,
+        false,
+        0,
+        0,
+      );
+    }
+  }
+
+  #[cfg_attr(feature = "decode_test", interpolate_test(aom, "aom"))]
+  #[cfg_attr(feature = "decode_test_dav1d", interpolate_test(dav1d, "dav1d"))]
+  fn scene_cuts(decoder: &str) {
+    // A cut at every position of the first group, and two close cuts.
+    for cut in 1..=33 {
+      encode_decode_deep::<u8>(
+        decoder,
+        40,
+        &[cut],
+        8,
+        ChromaSampling::Cs420,
+        0,
+        false,
+        0,
+        0,
+      );
+    }
+    encode_decode_deep::<u8>(
+      decoder,
+      60,
+      &[20, 23, 40],
+      8,
+      ChromaSampling::Cs420,
+      0,
+      false,
+      0,
+      0,
+    );
+  }
+
+  #[cfg_attr(feature = "decode_test", interpolate_test(aom, "aom"))]
+  #[cfg_attr(feature = "decode_test_dav1d", interpolate_test(dav1d, "dav1d"))]
+  fn temporal_filter(decoder: &str) {
+    for (limit, cuts) in [(2, &[][..]), (40, &[]), (70, &[20, 45])] {
+      encode_decode_deep_filtered::<u8>(
+        decoder,
+        limit,
+        cuts,
+        8,
+        ChromaSampling::Cs420,
+        0,
+        false,
+        0,
+        0,
+        true,
+      );
+    }
+    encode_decode_deep_filtered::<u16>(
+      decoder,
+      40,
+      &[],
+      10,
+      ChromaSampling::Cs420,
+      0,
+      false,
+      1,
+      0,
+      true,
+    );
+  }
+
+  #[cfg_attr(feature = "decode_test", interpolate_test(aom, "aom"))]
+  #[cfg_attr(feature = "decode_test_dav1d", interpolate_test(dav1d, "dav1d"))]
+  fn bitrate(decoder: &str) {
+    encode_decode_deep::<u8>(
+      decoder,
+      70,
+      &[45],
+      8,
+      ChromaSampling::Cs420,
+      200,
+      false,
+      0,
+      0,
+    );
+  }
+
+  #[cfg_attr(feature = "decode_test", interpolate_test(aom, "aom"))]
+  #[cfg_attr(feature = "decode_test_dav1d", interpolate_test(dav1d, "dav1d"))]
+  fn error_resilient_and_tiles(decoder: &str) {
+    encode_decode_deep::<u8>(
+      decoder,
+      40,
+      &[],
+      8,
+      ChromaSampling::Cs420,
+      0,
+      true,
+      0,
+      0,
+    );
+    encode_decode_deep::<u8>(
+      decoder,
+      40,
+      &[],
+      8,
+      ChromaSampling::Cs420,
+      0,
+      false,
+      1,
+      1,
+    );
+  }
+
+  #[cfg_attr(feature = "decode_test", interpolate_test(aom, "aom"))]
+  #[cfg_attr(feature = "decode_test_dav1d", interpolate_test(dav1d, "dav1d"))]
+  fn chroma_444(decoder: &str) {
+    encode_decode_deep::<u8>(
+      decoder,
+      40,
+      &[35],
+      8,
+      ChromaSampling::Cs444,
+      0,
+      false,
+      0,
+      0,
+    );
+  }
+
+  #[cfg_attr(feature = "decode_test", interpolate_test(aom, "aom"))]
+  #[cfg_attr(feature = "decode_test_dav1d", interpolate_test(dav1d, "dav1d"))]
+  fn high_bit_depth(decoder: &str) {
+    for cs in [ChromaSampling::Cs420, ChromaSampling::Cs444] {
+      encode_decode_deep::<u16>(decoder, 40, &[35], 10, cs, 0, false, 0, 0);
+    }
+  }
 }

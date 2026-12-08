@@ -107,6 +107,15 @@ pub enum FilterMode {
 
 pub const SUBPEL_FILTER_SIZE: usize = 8;
 
+/// The 4-tap regular kernel, in eight taps, for a 1/16 sample phase.
+///
+/// libaom: av1_get_filter (USE_4_TAPS), av1_sub_pel_filters_4
+pub(crate) const fn regular_4tap_kernel(
+  frac: usize,
+) -> [i32; SUBPEL_FILTER_SIZE] {
+  SUBPEL_FILTERS[4][frac]
+}
+
 const SUBPEL_FILTERS: [[[i32; SUBPEL_FILTER_SIZE]; 16]; 6] = [
   [
     [0, 0, 0, 128, 0, 0, 0, 0],

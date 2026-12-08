@@ -473,6 +473,9 @@ impl<T: Pixel> Search<'_, T> {
   }
 }
 
+// SAH: tf_controls sets pred_error_32x32_th to 8 * 32 * 32 for every frame type at preset 2.
+const PRED_ERROR_32X32_TH: u64 = 8 * 32 * 32;
+
 pub(super) fn predict<T: Pixel>(
   centre: &Source<T>, reference: &Source<T>, x: usize, y: usize,
   distance: usize, chroma: bool,
@@ -516,6 +519,11 @@ pub(super) fn predict<T: Pixel>(
     let (qx, qy) = (q % 2 * 32, q / 2 * 32);
     out.mv32[q] = quad.mv;
     out.error32[q] = quad.error;
+    // SAH: produce_temporally_filtered_pic keeps a 32x32 whole below tf_ctrls.pred_error_32x32_th.
+    if quad.error < PRED_ERROR_32X32_TH {
+      search.emit(&mut out, qx, qy, 32, quad.mv, false);
+      continue;
+    }
     let mut sub16 = [Match::EMPTY; 4];
     let mut sub8 = [[Match::EMPTY; 4]; 4];
     let mut split16 = [false; 4];
@@ -653,6 +661,32 @@ mod tests {
     assert_eq!(pred.error32, [679, 679, 681, 682]);
     assert_eq!(pred.mv32, [MotionVector { col: -16, row: -8 }; 4]);
     assert_eq!(checksum(&pred.planes[0]), 14_873_990_296_013_878_681);
+  }
+
+  #[test]
+  fn temporal_filter_motion_keeps_small_error_32x32_whole() {
+    // SAH: produce_temporally_filtered_pic skips the 16x16 and 8x8 searches of a 32x32 whose
+    // error is below pred_error_32x32_th, so it is never split even where zero-error children
+    // would satisfy derive_tf_32x32_block_split_flag.
+    let source = motion_fixture::<u8>(false, ChromaSampling::Cs400, 8);
+    let moving = motion_fixture::<u8>(true, ChromaSampling::Cs400, 8);
+    let mut mixed = Frame::<u8>::new(128, 128, ChromaSampling::Cs400);
+    let dst = &mut mixed.planes[0];
+    let stride = dst.cfg.stride;
+    for (y, row) in
+      dst.data_origin_mut().chunks_mut(stride).take(128).enumerate()
+    {
+      for (x, sample) in row[..128].iter_mut().enumerate() {
+        let from = if x < 32 && y < 32 { &source } else { &moving };
+        *sample = from.native[0].p(x, y);
+      }
+    }
+    let mixed = Source::new(&mixed, 128, 128, 8, CpuFeatureLevel::default());
+    let pred = predict(&source, &mixed, 0, 0, 1, false);
+    assert_eq!(pred.error32[0], 0);
+    assert!(pred.error32[1..].iter().all(|&e| e >= PRED_ERROR_32X32_TH));
+    assert_eq!(pred.split32, [false, true, true, true]);
+    assert_eq!(pred.mv32[0], MotionVector::default());
   }
 
   #[test]

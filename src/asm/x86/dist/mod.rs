@@ -968,3 +968,60 @@ mod test {
     "avx2"
   );
 }
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+mod x86_abi {
+  use super::*;
+  use crate::asm::x86::abi::{check, levels};
+
+  const STRIDE: usize = 128;
+
+  /// Buffers covering the largest block. Both byte lanes of each u16 are
+  /// valid 8-bit samples when a low-depth kernel reads them.
+  fn planes() -> (Vec<u16>, Vec<u16>) {
+    (vec![0x02b1u16; STRIDE * STRIDE], vec![0x03c7u16; STRIDE * STRIDE])
+  }
+
+  #[test]
+  fn sad_satd_x86_abi() {
+    let (src, dst) = planes();
+    let (s, d) = (src.as_ptr() as usize, dst.as_ptr() as usize);
+    for level in levels() {
+      let l = level.as_index();
+      for i in 0..DIST_FNS_LENGTH {
+        // SAFETY: Each entry is a SAD or SATD kernel for the block size at
+        // this index; the buffers cover the largest block at both depths.
+        unsafe {
+          if let Some(f) = SAD_FNS[l][i] {
+            check(
+              f as *const (),
+              [s, STRIDE, d, STRIDE, 0, 0, 0, 0, 0, 0],
+              &format!("SAD {level:?} entry {i}"),
+            );
+          }
+          if let Some(f) = SATD_FNS[l][i] {
+            check(
+              f as *const (),
+              [s, STRIDE, d, STRIDE, 0, 0, 0, 0, 0, 0],
+              &format!("SATD {level:?} entry {i}"),
+            );
+          }
+          if let Some(f) = SAD_HBD_FNS[l][i] {
+            check(
+              f as *const (),
+              [s, 2 * STRIDE, d, 2 * STRIDE, 0, 0, 0, 0, 0, 0],
+              &format!("SAD HBD {level:?} entry {i}"),
+            );
+          }
+          if let Some(f) = SATD_HBD_FNS[l][i] {
+            check(
+              f as *const (),
+              [s, 2 * STRIDE, d, 2 * STRIDE, 4095, 0, 0, 0, 0, 0],
+              &format!("SATD HBD {level:?} entry {i}"),
+            );
+          }
+        }
+      }
+    }
+  }
+}

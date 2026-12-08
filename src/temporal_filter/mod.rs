@@ -19,11 +19,32 @@ pub(crate) struct FilterState {
   key_difference: u32,
 }
 
-// SAH: ref_pics_modulation, derive_tf_window_params and svt_aom_tf_max_ref_per_struct.
+/// The hierarchy a filtered picture sits in.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Layers {
+  /// The deepest hierarchy of the sequence, which bounds every window.
+  pub(crate) sequence: u64,
+  /// The hierarchy of the picture's group; for a key frame, of the group
+  ///  coded after it.
+  pub(crate) group: u64,
+  /// The pictures of the group shown before this one.
+  pub(crate) past: u64,
+}
+
+// SAH: svt_aom_tf_max_ref_per_struct.
+fn max_l1_refs(levels: u64) -> u64 {
+  if levels < 5 {
+    1
+  } else {
+    2
+  }
+}
+
+// SAH: tf_controls, ref_pics_modulation, derive_tf_window_params and svt_aom_tf_max_ref_per_struct.
 fn window(
-  key: bool, level: u64, depth: u64, noise: i32, key_diff: u32,
+  key: bool, level: u64, layers: Layers, noise: i32, key_diff: u32,
 ) -> (u64, u64) {
-  let group = 1 << depth;
+  let (sequence, group) = (1 << layers.sequence, 1 << layers.group);
   if key {
     let extra = if noise < 26572 {
       6
@@ -34,18 +55,25 @@ fn window(
     } else {
       0
     };
-    return (0, group.min(24 + extra));
+    return (0, (24 + extra).min(sequence).min(group));
   }
   let ratio =
     key_diff.wrapping_mul(100).checked_div(noise as u32).unwrap_or(0);
   let count = if level == 0 {
-    group.min(7).min(if ratio < 100 { 6 } else { 7 })
-  } else {
-    (group / 2).min(if depth < 5 { 1 } else { 2 }).min(if ratio < 25 {
-      1
+    // modulate_pics 2 on one past and one future picture.
+    let offset = if ratio < 50 {
+      3
+    } else if ratio < 100 {
+      5
     } else {
-      2
-    })
+      6
+    };
+    (1 + offset).min(sequence.min(7))
+  } else {
+    // modulate_pics 1 on one past and one future picture.
+    (1 + u64::from(ratio >= 25))
+      .min((sequence / 2).min(max_l1_refs(layers.sequence)))
+      .min(max_l1_refs(layers.group))
   };
   (count, count)
 }
@@ -70,13 +98,12 @@ fn source_range(
 
 fn window_sources<'a, T: Pixel>(
   fi: &FrameInvariants<T>, queue: &'a BTreeMap<u64, Option<Arc<Frame<T>>>>,
-  keys: &BTreeSet<u64>, forced: &BTreeSet<u64>, known_end: u64, depth: u64,
-  (past, future): (u64, u64),
+  keys: &BTreeSet<u64>, forced: &BTreeSet<u64>, known_end: u64,
+  layers: Layers, (past, future): (u64, u64),
 ) -> impl Iterator<Item = (u64, &'a Frame<T>)> {
   let input = fi.input_frameno;
   // SAH: avail_past_pictures only counts earlier pictures in this mini-GOP.
-  // Base and L1 pictures end the group and its first half, respectively.
-  let past = past.min((1 << (depth - fi.pyramid_level)) - 1);
+  let past = past.min(layers.past);
   let range = source_range(input, past, future, keys, forced, known_end);
   queue.range(range).filter_map(move |(&id, frame)| {
     (id != input).then_some((id, frame.as_deref()?))
@@ -176,16 +203,18 @@ impl FilterState {
   pub(crate) fn prepare<T: Pixel>(
     &mut self, data: &mut FrameData<T>,
     queue: &BTreeMap<u64, Option<Arc<Frame<T>>>>, keys: &BTreeSet<u64>,
-    forced: &BTreeSet<u64>, known_end: u64, depth: u64,
+    forced: &BTreeSet<u64>, known_end: u64, layers: Layers,
   ) {
     let fi = &data.fi;
     let key = fi.frame_type == FrameType::KEY;
     // SAH: derive_tf_params and copy_tf_params use random-access key, base and internal alt-ref frames.
-    if depth == 0
+    // The top layer of a group is never filtered.
+    if layers.sequence == 0
       || fi.sequence.still_picture
       || (fi.config.quantizer == 0 && fi.config.bitrate == 0)
       || fi.is_show_existing_frame()
-      || (!key && (fi.pyramid_level > 1 || fi.pyramid_level >= depth))
+      || fi.pyramid_level >= layers.group
+      || (!key && fi.pyramid_level > 1)
     {
       return;
     }
@@ -196,10 +225,10 @@ impl FilterState {
       self.key_difference = u32::MAX;
     }
     let limits =
-      window(key, fi.pyramid_level, depth, noise[0], self.key_difference);
+      window(key, fi.pyramid_level, layers, noise[0], self.key_difference);
     let hist = Histogram::new(centre, w, h, bd);
     let mut candidates: Vec<_> =
-      window_sources(fi, queue, keys, forced, known_end, depth, limits)
+      window_sources(fi, queue, keys, forced, known_end, layers, limits)
         .map(|(id, frame)| {
           let other = Histogram::new(frame, w, h, bd);
           let diff = hist.difference(&other);
@@ -258,14 +287,13 @@ impl FilterState {
       }
       return;
     }
-    let variance = weights::average_variance(centre, w, h, bd);
     let filtered = filter::filter_frame(
       fi,
       centre,
       &neighbours,
       noise,
       self.key_difference,
-      variance,
+      layers.group,
     );
     if key {
       self.key_difference =
@@ -287,14 +315,34 @@ mod tests {
   fn temporal_filter_windows_follow_pyramid_and_cuts() {
     let keys = BTreeSet::from([0, 12]);
     let forced = BTreeSet::from([28]);
-    assert_eq!(window(true, 0, 2, 0, 0), (0, 4));
-    assert_eq!(window(false, 0, 2, 0, 0), (4, 4));
-    assert_eq!(window(false, 1, 2, 0, 0), (1, 1));
+    let four = Layers { sequence: 2, group: 2, past: 3 };
+    assert_eq!(window(true, 0, four, 0, 0), (0, 4));
+    assert_eq!(window(false, 0, four, 0, 0), (4, 4));
+    assert_eq!(window(false, 1, four, 0, 0), (1, 1));
     assert_eq!(source_range(0, 0, 4, &keys, &forced, 30), 0..5);
     assert_eq!(source_range(10, 4, 4, &keys, &forced, 30), 6..12);
     assert_eq!(source_range(12, 4, 4, &keys, &forced, 30), 12..17);
     assert_eq!(source_range(26, 4, 4, &keys, &forced, 30), 22..28);
     assert_eq!(source_range(29, 4, 4, &keys, &forced, 30), 28..30);
+  }
+
+  #[test]
+  fn temporal_filter_six_layer_windows() {
+    let layers = |group, past| Layers { sequence: 5, group, past };
+    // Key frames take up to 30 future pictures, bounded by the next group.
+    assert_eq!(window(true, 0, layers(5, 0), 0, 0), (0, 30));
+    assert_eq!(window(true, 0, layers(4, 0), 0, 0), (0, 16));
+    assert_eq!(window(true, 0, layers(5, 0), 80000, 0), (0, 24));
+    // Base pictures: modulate_pics 2 on the filtered key frame's error.
+    for (diff, count) in [(0, 4), (49, 4), (50, 6), (99, 6), (100, 7)] {
+      assert_eq!(window(false, 0, layers(5, 31), 100, diff), (count, count));
+      assert_eq!(window(false, 0, layers(2, 3), 100, diff), (count, count));
+    }
+    // L1 pictures take two pictures only in six-layer groups.
+    for (diff, count) in [(24, 1), (25, 2)] {
+      assert_eq!(window(false, 1, layers(5, 15), 100, diff), (count, count));
+      assert_eq!(window(false, 1, layers(4, 7), 100, diff), (1, 1));
+    }
   }
 
   #[test]
@@ -330,11 +378,23 @@ mod tests {
         fi.intra_only = false;
         fi.pyramid_level = u64::from(t % 4 != 0);
       }
-      let limits = window(keys.contains(&t), fi.pyramid_level, 2, 0, 0);
-      let actual: Vec<_> =
-        window_sources(&fi, &queue, &keys, &BTreeSet::new(), 15, 2, limits)
-          .map(|(id, _)| id)
-          .collect();
+      let layers = Layers {
+        sequence: 2,
+        group: 2,
+        past: (1 << (2 - fi.pyramid_level)) - 1,
+      };
+      let limits = window(keys.contains(&t), fi.pyramid_level, layers, 0, 0);
+      let actual: Vec<_> = window_sources(
+        &fi,
+        &queue,
+        &keys,
+        &BTreeSet::new(),
+        15,
+        layers,
+        limits,
+      )
+      .map(|(id, _)| id)
+      .collect();
       assert_eq!(actual, refs, "input {t}");
     }
   }
@@ -385,7 +445,7 @@ mod tests {
         &BTreeSet::from([0, 4]),
         &BTreeSet::new(),
         11,
-        2,
+        Layers { sequence: 2, group: 2, past: 1 },
       );
       assert!(data.fs.unfiltered_input.is_some());
       data.fs.input

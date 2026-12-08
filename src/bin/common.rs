@@ -125,6 +125,10 @@ pub struct CliOptions {
   /// Search Wiener and self-guided loop restoration with the given shape
   #[clap(long, value_parser, help_heading = "ENCODE SETTINGS")]
   pub restoration_search: Option<RestorationSearch>,
+  /// Use the reconstruction-based temporal dependency model for frame
+  /// quantizers and block lambdas
+  #[clap(long, help_heading = "ENCODE SETTINGS")]
+  pub tpl_recon: bool,
   /// Search vertical and horizontal interpolation filters per inter block
   #[clap(long, help_heading = "ENCODE SETTINGS")]
   pub switchable_filters: bool,
@@ -202,6 +206,11 @@ pub struct CliOptions {
   /// Has a significant speed-to-quality trade-off
   #[clap(long, help_heading = "ENCODE SETTINGS")]
   pub low_latency: bool,
+  /// Deep hierarchical frame groups: adaptive mini-GOPs of up to 32 frames.
+  /// Improves compression at the cost of more memory and latency.
+  /// Ignored with --low-latency
+  #[clap(long, help_heading = "ENCODE SETTINGS")]
+  pub deep_pyramids: bool,
   /// Enable temporal motion-vector projection and block skip mode.
   #[clap(long, help_heading = "ENCODE SETTINGS")]
   pub temporal_mv: bool,
@@ -526,6 +535,7 @@ pub fn parse_cli() -> Result<ParsedCliOptions, CliError> {
   if matches.restoration_search.is_some() {
     enc.restoration_search = matches.restoration_search;
   }
+  enc.tpl_recon |= matches.tpl_recon;
   enc.switchable_filters |= matches.switchable_filters;
   enc.motion_modes |= matches.motion_modes;
   enc.ext_partitions |= matches.ext_partitions;
@@ -789,6 +799,7 @@ fn parse_config(matches: &CliOptions) -> Result<EncoderConfig, CliError> {
   }
 
   cfg.low_latency = matches.low_latency;
+  cfg.deep_pyramids = matches.deep_pyramids;
   cfg.temporal_mv = matches.temporal_mv;
   cfg.eighth_pel = matches.eighth_pel;
   // Disables scene_detection

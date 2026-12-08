@@ -9,7 +9,12 @@
 #![deny(missing_docs)]
 
 use crate::activity::ActivityMask;
+use crate::api::deep::{self, DeepState};
 use crate::api::lookahead::*;
+use crate::api::tpl::{
+  crf_qindex_calc, r0_flags, CrfRefs, TplCoded, TplFrame, TplParams, TplRef,
+  TplState,
+};
 use crate::api::{
   EncoderConfig, EncoderStatus, FrameType, Opaque, Packet, T35,
 };
@@ -23,9 +28,11 @@ use crate::rate::{
   RCState, FRAME_NSUBTYPES, FRAME_SUBTYPE_I, FRAME_SUBTYPE_P,
   FRAME_SUBTYPE_SEF,
 };
+use crate::rdo::DistortionScale;
 use crate::stats::EncoderStats;
 use crate::tiling::Area;
 use crate::util::Pixel;
+use crate::variance_boost::TplSbModel;
 use arrayvec::ArrayVec;
 use av1_grain::GrainTableSegment;
 use av_scenechange::SceneChangeDetector;
@@ -43,6 +50,11 @@ use std::sync::Arc;
 pub struct InterConfig {
   /// Whether frame re-ordering is enabled.
   reorder: bool,
+  /// Whether deep hierarchical groups are used.
+  /// The group structure is then planned per group (see `api::deep`), and
+  ///  the formula-based methods below that describe the fixed 4-frame group
+  ///  do not apply.
+  pub(crate) deep: bool,
   /// Whether P-frames can use multiple references.
   pub(crate) multiref: bool,
   /// The depth of the re-ordering pyramid.
@@ -82,8 +94,23 @@ impl InterConfig {
     let group_output_len = group_input_len + pyramid_depth;
     let switch_frame_interval = enc_config.switch_frame_interval;
     assert!(switch_frame_interval % group_input_len == 0);
+    let deep = reorder && enc_config.deep_pyramids;
+    if deep {
+      // Switch frames require low latency mode.
+      assert!(switch_frame_interval == 0);
+      return InterConfig {
+        reorder,
+        deep,
+        multiref: true,
+        pyramid_depth: crate::api::deep::MAX_PYRAMID_DEPTH,
+        group_input_len: crate::api::deep::MAX_GROUP_LEN,
+        group_output_len: 0,
+        switch_frame_interval,
+      };
+    }
     InterConfig {
       reorder,
+      deep,
       multiref: reorder || enc_config.speed_settings.multiref,
       pyramid_depth,
       group_input_len,
@@ -185,12 +212,29 @@ impl InterConfig {
     }
   }
 
+  /// The maximum number of input frames between the input of a frame and its
+  ///  output.
+  /// With deep pyramids this is the longest group length.
   const fn max_reordering_latency(&self) -> u64 {
     self.group_input_len
   }
 
+  /// The number of frames after a frame that must be available before its
+  ///  frame properties can be computed.
   pub(crate) const fn keyframe_lookahead_distance(&self) -> u64 {
     self.max_reordering_latency() + 1
+  }
+
+  /// The lookahead distance given to the scene change detector.
+  /// Deep pyramids keep the scene detection lookahead of the default
+  ///  structure, so cut decisions do not depend on the group structure; the
+  ///  group planner waits for the decisions covering a whole group instead.
+  pub(crate) const fn scenecut_lookahead_distance(&self) -> u64 {
+    if self.deep {
+      crate::api::deep::SCENECUT_LOOKAHEAD_DISTANCE
+    } else {
+      self.keyframe_lookahead_distance()
+    }
   }
 
   pub(crate) const fn allowed_ref_frames(&self) -> &[RefType] {
@@ -312,6 +356,12 @@ pub(crate) struct ContextInner<T: Pixel> {
   opaque_q: BTreeMap<u64, Opaque>,
   /// Optional T35 metadata per frame
   t35_q: BTreeMap<u64, Box<[T35]>>,
+  /// The group planner, when deep groups are used.
+  pub(super) deep: Option<DeepState>,
+  /// Reconstruction-based temporal dependency model state
+  tpl: TplState<T>,
+  /// Statistics of coded frames that prune the search of later ones.
+  motion_stats: crate::motion_stats::MotionStats,
 }
 
 impl<T: Pixel> ContextInner<T> {
@@ -326,7 +376,7 @@ impl<T: Pixel> ContextInner<T> {
 
     let seq = Arc::new(Sequence::new(enc));
     let inter_cfg = InterConfig::new(enc);
-    let lookahead_distance = inter_cfg.keyframe_lookahead_distance() as usize;
+    let lookahead_distance = inter_cfg.scenecut_lookahead_distance() as usize;
     let mut keyframe_detector = SceneChangeDetector::new(
       (enc.width, enc.height),
       enc.bit_depth,
@@ -388,6 +438,7 @@ impl<T: Pixel> ContextInner<T> {
         enc.min_quantizer,
         enc.max_key_frame_interval as i32,
         enc.reservoir_frame_delay,
+        inter_cfg.deep,
       ),
       maybe_prev_log_base_q: None,
       temporal_filter: Default::default(),
@@ -395,6 +446,13 @@ impl<T: Pixel> ContextInner<T> {
       next_lookahead_output_frameno: 0,
       opaque_q: BTreeMap::new(),
       t35_q: BTreeMap::new(),
+      // SAH: enable_dg is off with a bitrate target and from 4K up.
+      deep: inter_cfg.deep.then(|| {
+        let dg = enc.bitrate == 0 && enc.width * enc.height < 0x53_5200;
+        DeepState::new(dg, enc.width, enc.height)
+      }),
+      tpl: TplState::default(),
+      motion_stats: Default::default(),
     }
   }
 
@@ -461,7 +519,10 @@ impl<T: Pixel> ContextInner<T> {
       self.t35_q.insert(input_frameno, params.t35_metadata);
     }
 
-    if !self.needs_more_frame_q_lookahead(self.next_lookahead_frame) {
+    if !self.needs_more_frame_q_lookahead_by(
+      self.next_lookahead_frame,
+      self.inter_cfg.scenecut_lookahead_distance(),
+    ) {
       let lookahead_frames = self
         .frame_q
         .range(self.next_lookahead_frame - 1..)
@@ -506,24 +567,67 @@ impl<T: Pixel> ContextInner<T> {
   /// Indicates whether more frames need to be read into the frame queue
   /// in order for frame queue lookahead to be full.
   fn needs_more_frame_q_lookahead(&self, input_frameno: u64) -> bool {
+    self.needs_more_frame_q_lookahead_by(
+      input_frameno,
+      self.inter_cfg.keyframe_lookahead_distance(),
+    )
+  }
+
+  /// Indicates whether more frames need to be read into the frame queue
+  /// for `distance` frames after `input_frameno` to be available.
+  fn needs_more_frame_q_lookahead_by(
+    &self, input_frameno: u64, distance: u64,
+  ) -> bool {
     let lookahead_end = self.frame_q.keys().last().cloned().unwrap_or(0);
-    let frames_needed =
-      input_frameno + self.inter_cfg.keyframe_lookahead_distance() + 1;
+    let frames_needed = input_frameno + distance + 1;
     lookahead_end < frames_needed && self.needs_more_frames(lookahead_end)
+  }
+
+  /// The number of coded frames after the current one whose
+  /// `FrameInvariants` are needed for the RDO lookahead.
+  /// Deep groups always look ahead over a whole group.
+  fn rdo_lookahead_frames(&self) -> usize {
+    let frames = self.config.speed_settings.rdo_lookahead_frames;
+    if self.inter_cfg.deep {
+      frames.max(deep::MAX_GROUP_LEN as usize)
+    } else {
+      frames
+    }
   }
 
   /// Indicates whether more frames need to be processed into `FrameInvariants`
   /// in order for FI lookahead to be full.
   pub fn needs_more_fi_lookahead(&self) -> bool {
-    let ready_frames = self.get_rdo_lookahead_frames().count();
-    ready_frames < self.config.speed_settings.rdo_lookahead_frames + 1
+    let needed = self.fi_lookahead_frames();
+    let ready_frames = self
+      .frame_data
+      .range(self.output_frameno..)
+      .filter_map(|(_, data)| data.as_ref())
+      .filter(|data| !data.fi.is_show_existing_frame())
+      .take(needed + 1)
+      .count();
+    ready_frames < needed + 1
       && self.needs_more_frames(self.next_lookahead_frame)
+  }
+
+  /// The number of coded frames after the current one whose
+  /// `FrameInvariants` must exist before it is coded: the RDO lookahead,
+  /// or with the model over deep groups, two whole groups.
+  // SAH: store_extended_group; tpl_lad_mg = 1 adds one mini-GOP of lookahead.
+  fn fi_lookahead_frames(&self) -> usize {
+    let frames = self.rdo_lookahead_frames();
+    if self.inter_cfg.deep && self.config.tpl_recon {
+      frames.max(2 * deep::MAX_GROUP_LEN as usize)
+    } else {
+      frames
+    }
   }
 
   /// Whether key frame placement covers every future source the temporal
   /// filter may use for `input_frameno`, so it can run before lookahead.
   fn temporal_filter_window_known(&self, input_frameno: u64) -> bool {
     // SAH: derive_tf_window_params takes at most one mini-GOP of future pictures.
+    // In deep groups, the next group's length for a key frame is also known.
     let end = input_frameno + (1 << self.inter_cfg.pyramid_depth);
     !self.config.temporal_filter
       || self.next_lookahead_frame > end
@@ -546,7 +650,7 @@ impl<T: Pixel> ContextInner<T> {
       })
       .filter_map(|(fno, data)| data.as_ref().map(|data| (fno, data)))
       .filter(|(_, data)| !data.fi.is_show_existing_frame())
-      .take(self.config.speed_settings.rdo_lookahead_frames + 1)
+      .take(self.rdo_lookahead_frames() + 1)
   }
 
   fn next_keyframe_input_frameno(
@@ -609,6 +713,10 @@ impl<T: Pixel> ContextInner<T> {
   fn build_frame_properties(
     &mut self, output_frameno: u64,
   ) -> Result<Option<FrameInvariants<T>>, EncoderStatus> {
+    if self.inter_cfg.deep {
+      return self.build_deep_frame_properties(output_frameno).map(Some);
+    }
+
     let (prev_gop_output_frameno_start, prev_gop_input_frameno_start) =
       if output_frameno == 0 {
         (0, 0)
@@ -737,6 +845,119 @@ impl<T: Pixel> ContextInner<T> {
     }
   }
 
+  /// Builds the next output frame of a deep group, planning the next group
+  ///  (or keyframe) when the planned frames run out.
+  /// Returns `NeedMoreData` without changing any state when the frames or
+  ///  keyframe decisions the next group depends on are not available yet.
+  fn build_deep_frame_properties(
+    &mut self, output_frameno: u64,
+  ) -> Result<FrameInvariants<T>, EncoderStatus> {
+    enum Next {
+      Planned,
+      Key(u64),
+      Group(u64),
+    }
+
+    let deep_state = self.deep.as_ref().unwrap();
+    let next = if !deep_state.started {
+      Next::Key(0)
+    } else if !deep_state.pending.is_empty() {
+      Next::Planned
+    } else {
+      let base = deep_state.base;
+      let mut horizon = base + deep::MAX_GROUP_LEN;
+      if let Some(limit) = self.limit {
+        if base + 1 >= limit {
+          // All frames are planned.
+          return Err(EncoderStatus::NeedMoreData);
+        }
+        horizon = horizon.min(limit - 1);
+      }
+      // Keyframe decisions are known for the frames before
+      //  next_lookahead_frame.
+      if self.next_lookahead_frame <= horizon {
+        return Err(EncoderStatus::NeedMoreData);
+      }
+      let next_keyframe =
+        self.next_keyframe_input_frameno(deep_state.gop_start, false);
+      debug_assert!(next_keyframe > base);
+      if next_keyframe == base + 1 {
+        // next_keyframe is not the end of the stream, checked above.
+        Next::Key(next_keyframe)
+      } else {
+        Next::Group((next_keyframe - 1 - base).min(deep::MAX_GROUP_LEN))
+      }
+    };
+
+    // The temporal filter reads the frames after the next coded frame.
+    let filtered = match next {
+      Next::Planned => deep_state.pending.front().map(|f| f.input_frameno),
+      Next::Key(input_frameno) => Some(input_frameno),
+      // The anchor, coded first, is at most len_cap frames on.
+      Next::Group(len_cap) => Some(deep_state.base + len_cap),
+    };
+    if filtered.is_some_and(|f| !self.temporal_filter_window_known(f)) {
+      return Err(EncoderStatus::NeedMoreData);
+    }
+
+    let bit_depth = self.config.bit_depth;
+    let deep_state = self.deep.as_mut().unwrap();
+    match next {
+      Next::Planned => {}
+      Next::Key(input_frameno) => {
+        if !matches!(self.frame_q.get(&input_frameno), Some(Some(_))) {
+          return Err(EncoderStatus::NeedMoreData);
+        }
+        deep_state.start_gop(input_frameno);
+        self.gop_output_frameno_start.insert(output_frameno, output_frameno);
+        self.gop_input_frameno_start.insert(output_frameno, input_frameno);
+        let t35_metadata =
+          self.t35_q.remove(&input_frameno).unwrap_or_else(|| Box::new([]));
+        return Ok(FrameInvariants::new_key_frame(
+          self.config.clone(),
+          self.seq.clone(),
+          input_frameno,
+          t35_metadata,
+        ));
+      }
+      Next::Group(len_cap) => {
+        let base = deep_state.base;
+        if !(base + 1..=base + len_cap)
+          .all(|f| matches!(self.frame_q.get(&f), Some(Some(_))))
+        {
+          return Err(EncoderStatus::NeedMoreData);
+        }
+        let len =
+          deep_state.choose_group_len(&self.frame_q, len_cap, bit_depth);
+        deep_state.plan(len);
+      }
+    }
+
+    let frame = deep_state.pending.pop_front().unwrap();
+    let gop_output_frameno_start =
+      self.gop_output_frameno_start[&(output_frameno - 1)];
+    let gop_input_frameno_start =
+      self.gop_input_frameno_start[&(output_frameno - 1)];
+    self
+      .gop_output_frameno_start
+      .insert(output_frameno, gop_output_frameno_start);
+    self
+      .gop_input_frameno_start
+      .insert(output_frameno, gop_input_frameno_start);
+    let t35_metadata = if frame.show_frame {
+      self.t35_q.remove(&frame.input_frameno).unwrap_or_else(|| Box::new([]))
+    } else {
+      Box::new([])
+    };
+    Ok(FrameInvariants::new_deep_inter_frame(
+      self.get_previous_coded_fi(output_frameno),
+      &frame,
+      (frame.input_frameno - gop_input_frameno_start) as u32,
+      self.config.error_resilient,
+      t35_metadata,
+    ))
+  }
+
   fn get_previous_fi(&self, output_frameno: u64) -> &FrameInvariants<T> {
     let res = self
       .frame_data
@@ -849,6 +1070,7 @@ impl<T: Pixel> ContextInner<T> {
         intra_coded_area: None,
         film_grain: None,
         global_motion: Default::default(),
+        pyramid_level: fi.pyramid_level,
       });
       for i in 0..REF_FRAMES {
         if (fi.refresh_frame_flags & (1 << i)) != 0 {
@@ -937,6 +1159,7 @@ impl<T: Pixel> ContextInner<T> {
       intra_coded_area: None,
       film_grain: None,
       global_motion: Default::default(),
+      pyramid_level: fi.pyramid_level,
     });
     for i in 0..REF_FRAMES {
       if (fi.refresh_frame_flags & (1 << i)) != 0 {
@@ -1014,6 +1237,68 @@ impl<T: Pixel> ContextInner<T> {
     *next_lookahead_frame += 1;
   }
 
+  /// The hierarchy the temporal filter sees for an output frame.
+  // SAH: copy_tf_params and derive_tf_window_params read the picture's
+  //  mini-GOP; a delayed-intra key frame takes the next mini-GOP's levels.
+  fn temporal_filter_layers(
+    &mut self, output_frameno: u64,
+  ) -> Option<crate::temporal_filter::Layers> {
+    use crate::temporal_filter::Layers;
+    let fi = &self.frame_data.get(&output_frameno)?.as_ref()?.fi;
+    let sequence = self.inter_cfg.pyramid_depth;
+    if self.deep.is_none() {
+      let past = (1u64 << sequence.saturating_sub(fi.pyramid_level)) - 1;
+      return Some(Layers { sequence, group: sequence, past });
+    }
+    if let Some((len, offset)) = fi.deep_group {
+      let group = deep::ceil_log2(len);
+      return Some(Layers { sequence, group, past: offset - 1 });
+    }
+    if fi.frame_type != FrameType::KEY {
+      return None;
+    }
+    // The length build_deep_frame_properties chooses for the group after
+    //  the key frame.
+    let base = fi.input_frameno;
+    if self.limit.is_some_and(|limit| base + 1 >= limit) {
+      return Some(Layers { sequence, group: sequence, past: 0 });
+    }
+    let next_keyframe = self.next_keyframe_input_frameno(base, false);
+    let len_cap = (next_keyframe - 1 - base).min(deep::MAX_GROUP_LEN);
+    if len_cap == 0
+      || !(base..=base + len_cap)
+        .all(|f| matches!(self.frame_q.get(&f), Some(Some(_))))
+    {
+      return Some(Layers { sequence, group: sequence, past: 0 });
+    }
+    let bit_depth = self.config.bit_depth;
+    let deep_state = self.deep.as_mut().unwrap();
+    debug_assert_eq!(deep_state.base, base);
+    let len = deep_state.choose_group_len(&self.frame_q, len_cap, bit_depth);
+    Some(Layers { sequence, group: deep::ceil_log2(len), past: 0 })
+  }
+
+  /// The quantizer index of a frame coded with deep pyramids in
+  ///  constant-quality mode, or `None` when rate control or the default
+  ///  pyramid chooses it.
+  ///
+  /// With `tpl_recon`, a frame the model has valid statistics for takes
+  ///  [`Self::deep_tpl_qindex`] (SAH with TPL). Every other frame returns
+  ///  `None` and keeps the default quantizer path.
+  fn deep_cq_qindex(
+    &self, fi: &FrameInvariants<T>, output_frameno: u64,
+  ) -> Option<u8> {
+    if self.deep.is_none() || self.config.bitrate > 0 {
+      return None;
+    }
+    // The join point of the two quantizer paths: a frame the model has
+    //  valid statistics for takes its quantizer from them.
+    if self.config.tpl_recon {
+      return self.deep_tpl_qindex(fi, output_frameno);
+    }
+    None
+  }
+
   #[profiling::function]
   pub fn compute_frame_invariants(&mut self) {
     while self.set_frame_properties(self.next_lookahead_output_frameno).is_ok()
@@ -1021,16 +1306,19 @@ impl<T: Pixel> ContextInner<T> {
       // SAH: mctf_frame filters the source before the TPL and pa-reference
       // statistics read it, so lookahead sees the coded picture.
       if self.config.temporal_filter {
-        if let Some(Some(data)) =
-          self.frame_data.get_mut(&self.next_lookahead_output_frameno)
-        {
+        let layers =
+          self.temporal_filter_layers(self.next_lookahead_output_frameno);
+        if let (Some(Some(data)), Some(layers)) = (
+          self.frame_data.get_mut(&self.next_lookahead_output_frameno),
+          layers,
+        ) {
           self.temporal_filter.prepare(
             data,
             &self.frame_q,
             &self.keyframes,
             &self.keyframes_forced,
             self.next_lookahead_frame,
-            self.inter_cfg.pyramid_depth,
+            layers,
           );
         }
       }
@@ -1205,6 +1493,263 @@ impl<T: Pixel> ContextInner<T> {
       });
   }
 
+  /// Leaf-layer quantizer index the model and the frame quantizer start from.
+  fn tpl_leaf_qindex(&self, output_frameno: u64) -> usize {
+    let fti = cmp::min(
+      FRAME_SUBTYPE_P + self.inter_cfg.pyramid_depth as usize,
+      FRAME_SUBTYPE_SEF - 1,
+    );
+    self.rc_state.select_qi(self, output_frameno, fti, None, 0).ac_qi[0]
+      as usize
+  }
+
+  /// Quantizer index the model and the frame quantizer start from: the
+  /// configured index with deep groups, the leaf quantizer otherwise.
+  // SAH: tpl_mc_flow_dispenser and crf_qindex_calc start from the CRF
+  //  qindex (active_worst_quality).
+  fn tpl_cq(&self, output_frameno: u64) -> usize {
+    if self.deep.is_some() {
+      self.config.quantizer
+    } else {
+      self.tpl_leaf_qindex(output_frameno)
+    }
+  }
+
+  /// Hierarchy levels of the mini-GOP a frame belongs to; a key frame
+  /// takes those of the group coded after it.
+  // SAH: hierarchical_levels; a delayed-intra key frame is part of the next
+  //  mini-GOP.
+  fn tpl_levels(&self, fi: &FrameInvariants<T>, output_frameno: u64) -> usize {
+    if self.deep.is_none() {
+      return self.inter_cfg.pyramid_depth as usize;
+    }
+    let group = if fi.frame_type == FrameType::KEY {
+      self
+        .frame_data
+        .get(&(output_frameno + 1))
+        .and_then(|d| d.as_ref())
+        .and_then(|d| d.fi.deep_group)
+    } else {
+      fi.deep_group
+    };
+    // A one-frame group is coded low-delay at one level.
+    group.map_or(
+      0,
+      |(len, _)| if len == 1 { 1 } else { deep::ceil_log2(len) as usize },
+    )
+  }
+
+  /// Runs the reconstruction-based temporal dependency model when the
+  /// current output frame starts a new model window.
+  // SAH: tpl_mc_flow
+  fn run_tpl(&mut self) {
+    let cur = self.output_frameno;
+    let Some(cur_fd) = self.frame_data.get(&cur).and_then(|d| d.as_ref())
+    else {
+      return;
+    };
+    let cur_fi = &cur_fd.fi;
+    if cur_fi.is_show_existing_frame() {
+      return;
+    }
+    let cur_key = cur_fi.frame_type == FrameType::KEY;
+    if !cur_key && cur_fi.pyramid_level != 0 {
+      return;
+    }
+    if self.tpl.last_run_ofn == Some(cur) {
+      return;
+    }
+    // SAH: store_extended_group; the window holds the picture's mini-GOP
+    //  and one more (tpl_lad_mg = 1), at most two mini-GOPs of the
+    //  picture's size, plus the key frame itself.
+    let deep = self.deep.is_some();
+    let group = if deep {
+      1usize << self.tpl_levels(cur_fi, cur)
+    } else {
+      self.inter_cfg.group_input_len as usize
+    };
+    let cap = if cur_key { 1 + 2 * group } else { 2 * group };
+
+    // SAH: input_padded_pic shares its luma with enhanced_pic, so a
+    //  filtered reference is searched in its filtered picture.
+    let source_of = |ofn: u64| -> Option<Arc<Frame<T>>> {
+      Some(self.frame_data.get(&ofn)?.as_ref()?.fs.input.clone())
+    };
+
+    let mut frames = Vec::with_capacity(cap);
+    let mut mini_gops = 0;
+    for (&ofn, data) in self.frame_data.range(cur..) {
+      if frames.len() >= cap {
+        break;
+      }
+      let Some(fd) = data.as_ref() else { break };
+      let fi = &fd.fi;
+      if fi.is_show_existing_frame() {
+        continue;
+      }
+      if ofn != cur && fi.frame_type == FrameType::KEY {
+        break;
+      }
+      // A deep group's base frame is coded first and opens its mini-GOP.
+      if deep && fi.deep_group.is_some_and(|(len, offset)| offset == len) {
+        mini_gops += 1;
+        if mini_gops > 2 {
+          break;
+        }
+      }
+      // SAH: enhanced_pic; the frame is modelled from its filtered picture
+      //  and later frames search the same picture.
+      let source = fd.fs.input.clone();
+      let intra = fi.frame_type == FrameType::KEY || fi.intra_only;
+      let mut refs = ArrayVec::new();
+      if !intra {
+        let mut seen = ArrayVec::<u8, 7>::new();
+        for (mv_index, &rec_index) in fi.ref_frames.iter().enumerate() {
+          if seen.contains(&rec_index) {
+            continue;
+          }
+          seen.push(rec_index);
+          let Some(r) = fi.rec_buffer.frames[rec_index as usize].as_ref()
+          else {
+            continue;
+          };
+          let frame =
+            source_of(r.output_frameno).unwrap_or_else(|| r.frame.clone());
+          refs.push(TplRef { ofn: r.output_frameno, mv_index, frame });
+        }
+      }
+      frames.push(TplFrame {
+        ofn,
+        intra,
+        layer: fi.pyramid_level as usize,
+        hl: self.tpl_levels(fi, ofn),
+        source,
+        refs,
+        me: if intra { None } else { Some(fd.fs.frame_me_stats.clone()) },
+      });
+    }
+    if frames.is_empty() {
+      return;
+    }
+    let params = TplParams {
+      w: self.config.width,
+      h: self.config.height,
+      bd: self.config.bit_depth,
+      cq: self.tpl_cq(cur),
+      cpu: cur_fi.cpu_feature_level,
+    };
+    self.tpl.run(&frames, &params);
+  }
+
+  /// Frame quantizer from the model.
+  // SAH: crf_qindex_calc
+  fn tpl_frame_qps(
+    &self, fi: &FrameInvariants<T>, output_frameno: u64, fti: usize,
+  ) -> crate::rate::QuantizerParameters {
+    let r0 = self
+      .tpl
+      .results
+      .get(&output_frameno)
+      .filter(|r| r.valid)
+      .map(|r| (r.r0, r.group_size));
+    let q = self.tpl_crf_qindex(fi, output_frameno, r0);
+    crate::rate::QuantizerParameters::new_from_base_q_idx(
+      q as u8,
+      self.config.bit_depth,
+      self.config.chroma_sampling,
+      fti == FRAME_SUBTYPE_I,
+    )
+  }
+
+  /// The quantizer index of a deep-group frame from the model, or `None`
+  /// when the model has no valid statistics for the frame. This is the
+  /// value [`Self::deep_cq_qindex`] returns with `tpl_recon`.
+  // SAH: svt_av1_rc_calc_qindex_crf_cqp calls crf_qindex_calc when TPL is
+  //  enabled and cqp_qindex_calc otherwise.
+  fn deep_tpl_qindex(
+    &self, fi: &FrameInvariants<T>, output_frameno: u64,
+  ) -> Option<u8> {
+    let r0 = self
+      .tpl
+      .results
+      .get(&output_frameno)
+      .filter(|r| r.valid)
+      .map(|r| (r.r0, r.group_size))?;
+    Some(self.tpl_crf_qindex(fi, output_frameno, Some(r0)) as u8)
+  }
+
+  // SAH: crf_qindex_calc
+  fn tpl_crf_qindex(
+    &self, fi: &FrameInvariants<T>, output_frameno: u64,
+    r0: Option<(f64, usize)>,
+  ) -> usize {
+    let intra = fi.frame_type == FrameType::KEY || fi.intra_only;
+    let hl = self.tpl_levels(fi, output_frameno);
+    let layer = fi.pyramid_level as usize;
+    let cq = self.tpl_cq(output_frameno);
+    let mut refs = CrfRefs::default();
+    if !intra {
+      let coded_ref = |idx: usize| {
+        let r = fi.rec_buffer.frames[fi.ref_frames[idx] as usize].as_ref()?;
+        self.tpl.coded.get(&r.output_frameno).copied()
+      };
+      if let Some(c) = coded_ref(0) {
+        refs.l0_q = Some(c.q);
+        refs.l0_layer = c.layer;
+      }
+      if let Some(c) = (4..7)
+        .filter_map(coded_ref)
+        .find(|c| c.input_frameno > fi.input_frameno)
+      {
+        refs.l1_q = Some(c.q);
+        refs.l1_layer = Some(c.layer);
+      }
+    }
+    let best = cmp::max(1, self.config.min_quantizer as usize);
+    crf_qindex_calc(
+      cq,
+      hl,
+      layer,
+      intra,
+      r0,
+      refs,
+      best,
+      255,
+      self.config.bit_depth,
+    )
+  }
+
+  /// Hands the model's superblock results to the frame when its layer
+  /// derives superblock quantizers and block lambdas from them. The
+  /// lookahead's temporal distortion scales are not used.
+  // SAH: svt_aom_sb_qp_derivation_tpl_la
+  fn tpl_apply_lambda(
+    &self, frame_data: &mut FrameData<T>, output_frameno: u64, base_q: usize,
+  ) {
+    let fi = &mut frame_data.fi;
+    let intra = fi.frame_type == FrameType::KEY || fi.intra_only;
+    let hl = self.tpl_levels(fi, output_frameno);
+    let layer = fi.pyramid_level as usize;
+    let (_, md, signal) = r0_flags(hl, layer, intra);
+    fi.tpl_model = if md && base_q != 0 {
+      self.tpl.results.get(&output_frameno).filter(|r| r.valid).map(|r| {
+        Arc::new(TplSbModel {
+          beta: r.beta.clone(),
+          factors: r.factors.clone(),
+          cols: r.grid.cols,
+          rows: r.grid.rows,
+          intra,
+          signal,
+        })
+      })
+    } else {
+      None
+    };
+    if let Some(coded_data) = fi.coded_frame_data.as_mut() {
+      coded_data.distortion_scales.fill(DistortionScale::default());
+    }
+  }
+
   /// Computes the block importances for the current output frame.
   #[profiling::function]
   fn compute_block_importances(&mut self) {
@@ -1283,8 +1828,9 @@ impl<T: Pixel> ContextInner<T> {
         // SAH: TPL reads the filtered picture of a filtered frame.
         let frame = &fs.input;
 
-        // There can be at most 3 of these.
-        let mut unique_indices = ArrayVec::<_, 3>::new();
+        // There can be at most 3 of these in the default structure, and one
+        //  per reference type in deep groups.
+        let mut unique_indices = ArrayVec::<_, INTER_REFS_PER_FRAME>::new();
 
         for (mv_index, &rec_index) in fi.ref_frames.iter().enumerate() {
           if !unique_indices.iter().any(|&(_, r)| r == rec_index) {
@@ -1476,7 +2022,38 @@ impl<T: Pixel> ContextInner<T> {
 
     let mut log_isqrt_mean_scale = 0i64;
 
-    if let Some(coded_data) = frame_data.fi.coded_frame_data.as_mut() {
+    let tpl_recon = self.config.tpl_recon;
+    if tpl_recon {
+      if let Some(coded_data) = frame_data.fi.coded_frame_data.as_mut() {
+        // Variance boost replaces activity masking, which the reference does
+        // not have.
+        if self.config.tune == Tune::Psychovisual
+          && !self.config.variance_boost
+        {
+          let frame =
+            self.frame_q[&frame_data.fi.input_frameno].as_ref().unwrap();
+          coded_data.activity_mask =
+            ActivityMask::from_plane(&frame.planes[0]);
+          coded_data.activity_mask.fill_scales(
+            frame_data.fi.sequence.bit_depth,
+            &mut coded_data.activity_scales,
+          );
+          let inv_mean =
+            DistortionScale::inv_mean(&coded_data.activity_scales);
+          for scale in coded_data.activity_scales.iter_mut() {
+            *scale *= inv_mean;
+          }
+          coded_data
+            .spatiotemporal_scores
+            .clone_from(&coded_data.activity_scales);
+        } else {
+          coded_data.activity_mask = ActivityMask::default();
+          coded_data.spatiotemporal_scores =
+            vec![DistortionScale::default(); coded_data.activity_scales.len()]
+              .into_boxed_slice();
+        }
+      }
+    } else if let Some(coded_data) = frame_data.fi.coded_frame_data.as_mut() {
       // Variance boost replaces activity masking, which the reference does
       // not have.
       if self.config.tune == Tune::Psychovisual && !self.config.variance_boost
@@ -1518,16 +2095,42 @@ impl<T: Pixel> ContextInner<T> {
     }
 
     let fti = frame_data.fi.get_frame_subtype();
-    let qps = self.rc_state.select_qi(
-      self,
-      cur_output_frameno,
-      fti,
-      self.maybe_prev_log_base_q,
-      log_isqrt_mean_scale,
-    );
+    // Deep groups take the model's quantizer through deep_cq_qindex.
+    let tpl_qps =
+      if tpl_recon && self.deep.is_none() && self.rc_state.quantizer_mode() {
+        Some(self.tpl_frame_qps(&frame_data.fi, cur_output_frameno, fti))
+      } else {
+        None
+      };
+    let mut qps = match tpl_qps {
+      Some(qps) => qps,
+      None => match self.deep_cq_qindex(&frame_data.fi, cur_output_frameno) {
+        // The index is final: no activity scale moves it again.
+        Some(qindex) => self.rc_state.select_qindex_qi(
+          qindex,
+          self.config.bit_depth,
+          self.config.chroma_sampling,
+        ),
+        None => self.rc_state.select_qi(
+          self,
+          cur_output_frameno,
+          fti,
+          self.maybe_prev_log_base_q,
+          log_isqrt_mean_scale,
+        ),
+      },
+    };
     frame_data.fi.set_quantizers(&qps);
+    if tpl_recon {
+      self.tpl_apply_lambda(
+        &mut frame_data,
+        cur_output_frameno,
+        qps.ac_qi[0] as usize,
+      );
+    }
 
     frame_data.fi.prepare_temporal_prediction();
+    frame_data.fi.motion_stats = self.motion_stats.frame(&frame_data.fi);
     if self.rc_state.needs_trial_encode(fti) {
       let mut trial_fs = frame_data.fs.clone();
       let data =
@@ -1540,18 +2143,40 @@ impl<T: Pixel> ContextInner<T> {
         true,
         false,
       );
-      let qps = self.rc_state.select_qi(
+      let adjusted = self.rc_state.select_qi(
         self,
         cur_output_frameno,
         fti,
         self.maybe_prev_log_base_q,
         log_isqrt_mean_scale,
       );
-      frame_data.fi.set_quantizers(&qps);
+      frame_data.fi.set_quantizers(&adjusted);
+      if tpl_recon {
+        self.tpl_apply_lambda(
+          &mut frame_data,
+          cur_output_frameno,
+          adjusted.ac_qi[0] as usize,
+        );
+      }
+      if self.rc_state.is_second_pass() {
+        // Charge the final encode at the quantizer used after the calibration trial.
+        qps = adjusted;
+      }
     }
 
     let data =
       encode_frame(&mut frame_data.fi, &mut frame_data.fs, &self.inter_cfg);
+    if tpl_recon {
+      self.tpl.coded.insert(
+        cur_output_frameno,
+        TplCoded {
+          q: frame_data.fi.base_q_idx as usize,
+          layer: frame_data.fi.pyramid_level as usize,
+          input_frameno: frame_data.fi.input_frameno,
+        },
+      );
+    }
+    self.motion_stats.update(&frame_data.fi, &frame_data.fs.obmc_used);
     #[cfg(feature = "dump_lookahead_data")]
     {
       let input_frameno = frame_data.fi.input_frameno;
@@ -1660,7 +2285,9 @@ impl<T: Pixel> ContextInner<T> {
       return Err(EncoderStatus::LimitReached);
     }
 
-    if self.config.temporal_rdo() {
+    if self.config.tpl_recon {
+      self.run_tpl();
+    } else if self.config.temporal_rdo() {
       // Compute the block importances for the current output frame.
       self.compute_block_importances();
     }
@@ -1745,6 +2372,10 @@ impl<T: Pixel> ContextInner<T> {
     &self, nframes: &mut [i32; FRAME_NSUBTYPES + 1],
     reservoir_frame_delay: i32,
   ) -> (i32, i32) {
+    if self.inter_cfg.deep {
+      return self.guess_deep_frame_subtypes(nframes, reservoir_frame_delay);
+    }
+
     for fti in 0..=FRAME_NSUBTYPES {
       nframes[fti] = 0;
     }
@@ -1881,6 +2512,146 @@ impl<T: Pixel> ContextInner<T> {
       // Otherwise, we discard what remains in the accumulators as they contain
       //  the counts from and past the last keyframe.
       (prev_keyframe_nframes, prev_keyframe_ntus)
+    }
+  }
+
+  /// [`guess_frame_subtypes`] for deep groups.
+  /// Counts the frames already planned, then assumes groups of the latest
+  ///  planned length until the next keyframes, ignoring any frame limit.
+  ///
+  /// [`guess_frame_subtypes`]: Self::guess_frame_subtypes
+  fn guess_deep_frame_subtypes(
+    &self, nframes: &mut [i32; FRAME_NSUBTYPES + 1],
+    reservoir_frame_delay: i32,
+  ) -> (i32, i32) {
+    /// Accumulates counts with the same keyframe handling as
+    ///  `guess_frame_subtypes`.
+    struct Counter<'a> {
+      nframes: &'a mut [i32; FRAME_NSUBTYPES + 1],
+      acc: [i32; FRAME_NSUBTYPES + 1],
+      limit: i32,
+      ntus: i32,
+      // Does not include SEF frames.
+      nframes_total: i32,
+      prev_keyframe_ntus: i32,
+      prev_keyframe_nframes: i32,
+      // Whether a keyframe after the current output frame was counted.
+      later_keyframe: bool,
+      first: bool,
+    }
+    impl Counter<'_> {
+      fn full(&self) -> bool {
+        self.ntus >= self.limit
+      }
+      fn collect(&mut self) {
+        for fti in 0..=FRAME_NSUBTYPES {
+          self.nframes[fti] += self.acc[fti];
+          self.acc[fti] = 0;
+        }
+        self.acc[FRAME_SUBTYPE_I] += 1;
+      }
+      fn keyframe(&mut self) {
+        self.collect();
+        self.later_keyframe |= !self.first;
+        self.first = false;
+        self.prev_keyframe_ntus = self.ntus;
+        self.prev_keyframe_nframes = self.nframes_total;
+        self.ntus += 1;
+        self.nframes_total += 1;
+      }
+      fn frame(&mut self, level: u64, show_existing_frame: bool, show: bool) {
+        self.first = false;
+        if show_existing_frame {
+          self.acc[FRAME_SUBTYPE_SEF] += 1;
+        } else {
+          self.acc[FRAME_SUBTYPE_P + level as usize] += 1;
+          self.nframes_total += 1;
+        }
+        if show {
+          self.ntus += 1;
+        }
+      }
+    }
+
+    nframes.fill(0);
+    let mut c = Counter {
+      nframes,
+      acc: [0; FRAME_NSUBTYPES + 1],
+      limit: reservoir_frame_delay,
+      ntus: 0,
+      nframes_total: 0,
+      prev_keyframe_ntus: 0,
+      prev_keyframe_nframes: 0,
+      later_keyframe: false,
+      first: true,
+    };
+    let deep_state = self.deep.as_ref().unwrap();
+
+    // Frames with FrameInvariants.
+    for fd in self
+      .frame_data
+      .range(self.output_frameno..)
+      .filter_map(|(_, fd)| fd.as_ref())
+    {
+      if c.full() {
+        break;
+      }
+      let fi = &fd.fi;
+      if fi.frame_type == FrameType::KEY {
+        c.keyframe();
+      } else {
+        c.frame(fi.rc_level, fi.is_show_existing_frame(), fi.show_frame);
+      }
+    }
+    // Frames planned without FrameInvariants yet.
+    for frame in deep_state.pending.iter() {
+      if c.full() {
+        break;
+      }
+      c.frame(frame.rc_level, frame.show_existing_frame, frame.show_frame);
+    }
+    // Groups not planned yet.
+    let (mut base, mut gop_start) = (deep_state.base, deep_state.gop_start);
+    if !deep_state.started && !c.full() {
+      c.keyframe();
+      (base, gop_start) = (0, 0);
+    }
+    while !c.full() {
+      let next_keyframe = self.next_keyframe_input_frameno(gop_start, true);
+      debug_assert!(next_keyframe > base);
+      if next_keyframe <= base + 1 {
+        c.keyframe();
+        (base, gop_start) = (next_keyframe, next_keyframe);
+        continue;
+      }
+      // Full windows are assumed to repeat the latest group length; fewer
+      //  frames before a keyframe take the powers of two they add up to.
+      let remaining = next_keyframe - 1 - base;
+      let len = if remaining >= deep::MAX_GROUP_LEN {
+        deep_state.last_group_len
+      } else {
+        1 << (u64::BITS - 1 - remaining.leading_zeros())
+      };
+      for gf in deep::plan_group(len) {
+        if c.full() {
+          break;
+        }
+        c.frame(gf.rc_level, gf.show_existing_frame, gf.show_frame);
+      }
+      base += len;
+    }
+
+    if !c.later_keyframe {
+      // If there were no keyframes at all, or only the first frame was a
+      //  keyframe, the accumulators never flushed and still contain counts for
+      //  the entire buffer.
+      c.collect();
+      // collect() starts counting a new keyframe group; nothing follows.
+      (c.nframes_total, c.ntus)
+    } else {
+      // Otherwise, we discard what remains in the accumulators as they contain
+      //  the counts from and past the last keyframe.
+      (c.prev_keyframe_nframes, c.prev_keyframe_ntus)
     }
   }
 }

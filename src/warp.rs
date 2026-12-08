@@ -399,6 +399,10 @@ pub fn warp_8x8<T: Pixel>(
   ) {
     return;
   }
+  #[cfg(nasm_x86_64)]
+  if crate::asm::x86::warp::warp_8x8(dst, win, abcd, mx, my, bit_depth, cpu) {
+    return;
+  }
   let _ = cpu;
   let [alpha, beta, gamma, delta] = abcd.map(i32::from);
   let ib = if bit_depth == 12 { 2 } else { 4 };
@@ -489,46 +493,56 @@ pub fn warp_plane<T: Pixel>(
   }
 }
 
-/// Refine a NEWMV motion vector for warped motion: a square search of
-/// single steps at the motion vector precision, scoring each vector by the
-/// variance of its warped luma prediction plus its rate.
+/// Whether a model passes the band check of a warp level: models that barely
+/// shear, or shear almost to the limit, are rejected.
 ///
-/// libaom (speed 1 profile): av1_refine_warped_mv with WARP_SEARCH_SQUARE
-/// and eight iterations, compute_motion_cost. The motion vector rate uses
-/// this encoder's motion search rate model in place of libaom's mv cost
-/// tables, as the OBMC search does.
-pub fn refine_warped_mv<T: Pixel>(
+/// SAH: svt_aom_warped_motion_parameters
+pub fn warp_in_band(model: &WarpModel, lower: u32, upper: u32) -> bool {
+  let [alpha, beta, gamma, delta] =
+    model.abcd.map(|v| u32::from(v.unsigned_abs()));
+  !((alpha + beta < lower && gamma + delta < lower)
+    || (4 * alpha + 7 * beta > upper && 4 * gamma + 4 * delta > upper))
+}
+
+/// The model of a block predicted from `samples` with `mv`, if the decoder
+/// accepts it and, with `bands`, it passes the band check.
+///
+/// SAH: svt_aom_warped_motion_parameters
+pub fn banded_warp_model(
+  samples: &Samples, bsize: BlockSize, mv: MotionVector,
+  frame_bo: BlockOffset, bands: Option<(u32, u32)>,
+) -> Option<WarpModel> {
+  local_warp_model(samples, bsize, mv, frame_bo).filter(|model| {
+    bands.map_or(true, |(lower, upper)| warp_in_band(model, lower, upper))
+  })
+}
+
+/// Refine a NEWMV motion vector for warped motion: a search of single steps
+/// at the motion vector precision around a moving centre, testing each
+/// position once and scoring it by the variance of its warped luma
+/// prediction plus its rate. Positions without a valid model are skipped.
+///
+/// SAH: svt_aom_wm_motion_refinement. The motion vector rate uses this
+/// encoder's motion search rate model in place of SAH's mv cost tables, and
+/// positions outside the motion vector range are skipped.
+pub fn sah_refine_warped_mv<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, bo: TileBlockOffset,
   bsize: BlockSize, ref_frame: RefType, samples: &Samples, mv: MotionVector,
-  model: WarpModel, ref_mv: MotionVector,
+  ref_mv: MotionVector, iterations: usize, diag: bool,
+  bands: Option<(u32, u32)>,
 ) -> MotionVector {
-  // libaom: warp_search_info[WARP_SEARCH_SQUARE]
-  const NEIGHBORS: [(i16, i16); 8] =
-    [(0, -1), (1, 0), (0, 1), (-1, 0), (1, -1), (1, 1), (-1, -1), (-1, 1)];
-  // libaom: NEIGHBOR_MASK_SQR(left, down, right, up, down_left, down_right,
-  // up_left, up_right), indexed by the last step.
-  const fn mask(b: [u8; 8]) -> u8 {
-    b[0]
-      | b[1] << 1
-      | b[2] << 2
-      | b[3] << 3
-      | b[4] << 4
-      | b[5] << 5
-      | b[6] << 6
-      | b[7] << 7
-  }
-  const NEIGHBOR_MASK: [u8; 8] = [
-    mask([1, 0, 0, 0, 1, 0, 1, 0]),
-    mask([0, 1, 0, 0, 1, 1, 0, 0]),
-    mask([0, 0, 1, 0, 0, 1, 0, 1]),
-    mask([0, 0, 0, 1, 0, 0, 1, 1]),
-    mask([1, 1, 0, 0, 1, 1, 1, 0]),
-    mask([0, 1, 1, 0, 1, 1, 0, 1]),
-    mask([1, 0, 0, 1, 1, 0, 1, 1]),
-    mask([0, 0, 1, 1, 0, 1, 1, 1]),
+  // SAH: neighbors, as (row, col).
+  const NEIGHBORS: [(i16, i16); 9] = [
+    (0, 0),
+    (0, -1),
+    (1, 0),
+    (0, 1),
+    (-1, 0),
+    (-1, 1),
+    (1, 1),
+    (1, -1),
+    (-1, -1),
   ];
-  const ITERATIONS: usize = 8;
-
   let (bw, bh) = (bsize.width(), bsize.height());
   let frame_bo = ts.to_frame_block_offset(bo);
   let frame_px = (frame_bo.0.x * MI_SIZE, frame_bo.0.y * MI_SIZE);
@@ -540,18 +554,10 @@ pub fn refine_warped_mv<T: Pixel>(
   };
   let sse_lambda =
     fi.lambda / f64::from(1 << (2 * (fi.sequence.bit_depth - 8)));
-  let rate = |m: MotionVector| {
-    sse_lambda
-      * f64::from(crate::me::get_mv_rate(
-        m,
-        ref_mv,
-        fi.allow_high_precision_mv,
-      ))
-  };
   let src =
     ts.input_tile.planes[0].subregion(Area::BlockStartingAt { bo: bo.0 });
   let mut tmp = Plane::new(bw, bh, 0, 0, 0, 0);
-  let mut variance = |model: &WarpModel| -> f64 {
+  let mut cost = |model: &WarpModel, m: MotionVector| -> f64 {
     warp_plane(
       fi,
       0,
@@ -572,53 +578,52 @@ pub fn refine_warped_mv<T: Pixel>(
       }
     }
     (sse - sum * sum / (bw * bh) as i64) as f64
+      + sse_lambda
+        * f64::from(crate::me::get_mv_rate(
+          m,
+          ref_mv,
+          fi.allow_high_precision_mv,
+        ))
   };
 
   let step = 1 << i16::from(!fi.allow_high_precision_mv);
+  let positions = if diag { 9 } else { 5 };
+  let mut tested = ArrayVec::<MotionVector, { 9 + 15 * 8 }>::new();
+  let mut centre = mv;
+  let mut prev = mv;
   let mut best = mv;
-  let mut best_model = model;
-  let mut best_var = variance(&model);
-  let mut best_cost = best_var + rate(mv);
-  let mut valid = u8::MAX;
-  for _ in 0..ITERATIONS {
-    let mut best_idx = None;
-    for (idx, &(dr, dc)) in NEIGHBORS.iter().enumerate() {
-      if valid & (1 << idx) == 0 {
+  let mut best_cost = f64::MAX;
+  for iter in 0..iterations {
+    for &(dr, dc) in &NEIGHBORS[usize::from(iter > 0)..positions] {
+      let m = MotionVector {
+        row: centre.row + dr * step,
+        col: centre.col + dc * step,
+      };
+      if iter > 0 && (m == prev || tested.contains(&m)) {
         continue;
       }
-      let m =
-        MotionVector { row: best.row + dr * step, col: best.col + dc * step };
+      if tested.try_push(m).is_err() {
+        continue;
+      }
       if !in_range(m) {
         continue;
       }
-      let Some(this) = local_warp_model(samples, bsize, m, frame_bo.0) else {
+      let Some(model) =
+        banded_warp_model(samples, bsize, m, frame_bo.0, bands)
+      else {
         continue;
       };
-      // libaom: the same model gives the same prediction.
-      if this == best_model {
-        let cost = best_var + rate(m);
-        if cost < best_cost {
-          best_idx = Some(idx);
-          best_cost = cost;
-        }
-      } else {
-        let var = variance(&this);
-        let cost = var + rate(m);
-        if cost < best_cost {
-          best_idx = Some(idx);
-          best_model = this;
-          best_cost = cost;
-          best_var = var;
-        }
+      let c = cost(&model, m);
+      if c < best_cost {
+        best = m;
+        best_cost = c;
       }
     }
-    let Some(idx) = best_idx else {
+    prev = centre;
+    centre = best;
+    if prev == best {
       break;
-    };
-    let (dr, dc) = NEIGHBORS[idx];
-    best =
-      MotionVector { row: best.row + dr * step, col: best.col + dc * step };
-    valid = NEIGHBOR_MASK[idx];
+    }
   }
   best
 }

@@ -153,7 +153,11 @@ impl RcDataSender {
 }
 
 /// Endpoint to receive current-pass statistics data
-pub struct RcDataReceiver(pub(crate) Receiver<RcData>);
+pub struct RcDataReceiver(
+  pub(crate) Receiver<RcData>,
+  /// The size of the summary packet.
+  pub(crate) usize,
+);
 
 impl RcDataReceiver {
   /// Attempts to receive a message from the channel without blocking.
@@ -199,7 +203,7 @@ impl RcDataReceiver {
   }
 
   pub const fn summary_size(&self) -> usize {
-    crate::rate::TWOPASS_HEADER_SZ
+    self.1
   }
 }
 
