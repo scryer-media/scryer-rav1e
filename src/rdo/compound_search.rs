@@ -17,7 +17,7 @@ use super::{
   clip_visible_bsize, distortion_scale, sse_wxh, RDOType, ScaledDistortion,
 };
 use crate::compound::{
-  diffwtd_mask_pixels, interintra_allowed, interintra_blend,
+  diffwtd_mask_pixels, distance_weight, interintra_allowed, interintra_blend,
   intermediate_to_pixel, mask_blend, ref_distance, smooth_interintra_weight,
   wedge_allowed, wedge_mask, wedge_sse_from_residuals, CompoundTools,
   InterBlend,
@@ -28,10 +28,11 @@ use crate::context::{
 };
 use crate::ec::{symbol_cost_q9, Writer, WriterCounter};
 use crate::encoder::{
-  encode_tx_block_sse, get_qidx, interintra_intra_pred, FrameInvariants,
+  encode_tx_block_sse, get_qidx, interintra_intra_pred, motion_compensate,
+  FrameInvariants,
 };
 use crate::mc::{FilterMode, MotionVector};
-use crate::partition::{BlockSize, RefType};
+use crate::partition::{BlockSize, MvSubpelPrecision, RefType};
 use crate::predict::{InterIntraMode, IntraParam, PredictionMode};
 use crate::tiling::{Area, TileStateMut};
 use crate::transform::{TxSize, TxType};
@@ -249,8 +250,19 @@ fn round_sse(sse: u64, bit_depth: usize) -> u64 {
 
 /// Luma SSE at eight-bit scale of the visible part of the block in the
 /// reconstruction, and its number of samples.
-// libaom: model_rd_for_sb_with_curvfit, pixel_dist_visible_only
+// libaom: model_rd_for_sb_with_curvfit
 fn visible_sse<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, tile_bo: TileBlockOffset,
+  bsize: BlockSize,
+) -> (u64, usize) {
+  let (sse, n) = visible_sse_raw(fi, ts, tile_bo, bsize);
+  (round_sse(sse, fi.sequence.bit_depth), n)
+}
+
+/// Luma SSE at the coded bit depth of the visible part of the block in the
+/// reconstruction, and its number of samples.
+// libaom: pixel_dist_visible_only
+fn visible_sse_raw<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, tile_bo: TileBlockOffset,
   bsize: BlockSize,
 ) -> (u64, usize) {
@@ -272,7 +284,7 @@ fn visible_sse<T: Pixel>(
       e * e
     })
     .sum();
-  (round_sse(sse, fi.sequence.bit_depth), w * h)
+  (sse, w * h)
 }
 
 /// The source luma block, row-major.
@@ -346,6 +358,93 @@ pub(super) fn header_rate<T: Pixel>(
   rate
 }
 
+/// Whether a luma skip RD is close enough to the best one to go on to the
+/// transform search, at gate level 1.
+// libaom: check_txfm_eval (level 1, is_luma_only 1)
+fn check_txfm_eval(
+  bsize: BlockSize, source_variance: u32, best_skip_rd: i64, skip_rd: i64,
+) -> bool {
+  if best_skip_rd == i64::MAX {
+    return true;
+  }
+  // scale[1] 4, level_to_qindex_map[1] 0, luma_mul[1] 32, RDDIV_BITS 7.
+  // libaom shifts the unsigned int source variance, so it wraps at 32 bits.
+  let log2 = (bsize.width() * bsize.height()).trailing_zeros();
+  let pred = (u64::from(source_variance) << (log2 + 7)) & u64::from(u32::MAX);
+  let mut aggr = 4i128;
+  if i128::from(best_skip_rd) > i128::from(pred) {
+    aggr *= 4;
+  }
+  i128::from(skip_rd) <= (i128::from(best_skip_rd) * aggr * 32) >> 6
+}
+
+/// The constant mask the distance-weighted type refines its motion vectors
+/// with: the first reference's weight out of 16, scaled to 64.
+// libaom: av1_compound_type_rd, seg_mask = fwd_offset * 4
+fn distance_refine_mask(weight: u8, len: usize) -> Vec<u8> {
+  vec![weight * 4; len]
+}
+
+/// The rate of an inter mode without the residual and the skip flag, and the
+/// luma SSE of its prediction, which is left in the reconstruction.
+// libaom: motion_mode_rd (rd_stats->rate and sse_y for ref_skip_rd);
+// rav1e: write_block_header (encoder.rs) for the symbols
+#[allow(clippy::too_many_arguments)]
+pub(super) fn inter_mode_skip_rd<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
+  cw: &mut ContextWriter, bsize: BlockSize, tile_bo: TileBlockOffset,
+  mode: PredictionMode, refs: [RefType; 2], mode_context: usize,
+  mv_stack: &[CandidateMV], mvs: [MotionVector; 2], filters: [FilterMode; 2],
+  blend: InterBlend,
+) -> (u32, u64) {
+  let header =
+    header_rate(fi, cw, bsize, tile_bo, mode, refs, mode_context, mv_stack);
+  let checkpoint = cw.checkpoint(&tile_bo, fi.sequence.chroma_sampling);
+  cw.bc.blocks.set_ref_frames(tile_bo, bsize, refs);
+  let mut w = WriterCounter::new();
+  let tell = w.tell_frac();
+  let ref_mvs = mv_stack
+    .first()
+    .map_or([MotionVector::default(); 2], |c| [c.this_mv, c.comp_mv]);
+  let precision = if fi.force_integer_mv != 0 {
+    MvSubpelPrecision::MV_SUBPEL_NONE
+  } else if fi.allow_high_precision_mv {
+    MvSubpelPrecision::MV_SUBPEL_HIGH_PRECISION
+  } else {
+    MvSubpelPrecision::MV_SUBPEL_LOW_PRECISION
+  };
+  if matches!(
+    mode,
+    PredictionMode::NEWMV
+      | PredictionMode::NEW_NEWMV
+      | PredictionMode::NEW_NEARESTMV
+  ) {
+    cw.write_mv(&mut w, mvs[0], ref_mvs[0], precision);
+  }
+  if matches!(mode, PredictionMode::NEW_NEWMV | PredictionMode::NEAREST_NEWMV)
+  {
+    cw.write_mv(&mut w, mvs[1], ref_mvs[1], precision);
+  }
+  let tools = CompoundTools::of(&fi.sequence);
+  if mode.is_compound() {
+    let equal = ref_distance(fi, refs[0]) == ref_distance(fi, refs[1]);
+    cw.write_compound_type(&mut w, tile_bo, bsize, blend, tools, equal);
+  } else if tools.interintra && interintra_allowed(bsize) {
+    cw.write_interintra(&mut w, bsize, blend);
+  }
+  if fi.is_filter_switchable
+    && mode.needs_interp_filter(bsize, refs, &fi.globalmv_transformation_type)
+  {
+    cw.write_interp_filters(&mut w, tile_bo, refs, filters);
+  }
+  let rate = header + ((w.tell_frac() - tell) << 6) as u32;
+  cw.rollback(&checkpoint);
+  motion_compensate(
+    fi, ts, cw, mode, refs, mvs, filters, bsize, tile_bo, true, blend,
+  );
+  (rate, visible_sse_raw(fi, ts, tile_bo, bsize).0)
+}
+
 /// A compound candidate the type search runs on.
 pub(super) struct CompoundCandidate {
   pub mode: PredictionMode,
@@ -367,11 +466,16 @@ pub(super) struct BlockSearch {
   model_prune: bool,
   /// disable_interinter_wedge_newmv_search = is_boosted_arf2_bwd_type ? 0 : 1
   wedge_newmv: bool,
+  /// txfm_rd_gate_level[TX_SEARCH_COMP_TYPE_MODE] = boosted ? 0 : 1
+  txfm_gate: bool,
+  /// ref_skip_rd[1]: the luma skip RD of the best mode so far.
+  skip_rd: i64,
+  model: Model,
 }
 
 impl BlockSearch {
   pub(super) fn new<T: Pixel>(
-    fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>,
+    fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, cw: &ContextWriter,
     tile_bo: TileBlockOffset, bsize: BlockSize, pyramid_depth: u64,
   ) -> Self {
     // frame_is_boosted and is_boosted_arf2_bwd_type: the top of the
@@ -384,7 +488,31 @@ impl BlockSearch {
       source_variance: source_variance(fi, ts, tile_bo, bsize),
       model_prune: !boosted,
       wedge_newmv: arf2,
+      txfm_gate: !boosted,
+      skip_rd: i64::MAX,
+      model: Model::new(fi, ts, cw, tile_bo, bsize),
     }
+  }
+
+  /// Whether a type whose luma skip RD is `skip_rd` goes on to the
+  /// transform estimate.
+  // libaom: prune_mode_by_skip_rd, check_txfm_eval (level 1, luma only)
+  fn txfm_gate(&self, bsize: BlockSize, skip_rd: i64) -> bool {
+    !self.txfm_gate
+      || check_txfm_eval(bsize, self.source_variance, self.skip_rd, skip_rd)
+  }
+
+  /// Whether the gate is on, so the best mode's skip RD is needed.
+  pub(super) const fn tracks_best_mode(&self) -> bool {
+    self.txfm_gate
+  }
+
+  /// Records the mode that became the best of the block: its rate in Q9
+  /// without the residual and the skip flag, and the luma SSE of its
+  /// prediction.
+  // libaom: motion_mode_rd, ref_skip_rd[1] = RDCOST(rate, sse_y << 4)
+  pub(super) fn set_best_mode(&mut self, rate: u32, sse: u64) {
+    self.skip_rd = self.model.rdcost(rate, sse << 4);
   }
 
   /// Records the type NEW_NEWMV chose for its pair.
@@ -553,10 +681,10 @@ pub(super) fn search_compound_type<T: Pixel>(
     }
     if tools.masked {
       // libaom: enable_wedge_interinter_search,
-      // disable_interinter_wedge_var_thresh 100; cmp_mode skips the wedge
-      // when NEW_NEWMV chose the average.
+      // disable_interinter_wedge_var_thresh 0 (speed 0); cmp_mode skips the
+      // wedge when NEW_NEWMV chose the average.
       if wedge_allowed(bsize)
-        && st.source_variance > 100
+        && st.source_variance > 0
         && !st.cmp_avg[refs[0] as usize][refs[1] as usize]
       {
         types.push(InterBlend::Wedge { index: 0, sign: false });
@@ -588,12 +716,21 @@ pub(super) fn search_compound_type<T: Pixel>(
           None => (cur_mv, rate_mv),
         };
         predict(ts, blend, mvs);
-        let (sse, n) = visible_sse(fi, ts, tile_bo, bsize);
-        let model_rd = model.cost(sse, n, type_rate + tmp_rate_mv);
-        let found = estimate_luma(fi, ts, cw, bsize, tile_bo, mode, f64::MAX)
-          .map(|(r, d)| {
-            (blend, rd(fi, type_rate + tmp_rate_mv + r, d), mvs, model_rd)
-          });
+        let (raw, n) = visible_sse_raw(fi, ts, tile_bo, bsize);
+        // libaom: prune_mode_by_skip_rd
+        let found = if st
+          .txfm_gate(bsize, model.rdcost(type_rate + rate_mv, raw << 4))
+        {
+          let sse = round_sse(raw, bit_depth);
+          let model_rd = model.cost(sse, n, type_rate + tmp_rate_mv);
+          estimate_luma(fi, ts, cw, bsize, tile_bo, mode, f64::MAX).map(
+            |(r, d)| {
+              (blend, rd(fi, type_rate + tmp_rate_mv + r, d), mvs, model_rd)
+            },
+          )
+        } else {
+          None
+        };
         // push_comp_avg_est_rd, prune_comp_eval_using_comp_avg_est_rd
         let est = found.map_or(f64::MAX, |f| f.1);
         let top = &mut st.top_comp_avg;
@@ -609,20 +746,28 @@ pub(super) fn search_compound_type<T: Pixel>(
         found
       }
       InterBlend::Distance => {
-        // SAH injects the distance type with the motion vectors of the
-        // average; libaom: the skip_mv_refinement_for_avg_distwtd branch.
-        let thresh = best_rd.min(rd_thresh) - mode_rd;
-        if thresh < 0. {
-          None
-        } else {
-          predict(ts, blend, cur_mv);
-          let (sse, n) = visible_sse(fi, ts, tile_bo, bsize);
-          let model_rd = model.cost(sse, n, type_rate + rate_mv);
-          estimate_luma(fi, ts, cw, bsize, tile_bo, mode, thresh).map(
+        // enable_fast_compound_mode_search 1 refines the distance type with
+        // seg_mask fwd_offset * 4 and estimates without a threshold.
+        let (mvs, tmp_rate_mv) = match me {
+          Some(me) => {
+            let mask = distance_refine_mask(distance_weight(fi, refs), w * h);
+            me.interinter(mode, cur_mv, Some(&mask))
+          }
+          None => (cur_mv, rate_mv),
+        };
+        predict(ts, blend, mvs);
+        let (raw, n) = visible_sse_raw(fi, ts, tile_bo, bsize);
+        // libaom: prune_mode_by_skip_rd
+        if st.txfm_gate(bsize, model.rdcost(type_rate + rate_mv, raw << 4)) {
+          let sse = round_sse(raw, bit_depth);
+          let model_rd = model.cost(sse, n, type_rate + tmp_rate_mv);
+          estimate_luma(fi, ts, cw, bsize, tile_bo, mode, f64::MAX).map(
             |(r, d)| {
-              (blend, rd(fi, type_rate + rate_mv + r, d), cur_mv, model_rd)
+              (blend, rd(fi, type_rate + tmp_rate_mv + r, d), mvs, model_rd)
             },
           )
+        } else {
+          None
         }
       }
       InterBlend::Wedge { .. } | InterBlend::DiffWtd { .. } => {
@@ -646,22 +791,26 @@ pub(super) fn search_compound_type<T: Pixel>(
         let p1: Vec<i32> =
           t2.iter().map(|&t| intermediate_to_pixel(t, bit_depth)).collect();
         // pick_interinter_wedge, pick_interinter_seg
-        let (blend, pick_rd) = match blend {
+        let (blend, pick_rd, cur_sse) = match blend {
           InterBlend::Wedge { .. } => {
-            let (index, sign, pick_rd) =
+            let (index, sign, pick_rd, sse) =
               pick_wedge(fi, ts, cw, tile_bo, bsize, &model, &p0, &p1);
-            (InterBlend::Wedge { index, sign }, pick_rd)
+            (InterBlend::Wedge { index, sign }, pick_rd, sse)
           }
           _ => {
-            let inverse =
-              pick_interinter_seg(fi, ts, cw, tile_bo, bsize, &p0, &p1);
-            (InterBlend::DiffWtd { inverse }, i64::MAX)
+            let (inverse, pick_rd, sse) =
+              pick_interinter_seg(fi, ts, tile_bo, bsize, &model, &p0, &p1);
+            (InterBlend::DiffWtd { inverse }, pick_rd, sse)
           }
         };
         let rs2 = rate(cw, blend);
         let best_rd_cur =
           pick_rd.saturating_add(model.rdcost(rs2 + rate_mv, 0));
         if rd(fi, rs2 + mode_rate, ScaledDistortion::zero()) > thresh {
+          continue;
+        }
+        // skip_rd_cur, check_txfm_eval
+        if !st.txfm_gate(bsize, model.rdcost(rs2 + rate_mv, cur_sse << 4)) {
           continue;
         }
         let mask = match blend {
@@ -758,15 +907,25 @@ pub(super) struct CompoundChoice {
 /// that RD without the index rate.
 // libaom: pick_wedge (fast_wedge_sign_estimate 0),
 // av1_wedge_compute_delta_squares, av1_wedge_sign_from_residuals
+// The SSE is that of the chosen wedge, rounded to eight-bit scale.
 #[allow(clippy::too_many_arguments)]
 fn pick_wedge<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, cw: &ContextWriter,
   tile_bo: TileBlockOffset, bsize: BlockSize, model: &Model, p0: &[i32],
   p1: &[i32],
-) -> (u8, bool, i64) {
+) -> (u8, bool, i64, u64) {
+  let src = source_luma(ts, tile_bo, bsize.width(), bsize.height());
+  let idx_cost = |index: u8| {
+    symbol_cost_q9(&cw.fc.wedge_idx_cdf[bsize as usize], usize::from(index))
+  };
+  pick_wedge_from(&src, p0, p1, bsize, fi.sequence.bit_depth, model, idx_cost)
+}
+
+fn pick_wedge_from(
+  src: &[i32], p0: &[i32], p1: &[i32], bsize: BlockSize, bit_depth: usize,
+  model: &Model, idx_cost: impl Fn(u8) -> u32,
+) -> (u8, bool, i64, u64) {
   let (w, h) = (bsize.width(), bsize.height());
-  let bit_depth = fi.sequence.bit_depth;
-  let src = source_luma(ts, tile_bo, w, h);
   let residual0: Vec<i16> =
     src.iter().zip(p0).map(|(&s, &p)| (s - p) as i16).collect();
   let residual1: Vec<i16> =
@@ -785,10 +944,7 @@ fn pick_wedge<T: Pixel>(
         .clamp(i16::MIN.into(), i16::MAX.into())
     })
     .collect();
-  let idx_cost = |index: u8| {
-    symbol_cost_q9(&cw.fc.wedge_idx_cdf[bsize as usize], usize::from(index))
-  };
-  let mut best = (i64::MAX, 0u8, false);
+  let mut best = (i64::MAX, 0u8, false, 0u64);
   for index in 0..16u8 {
     let m = wedge_mask(bsize, false, index.into());
     let acc: i64 =
@@ -801,29 +957,37 @@ fn pick_wedge<T: Pixel>(
     );
     let cost = model.cost(sse, w * h, idx_cost(index));
     if cost < best.0 {
-      best = (cost, index, sign);
+      best = (cost, index, sign, sse);
     }
   }
-  let (cost, index, sign) = best;
-  (index, sign, cost - model.rdcost(idx_cost(index), 0))
+  let (cost, index, sign, sse) = best;
+  (index, sign, cost - model.rdcost(idx_cost(index), 0), sse)
 }
 
-/// Whether the inverse difference-weighted mask is the better one.
+/// Whether the inverse difference-weighted mask is the better one, with its
+/// model RD and SSE.
 // libaom: pick_interinter_seg, get_inter_predictors_masked_compound
+// The SSE is that of the chosen mask, rounded to eight-bit scale.
+#[allow(clippy::too_many_arguments)]
 fn pick_interinter_seg<T: Pixel>(
-  fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, cw: &ContextWriter,
-  tile_bo: TileBlockOffset, bsize: BlockSize, p0: &[i32], p1: &[i32],
-) -> bool {
+  fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, tile_bo: TileBlockOffset,
+  bsize: BlockSize, model: &Model, p0: &[i32], p1: &[i32],
+) -> (bool, i64, u64) {
+  let src = source_luma(ts, tile_bo, bsize.width(), bsize.height());
+  pick_seg_from(&src, p0, p1, bsize, fi.sequence.bit_depth, model)
+}
+
+fn pick_seg_from(
+  src: &[i32], p0: &[i32], p1: &[i32], bsize: BlockSize, bit_depth: usize,
+  model: &Model,
+) -> (bool, i64, u64) {
   let (w, h) = (bsize.width(), bsize.height());
-  let bit_depth = fi.sequence.bit_depth;
-  let src = source_luma(ts, tile_bo, w, h);
   let residual1: Vec<i16> =
     src.iter().zip(p1).map(|(&s, &p)| (s - p) as i16).collect();
   let diff10: Vec<i16> =
     p1.iter().zip(p0).map(|(&a, &b)| (a - b) as i16).collect();
-  let model = Model::new(fi, ts, cw, tile_bo, bsize);
   let mut mask = vec![0u8; w * h];
-  let mut best = (i64::MAX, false);
+  let mut best = (i64::MAX, false, 0u64);
   for inverse in [false, true] {
     diffwtd_mask_pixels(&mut mask, p0, p1, inverse, bit_depth);
     let sse = round_sse(
@@ -832,10 +996,10 @@ fn pick_interinter_seg<T: Pixel>(
     );
     let cost = model.cost(sse, w * h, 0);
     if cost < best.0 {
-      best = (cost, inverse);
+      best = (cost, inverse, sse);
     }
   }
-  best.1
+  (best.1, best.0, best.2)
 }
 
 const II_MODES: [InterIntraMode; 4] = [
@@ -1043,5 +1207,106 @@ pub(super) fn search_interintra<T: Pixel>(
   match wedge_rd {
     Some(wedge_rd) if wedge_rd < smooth_rd => Some((wedge, wedge_mvs)),
     _ => Some((smooth, mvs)),
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::compound::dist_wtd_weight;
+
+  // Thresholds worked by hand from libaom check_txfm_eval at level 1 with
+  // is_luma_only 1: aggr 4, times scale 4 when best_skip_rd exceeds
+  // source_variance << (num_pels_log2 + RDDIV_BITS), and mul 32 >> 6.
+  #[test]
+  fn txfm_gate_matches_check_txfm_eval() {
+    let b8 = BlockSize::BLOCK_8X8;
+    assert!(check_txfm_eval(b8, 10, i64::MAX, i64::MAX - 1));
+    // 10 << 13 = 81920 >= 50000: aggr 4, thresh 100000
+    assert!(check_txfm_eval(b8, 10, 50_000, 100_000));
+    assert!(!check_txfm_eval(b8, 10, 50_000, 100_001));
+    // 100000 > 81920: aggr 16, thresh 800000
+    assert!(check_txfm_eval(b8, 10, 100_000, 800_000));
+    assert!(!check_txfm_eval(b8, 10, 100_000, 800_001));
+    // The unsigned int shift wraps: 8192 << 19 is 0 at 32 bits, so a best
+    // skip RD of 1 takes aggr 16, thresh 8.
+    let b64 = BlockSize::BLOCK_64X64;
+    assert!(check_txfm_eval(b64, 8192, 1, 8));
+    assert!(!check_txfm_eval(b64, 8192, 1, 9));
+  }
+
+  // libaom av1_dist_wtd_comp_weight_assign: fwd_offset weights the first
+  // prediction; quant_dist_lookup_table gives 7 for equal distances and 11
+  // when the first reference is at half the distance of the second.
+  #[test]
+  fn distance_refine_mask_is_fwd_offset_times_four() {
+    assert_eq!(distance_refine_mask(dist_wtd_weight(1, 1), 3), vec![28; 3]);
+    assert_eq!(distance_refine_mask(dist_wtd_weight(1, 2), 2), vec![44; 2]);
+    assert_eq!(distance_refine_mask(dist_wtd_weight(2, 1), 1), vec![20]);
+  }
+
+  fn fixture(bit_depth: usize) -> (Vec<i32>, Vec<i32>, Vec<i32>) {
+    let max = (1i32 << bit_depth) - 1;
+    let px = |seed: i32, i: i32| ((i * seed + (i * i) % 37) * 7) % (max + 1);
+    let src = (0..64).map(|i| px(13, i)).collect();
+    let p0 = (0..64).map(|i| px(11, i)).collect();
+    let p1 = (0..64).map(|i| px(17, i + 3)).collect();
+    (src, p0, p1)
+  }
+
+  fn residuals(src: &[i32], p0: &[i32], p1: &[i32]) -> (Vec<i16>, Vec<i16>) {
+    let r1 = src.iter().zip(p1).map(|(&s, &p)| (s - p) as i16).collect();
+    let d10 = p1.iter().zip(p0).map(|(&a, &b)| (a - b) as i16).collect();
+    (r1, d10)
+  }
+
+  // libaom pick_interinter_seg: the lower model RD of the two masks, the
+  // first on a tie, with *best_sse that mask's SSE after bd_round.
+  #[test]
+  fn pick_seg_returns_model_rd_and_sse() {
+    let bsize = BlockSize::BLOCK_8X8;
+    for bit_depth in [8, 10] {
+      let model = Model { rdmult: 3000, qstep: 40, bsize };
+      let (src, p0, p1) = fixture(bit_depth);
+      let (r1, d10) = residuals(&src, &p0, &p1);
+      let each = [false, true].map(|inverse| {
+        let mut mask = vec![0u8; 64];
+        diffwtd_mask_pixels(&mut mask, &p0, &p1, inverse, bit_depth);
+        let sse =
+          round_sse(wedge_sse_from_residuals(&r1, &d10, &mask), bit_depth);
+        (inverse, model.cost(sse, 64, 0), sse)
+      });
+      let want = if each[1].1 < each[0].1 { each[1] } else { each[0] };
+      assert_eq!(
+        pick_seg_from(&src, &p0, &p1, bsize, bit_depth, &model),
+        want,
+        "{bit_depth}"
+      );
+    }
+  }
+
+  // libaom pick_wedge: returns best_rd less the chosen index rate, with
+  // *best_sse the chosen wedge's SSE after bd_round.
+  #[test]
+  fn pick_wedge_returns_model_rd_and_sse() {
+    let bsize = BlockSize::BLOCK_8X8;
+    let idx_cost = |index: u8| 300 + 40 * u32::from(index);
+    for bit_depth in [8, 10] {
+      let model = Model { rdmult: 3000, qstep: 40, bsize };
+      let (src, p0, p1) = fixture(bit_depth);
+      let (r1, d10) = residuals(&src, &p0, &p1);
+      let (index, sign, rd, sse) =
+        pick_wedge_from(&src, &p0, &p1, bsize, bit_depth, &model, idx_cost);
+      let mask = wedge_mask(bsize, sign, index.into());
+      let want_sse =
+        round_sse(wedge_sse_from_residuals(&r1, &d10, mask), bit_depth);
+      assert_eq!(sse, want_sse, "{bit_depth}");
+      assert_eq!(
+        rd,
+        model.cost(sse, 64, idx_cost(index))
+          - model.rdcost(idx_cost(index), 0),
+        "{bit_depth}"
+      );
+    }
   }
 }

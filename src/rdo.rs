@@ -1550,11 +1550,39 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
       compound_search::BlockSearch::new(
         fi,
         ts,
+        cw,
         tile_bo,
         bsize,
         inter_cfg.pyramid_depth,
       )
     });
+  // libaom: motion_mode_rd keeps ref_skip_rd for the best mode so far.
+  let track = |ts: &mut TileStateMut<'_, T>,
+               cw: &mut ContextWriter,
+               st: &mut Option<compound_search::BlockSearch>,
+               mode,
+               i: usize,
+               mvs,
+               filters,
+               blend| {
+    if let Some(st) = st.as_mut().filter(|st| st.tracks_best_mode()) {
+      let (rate, sse) = compound_search::inter_mode_skip_rd(
+        fi,
+        ts,
+        cw,
+        bsize,
+        tile_bo,
+        mode,
+        ref_frames_set[i],
+        mode_contexts[i],
+        &mv_stacks[i],
+        mvs,
+        filters,
+        blend,
+      );
+      st.set_best_mode(rate, sse);
+    }
+  };
   let mut scratch = fi
     .is_filter_switchable
     .then(|| Plane::new(bsize.width(), bsize.height(), 0, 0, 0, 0));
@@ -1656,6 +1684,7 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
     };
     if let Some((blend, mvs)) = chosen {
       if evaluate(ts, cw, &mut best, mode, i, mvs, ranked[0], blend) {
+        track(ts, cw, &mut block_search, mode, i, mvs, ranked[0], blend);
         refine = Some((mode, i, mvs, ranked.clone(), blend));
       }
     }
@@ -1675,6 +1704,7 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
         block_search.as_ref().unwrap(),
       ) {
         if evaluate(ts, cw, &mut best, mode, i, mvs, ranked[0], blend) {
+          track(ts, cw, &mut block_search, mode, i, mvs, ranked[0], blend);
           refine = Some((mode, i, mvs, ranked, blend));
         }
       }
@@ -1682,7 +1712,9 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
   }
   if let Some((mode, i, mvs, ranked, blend)) = refine {
     for &pair in &ranked[1..] {
-      evaluate(ts, cw, &mut best, mode, i, mvs, pair, blend);
+      if evaluate(ts, cw, &mut best, mode, i, mvs, pair, blend) {
+        track(ts, cw, &mut block_search, mode, i, mvs, pair, blend);
+      }
     }
   }
 
