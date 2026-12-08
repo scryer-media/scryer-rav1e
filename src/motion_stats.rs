@@ -65,6 +65,20 @@ const DEFAULT_OBMC_PROBS: [[u8; BLOCK_SIZES_ALL]; FRAME_UPDATE_TYPES] = [
   ],
 ];
 
+/// How many translation candidates, best RD first, go on to the OBMC search.
+/// `None` searches OBMC for every candidate: key frames and altrefs.
+///
+/// libaom: motion_mode_for_winner_cand at speed 2, num_winner_motion_modes
+pub fn motion_mode_winners<T: Pixel>(
+  fi: &FrameInvariants<T>,
+) -> Option<usize> {
+  match update_type(fi) {
+    KF_UPDATE | ARF_UPDATE => None,
+    INTNL_ARF_UPDATE => Some(10),
+    _ => Some(3),
+  }
+}
+
 /// The statistics a frame's search reads from the frames coded before it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrameMotionStats {
@@ -246,6 +260,17 @@ mod tests {
     fi.frame_type = frame_type;
     fi.pyramid_level = pyramid_level;
     fi
+  }
+
+  // libaom: motion_mode_for_winner_cand is off on boosted frames, 1 on
+  // internal altrefs and 2 on leaves at speed 2.
+  #[test]
+  fn obmc_winners_follow_the_update_type() {
+    assert_eq!(motion_mode_winners(&frame(FrameType::KEY, 0)), None);
+    assert_eq!(motion_mode_winners(&frame(FrameType::INTER, 0)), None);
+    assert_eq!(motion_mode_winners(&frame(FrameType::INTER, 1)), Some(10));
+    assert_eq!(motion_mode_winners(&frame(FrameType::INTER, 2)), Some(3));
+    assert_eq!(motion_mode_winners(&frame(FrameType::INTER, 3)), Some(3));
   }
 
   // libaom: update_obmc_frameprobs halves the distance to each frame's rate.
