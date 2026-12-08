@@ -137,7 +137,7 @@ impl QuantizationContext {
       (lambda * plane_mult * weight / 100 + 2) >> tune.rshift.max(2);
     let steps =
       [u32::from(self.dc_quant.get()), u32::from(self.ac_quant.get())];
-    let mut model = create_model();
+    let model = create_model();
     let mut levels = [0; TX_PAD_2D];
     let padded =
       |pos: usize| pos + pos / tx_size.height().min(32) * TX_PAD_HOR;
@@ -281,16 +281,15 @@ impl QuantizationContext {
 mod tests {
   use super::*;
   use crate::context::*;
-  use crate::ec::WriterCounter;
   use crate::predict::PredictionMode;
 
   fn model(tx: TxSize, ty: TxType) -> CoeffRateModel {
     let mut frame = FrameBlocks::new(16, 16);
     let mut blocks = frame.as_tile_blocks_mut();
     let mut fc = CDFContext::new(100);
-    let cw = ContextWriter::new(&mut fc, BlockContext::new(&mut blocks));
+    let mut cw = ContextWriter::new(&mut fc, BlockContext::new(&mut blocks));
+    cw.refresh_coeff_costs();
     cw.coeff_rate_model(
-      &WriterCounter::new(),
       0,
       TileBlockOffset(BlockOffset { x: 0, y: 0 }),
       PredictionMode::DC_PRED,
@@ -679,10 +678,10 @@ mod tests {
               square(i64::from(c) - i64::from(*r)) - square(i64::from(c))
             })
             .sum();
-          let adaptive = sse as f64 / 64.0
-            + lambda * f64::from(rate.total_cost(q, end(q)))
+          let block = sse as f64 / 64.0
+            + lambda * f64::from(rate.txb_cost(q, end(q)))
               / (1 << COEFF_RATE_BITS) as f64;
-          let mut model = model(tx, ty);
+          let model = model(tx, ty);
           let mut levels = [0; TX_PAD_2D];
           for (pos, &v) in q.iter().enumerate() {
             levels[pos + pos / tx.height().min(32) * TX_PAD_HOR] =
@@ -703,7 +702,7 @@ mod tests {
               );
             }
           }
-          (adaptive, rd_cost(frozen, sse, (test_lambda(lambda) * 17 + 2) >> 2))
+          (block, rd_cost(frozen, sse, (test_lambda(lambda) * 17 + 2) >> 2))
         };
         let selected = cost(&q);
         // SAH: svt_av1_optimize_b, libaom: av1_optimize_txb. Levels only move
@@ -719,12 +718,12 @@ mod tests {
         if reachable {
           others.push(("scalar", cost(&baseline)));
         }
-        // The search prices levels with the block-start costs, as the
-        // references do. Adaptation within the block can reorder candidates,
-        // so the adaptive measure is only bounded when rate is free.
+        // The block measure adds the transform type, which the search does
+        // not price, and uses unrounded lambda, so it is only bounded when
+        // rate is free.
         for (name, other) in others {
           assert!((lambda != 0.0 || selected.0 <= other.0) && selected.1 <= other.1,
-            "{tx:?} {ty:?} {depth}-bit lambda={lambda}, (adaptive, frozen): selected={selected:?}, {name}={other:?}");
+            "{tx:?} {ty:?} {depth}-bit lambda={lambda}, (block, frozen): selected={selected:?}, {name}={other:?}");
         }
       }
     }

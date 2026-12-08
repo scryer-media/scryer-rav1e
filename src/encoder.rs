@@ -2032,7 +2032,6 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
   let eob = if optimize {
     let rate = || {
       cw.coeff_rate_model(
-        w,
         p,
         tx_bo,
         mode,
@@ -2102,7 +2101,19 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
   {
     debug_assert!((((fi.w_in_b - frame_bo.0.x) << MI_SIZE_LOG2) >> xdec) >= 4);
     debug_assert!((((fi.h_in_b - frame_bo.0.y) << MI_SIZE_LOG2) >> ydec) >= 4);
-    cw.write_coeffs_lv_map(
+    // libaom: av1_cost_coeffs_txb. With coefficient optimization, RDO prices
+    // coefficients from the superblock's tables; the coded stream does not
+    // change.
+    let write = if fi.config.coeff_opt
+      && rdo_type != RDOType::Encode
+      && w.counts_only()
+    {
+      ContextWriter::count_coeffs_lv_map
+    } else {
+      ContextWriter::write_coeffs_lv_map
+    };
+    write(
+      cw,
       w,
       p,
       tx_bo,
@@ -4585,6 +4596,9 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
 
     for sbx in 0..ts.sb_width {
       cw.fc_log.clear();
+      if fi.config.coeff_opt {
+        cw.refresh_coeff_costs();
+      }
 
       let tile_sbo = TileSuperBlockOffset(SuperBlockOffset { x: sbx, y: sby });
       let mut sbs_qe = SBSQueueEntry {

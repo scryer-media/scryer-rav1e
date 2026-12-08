@@ -72,8 +72,8 @@ pub trait Writer {
     &mut self, s: u32, cdf: CDFOffset<CDF_LEN>, log: &mut CDFContextLog,
     fc: &mut CDFContext,
   );
-  /// Start an independent bit counter at the current arithmetic range.
-  fn fork_counter(&self) -> WriterBase<WriterCounter>;
+  /// Whether this writer only counts bits and is never replayed or coded.
+  fn counts_only(&self) -> bool;
   /// Write a bool using passed in probability
   fn bool(&mut self, val: bool, f: u16);
   /// Write a single bit with flat probability
@@ -132,6 +132,10 @@ pub trait Writer {
 pub trait StorageBackend {
   /// Record which filter symbol was just stored, if the backend retains tokens.
   fn tag_interp_filter(&mut self, _mask: u16) {}
+  /// Whether the backend keeps no tokens and produces no bitstream.
+  fn is_counter(&self) -> bool {
+    false
+  }
   /// Store partially-computed range code into given storage backend
   fn store(&mut self, fl: u16, fh: u16, nms: u16);
   /// Return bit-length of encoded stream to date
@@ -221,6 +225,10 @@ impl WriterEncoder {
 /// The Counter stores nothing we write to it, it merely counts the
 /// bit usage like in an Encoder for cost analysis.
 impl StorageBackend for WriterBase<WriterCounter> {
+  #[inline]
+  fn is_counter(&self) -> bool {
+    true
+  }
   #[inline]
   fn store(&mut self, fl: u16, fh: u16, nms: u16) {
     let (_l, r) = self.lr_compute(fl, fh, nms);
@@ -448,15 +456,6 @@ impl<S> WriterBase<S> {
   }
 }
 
-impl WriterBase<WriterCounter> {
-  /// Arithmetic position used for sub-bit differences within a block. The
-  /// constant fake-bit offset cancels between the two counter snapshots.
-  pub(crate) fn position<const PRECISION: u8>(&mut self) -> u64 {
-    (u64::from(self.tell()) << PRECISION)
-      - u64::from(Self::log_range::<PRECISION>(u32::from(self.rng)))
-  }
-}
-
 /// Replay implementation specific to the Recorder
 impl WriterBase<WriterRecorder> {
   pub(crate) fn interp_filter_mask(&self) -> u16 {
@@ -556,10 +555,8 @@ where
   fn mark_interp_filter(&mut self, filter: u8) {
     self.tag_interp_filter(1 << filter);
   }
-  fn fork_counter(&self) -> WriterBase<WriterCounter> {
-    let mut counter = WriterCounter::new();
-    counter.rng = self.rng;
-    counter
+  fn counts_only(&self) -> bool {
+    self.is_counter()
   }
 
   /// Encode a single binary value.
@@ -853,8 +850,8 @@ where
   fn tell(&mut self) -> u32 {
     // The 10 here counteracts the offset of -9 baked into cnt, and adds 1 extra
     // bit, which we reserve for terminating the stream.
+    // Added rate estimates count once, in `tell_frac`.
     (((self.stream_bits()) as i32) + (self.cnt as i32) + 10) as u32
-      + (self.fake_bits_frac >> 8)
   }
   /// Returns the number of bits "used" by the encoded symbols so far.
   /// This same number can be computed in either the encoder or the
