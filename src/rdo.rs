@@ -727,16 +727,19 @@ pub fn block_lambda<T: Pixel>(
 }
 
 /// The motion search lambda of a coding block in mode decision: the frame's
-/// motion search lambda times the block's ratio of [`block_lambda`] to the
-/// frame lambda. It is `fi.me_lambda` without variance boost and `sah_tune`.
-/// The lookahead and tile motion searches keep the frame's lambda.
-// SAH: svt_aom_set_tuned_blk_lambda (fast_lambda_md and full_lambda_md take
-// the same factor), md_full_pel_search, md_sub_pel_search,
-// svt_init_mv_cost_params
+/// motion search lambda times the frame-level factors of `sah_tune` and the
+/// block's ratio of [`block_lambda`] to the frame lambda. It is
+/// `fi.me_lambda` without variance boost and `sah_tune`. The lookahead and
+/// tile motion searches keep the frame's lambda.
+// SAH: av1_lambda_assign_md, svt_aom_set_tuned_blk_lambda (fast_lambda_md
+// and full_lambda_md take the same factors), md_full_pel_search,
+// md_sub_pel_search, svt_init_mv_cost_params
 pub fn md_me_lambda<T: Pixel>(
   fi: &FrameInvariants<T>, frame_bo: PlaneBlockOffset, bsize: BlockSize,
 ) -> f64 {
-  fi.me_lambda * (block_lambda(fi, frame_bo, bsize) / fi.lambda)
+  fi.me_lambda
+    * crate::encoder::md_me_lambda_factor(fi)
+    * (block_lambda(fi, frame_bo, bsize) / fi.lambda)
 }
 
 /// `scale` with the motion search factor of the 64x64 block at `frame_bo`.
@@ -3771,9 +3774,10 @@ mod block_lambda_test {
     // lambda is 4.0 * 256 * 0.5 = 512; the distortion scales 13981 and 20972
     // give 512 * 16384 / 13981 = 600.0005 and 512 * 16384 / 20972 = 399.99,
     // truncated to 600 and 399 (SAH: 512 * 150 >> 7 = 600, 512 * 100 >> 7 =
-    // 400).
+    // 400). Picture qp 0 has no lambda weight.
     let mut fi = frame(true, false);
     fi.me_lambda = 4.0;
+    fi.base_q_idx = 0;
     assert_eq!(md_sad_lambdas(&fi), [512, 600, 399]);
     // Without sah_tune the factor does not apply: the frame's lambda.
     let mut fi = frame(false, false);
@@ -3783,6 +3787,34 @@ mod block_lambda_test {
     for x in [0, 16, 32] {
       assert_eq!(md_me_lambda(&fi, bo(x), BlockSize::BLOCK_64X64), 4.0);
     }
+  }
+
+  #[test]
+  fn md_motion_search_takes_the_frame_factors() {
+    // SAH: av1_lambda_assign_md weighs fast_lambda_md by 138 / 128 on
+    // frames that reference intra lambdas and by the lambda weight, 150 / 128
+    // at picture qp 25: 512 * 20700 / 16384 = 646.875, truncated to 646
+    // (SAH: (512 * 138 >> 7) * 150 >> 7 = 646). The block factors then give
+    // 646.875 * 16384 / 13981 = 758.06 and 646.875 * 16384 / 20972 = 505.36
+    // (SAH truncates first: 646 * 150 >> 7 = 757, 646 * 100 >> 7 = 504).
+    let with_frame_factors = |sah_tune| {
+      let mut fi = frame(sah_tune, false);
+      fi.me_lambda = 4.0;
+      fi.base_q_idx = 100;
+      fi.coded_frame_data.as_mut().unwrap().ref_intra_lambda = true;
+      fi
+    };
+    assert_eq!(md_sad_lambdas(&with_frame_factors(true)), [646, 758, 505]);
+    // Without sah_tune neither the frame nor the block factors apply.
+    assert_eq!(md_sad_lambdas(&with_frame_factors(false)), [512; 3]);
+    // Tuned block lambdas start from the picture lambda, without the frame
+    // factors.
+    let mut fi = with_frame_factors(true);
+    fi.sb_quantizers = Some(Arc::new(crate::variance_boost::SbQuantizers {
+      block_scale: Some(Vec::new()),
+      ..Default::default()
+    }));
+    assert_eq!(crate::encoder::md_me_lambda_factor(&fi), 1.0);
   }
 }
 

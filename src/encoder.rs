@@ -1883,19 +1883,41 @@ fn block_lambda_tuning<T: Pixel>(fi: &FrameInvariants<T>) -> bool {
 // SAH: av1_lambda_assign_md, svt_aom_lambda_assign
 fn sah_frame_lambda<T: Pixel>(fi: &FrameInvariants<T>) -> f64 {
   let mut lambda = picture_rd_mult(fi);
-  if !block_lambda_tuning(fi) {
-    if fi.coded_frame_data.as_ref().is_some_and(|data| data.ref_intra_lambda) {
-      lambda = (lambda * 138) >> 7;
-    }
-    if let Some(weight) =
-      crate::sah_tune::lambda_weight(fi.base_q_idx, fi.intra_only)
-    {
-      lambda = (lambda * weight) >> 7;
-    }
+  for factor in sah_md_lambda_factors(fi) {
+    lambda = (lambda * factor) >> 7;
   }
   lambda <<= 2 * (fi.sequence.bit_depth - 8);
   // SAH: RDCOST. Distortion in Q4 is scaled by 2^7 and rate is in Q9.
   lambda as f64 / f64::from(16 * 128)
+}
+
+/// The frame-level factors, out of 128, that mode decision applies to its
+/// lambdas over the picture lambda: the reference-intra 138 and the lambda
+/// weight. None where tuned block lambdas set the lambda.
+// SAH: av1_lambda_assign_md
+fn sah_md_lambda_factors<T: Pixel>(
+  fi: &FrameInvariants<T>,
+) -> impl Iterator<Item = u64> {
+  let apply = !block_lambda_tuning(fi);
+  let ref_intra = apply
+    && fi.coded_frame_data.as_ref().is_some_and(|data| data.ref_intra_lambda);
+  let weight = apply
+    .then(|| crate::sah_tune::lambda_weight(fi.base_q_idx, fi.intra_only))
+    .flatten();
+  ref_intra.then_some(138).into_iter().chain(weight)
+}
+
+/// With `sah_tune`, the factor the mode decision motion search lambda takes
+/// over the frame's motion search lambda: the frame-level factors of
+/// [`sah_frame_lambda`]. The lookahead and tile motion searches do not take
+/// it. 1.0 without `sah_tune`.
+// SAH: av1_lambda_assign_md (fast_lambda_md and full_lambda_md take the
+// same factors)
+pub(crate) fn md_me_lambda_factor<T: Pixel>(fi: &FrameInvariants<T>) -> f64 {
+  if !fi.config.sah_tune {
+    return 1.0;
+  }
+  sah_md_lambda_factors(fi).map(|factor| factor as f64 / 128.0).product()
 }
 
 /// The motion search lambda factor of the 64x64 block at `bo`, out of 128.
@@ -5635,7 +5657,8 @@ pub fn encode_frame<T: Pixel>(
   if fi.config.coeff_opt || fi.config.sah_tune {
     prepare_lambda_modulation(fi, fs);
   }
-  // SAH: av1_lambda_assign_md. The search lambda keeps its own derivation.
+  // SAH: av1_lambda_assign_md. The frame's motion search lambda keeps its
+  // own derivation; mode decision's takes the same factors in md_me_lambda.
   if fi.config.sah_tune {
     fi.lambda = sah_frame_lambda(fi);
   }
