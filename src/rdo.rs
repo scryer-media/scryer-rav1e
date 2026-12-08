@@ -387,20 +387,6 @@ fn compute_distortion_with_luma<T: Pixel>(
     ) * fi.dist_scale[0];
   }
 
-  if fi.config.psy_rd {
-    distortion += psy_rd_distortion(
-      fi,
-      0,
-      &input_region,
-      &rec_region,
-      visible_w,
-      visible_h,
-      tx_size.width(),
-      tx_size.height(),
-      cb_scale,
-    ) * fi.dist_scale[0];
-  }
-
   if is_chroma_block
     && !luma_only
     && fi.sequence.chroma_sampling != ChromaSampling::Cs400
@@ -701,7 +687,7 @@ fn compute_tx_distortion<T: Pixel>(
 /// the 16x16 blocks the coding block covers. `None` without variance boost
 /// or per-superblock quantizers.
 // SAH: av1_lambda_assign_md, svt_aom_set_tuned_blk_lambda
-pub fn coding_block_scale<T: Pixel>(
+pub fn quantizer_block_scale<T: Pixel>(
   fi: &FrameInvariants<T>, frame_bo: PlaneBlockOffset, bsize: BlockSize,
 ) -> Option<DistortionScale> {
   let Some(sbq) = fi.sb_quantizers.as_deref() else {
@@ -715,8 +701,57 @@ pub fn coding_block_scale<T: Pixel>(
   Some(sbq.coding_block_scale(x, y, w, h).map_or(sb, |block| sb * block))
 }
 
-/// Compute a scaling factor to multiply the distortion of a block by,
-/// this factor is determined using temporal RDO.
+/// The mode decision distortion scale of a whole coding block: the
+/// quantizer scale of [`quantizer_block_scale`] and the motion search
+/// factor of its 64x64 block. `None` without variance boost or per-superblock
+/// quantizers.
+pub fn coding_block_scale<T: Pixel>(
+  fi: &FrameInvariants<T>, frame_bo: PlaneBlockOffset, bsize: BlockSize,
+) -> Option<DistortionScale> {
+  let scale = quantizer_block_scale(fi, frame_bo, bsize)?;
+  Some(with_me_lambda_scale(fi, frame_bo, scale))
+}
+
+/// The mode decision lambda of a coding block, for searches that rank raw
+/// distortion: the frame lambda divided by the scale mode decision applies
+/// to the block's distortion. It is the frame lambda without variance boost
+/// and `sah_tune`.
+// SAH: av1_lambda_assign_md, svt_aom_mode_decision_configure_sb,
+// svt_aom_set_tuned_blk_lambda (full_lambda_md)
+pub fn block_lambda<T: Pixel>(
+  fi: &FrameInvariants<T>, frame_bo: PlaneBlockOffset, bsize: BlockSize,
+) -> f64 {
+  coding_block_scale(fi, frame_bo, bsize)
+    .or_else(|| crate::encoder::me_lambda_scale(fi, frame_bo))
+    .map_or(fi.lambda, |scale| fi.lambda / f64::from(scale))
+}
+
+/// The motion search lambda of a coding block in mode decision: the frame's
+/// motion search lambda times the frame-level factors of `sah_tune` and the
+/// block's ratio of [`block_lambda`] to the frame lambda. It is
+/// `fi.me_lambda` without variance boost and `sah_tune`. The lookahead and
+/// tile motion searches keep the frame's lambda.
+// SAH: av1_lambda_assign_md, svt_aom_set_tuned_blk_lambda (fast_lambda_md
+// and full_lambda_md take the same factors), md_full_pel_search,
+// md_sub_pel_search, svt_init_mv_cost_params
+pub fn md_me_lambda<T: Pixel>(
+  fi: &FrameInvariants<T>, frame_bo: PlaneBlockOffset, bsize: BlockSize,
+) -> f64 {
+  fi.me_lambda
+    * crate::encoder::md_me_lambda_factor(fi)
+    * (block_lambda(fi, frame_bo, bsize) / fi.lambda)
+}
+
+/// `scale` with the motion search factor of the 64x64 block at `frame_bo`.
+fn with_me_lambda_scale<T: Pixel>(
+  fi: &FrameInvariants<T>, frame_bo: PlaneBlockOffset, scale: DistortionScale,
+) -> DistortionScale {
+  crate::encoder::me_lambda_scale(fi, frame_bo).map_or(scale, |me| scale * me)
+}
+
+/// Compute a scaling factor to multiply the distortion of a block by in
+/// mode decision. It is the frame's scale from [`frame_distortion_scale`]
+/// with the motion search factor of the block's 64x64 block.
 ///
 /// # Panics
 ///
@@ -725,13 +760,30 @@ pub fn coding_block_scale<T: Pixel>(
 pub fn distortion_scale<T: Pixel>(
   fi: &FrameInvariants<T>, frame_bo: PlaneBlockOffset, bsize: BlockSize,
 ) -> DistortionScale {
-  let x = frame_bo.0.x >> IMPORTANCE_BLOCK_TO_BLOCK_SHIFT;
-  let y = frame_bo.0.y >> IMPORTANCE_BLOCK_TO_BLOCK_SHIFT;
-
-  // Variance boost replaces the temporal scales below.
+  // Variance boost replaces the temporal scales.
   if let Some(scale) = coding_block_scale(fi, frame_bo, bsize) {
     return scale;
   }
+  with_me_lambda_scale(
+    fi,
+    frame_bo,
+    frame_distortion_scale(fi, frame_bo, bsize),
+  )
+}
+
+/// The temporal RDO scale of a block, without the per-block lambda
+/// modulation of mode decision.
+///
+/// # Panics
+///
+/// - If called with `bsize` of 8x8 or smaller
+/// - If the coded frame data doesn't exist on the `FrameInvariants`
+pub fn frame_distortion_scale<T: Pixel>(
+  fi: &FrameInvariants<T>, frame_bo: PlaneBlockOffset, bsize: BlockSize,
+) -> DistortionScale {
+  let x = frame_bo.0.x >> IMPORTANCE_BLOCK_TO_BLOCK_SHIFT;
+  let y = frame_bo.0.y >> IMPORTANCE_BLOCK_TO_BLOCK_SHIFT;
+
   if !fi.config.temporal_rdo() {
     return DistortionScale::default();
   }
@@ -1713,12 +1765,11 @@ fn rank_interp_filters<T: Pixel>(
   let norm = 1u64 << (2 * (depth - 8));
   let width = bsize.width();
   let height = bsize.height();
-  // The model uses the frame quantizer; with variance boost the lambda is
-  // the coding block's.
-  // SAH: model_rd_for_sb, interpolation_filter_search
+  // The model uses the frame quantizer; the lambda is the coding block's,
+  // with its superblock quantizer and motion search factor.
+  // SAH: model_rd_for_sb, interpolation_filter_search, update_lambda
   let frame_lambda =
-    coding_block_scale(fi, ts.to_frame_block_offset(tile_bo), bsize)
-      .map_or(fi.lambda, |scale| fi.lambda / f64::from(scale));
+    block_lambda(fi, ts.to_frame_block_offset(tile_bo), bsize);
   let qstep = u64::from(crate::quantize::ac_q(fi.base_q_idx, 0, depth).get())
     >> (depth - 5);
   let psy = fi.config.psy_rd.then(|| {
@@ -1874,6 +1925,8 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
       pmv[1] = mv_stack[1].this_mv;
     }
 
+    // SAH: md_full_pel_search, md_sub_pel_search
+    let me_lambda = md_me_lambda(fi, ts.to_frame_block_offset(tile_bo), bsize);
     let res = estimate_motion(
       fi,
       ts,
@@ -1885,7 +1938,7 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
       MVSamplingMode::CORNER { right: true, bottom: true },
       false,
       0,
-      None,
+      Some((me_lambda * 256.0 * 0.5) as u32),
     )
     .unwrap_or_else(MotionSearchResult::empty);
 
@@ -3588,6 +3641,183 @@ mod intra_prune_test {
   }
 }
 
+#[cfg(test)]
+mod psy_rd_test {
+  use super::*;
+  use crate::encoder::{FrameState, Sequence};
+  use std::sync::Arc;
+
+  #[test]
+  fn psy_rd_adds_the_luma_term_once() {
+    let (w, h) = (64, 64);
+    let invariants = |psy_rd: bool| {
+      let config = EncoderConfig {
+        width: w,
+        height: h,
+        chroma_sampling: ChromaSampling::Cs400,
+        psy_rd,
+        ..EncoderConfig::with_speed_preset(2)
+      };
+      let seq = Arc::new(Sequence::new(&config));
+      FrameInvariants::<u8>::new_key_frame(
+        Arc::new(config),
+        seq,
+        0,
+        Box::new([]),
+      )
+    };
+    let (fi, fi_psy) = (invariants(false), invariants(true));
+
+    // A textured source against a flat reconstruction has an energy gap.
+    let mut input = Frame::<u8>::new(w, h, ChromaSampling::Cs400);
+    let stride = input.planes[0].cfg.stride;
+    for y in 0..h {
+      for x in 0..w {
+        input.planes[0].data_origin_mut()[y * stride + x] =
+          (100 + ((x * 7 + y * 13) % 41)) as u8;
+      }
+    }
+    let mut fs = FrameState::new_with_frame(&fi_psy, Arc::new(input));
+    let (bsize, tx_size) = (BlockSize::BLOCK_16X16, TxSize::TX_16X16);
+    let tile_bo = TileBlockOffset(BlockOffset { x: 0, y: 0 });
+    let (plain, with_psy, psy) = fs.apply_tile_state_mut(|ts| {
+      (
+        compute_distortion(&fi, ts, bsize, false, tile_bo, true, tx_size).0,
+        compute_distortion(&fi_psy, ts, bsize, false, tile_bo, true, tx_size)
+          .0,
+        psy_luma_distortion(&fi_psy, ts, bsize, tile_bo, tx_size).0,
+      )
+    });
+    assert!(psy > 0);
+    assert_eq!(with_psy, plain + psy);
+  }
+}
+
+#[cfg(test)]
+mod block_lambda_test {
+  use super::compound_me::block_rdmult;
+  use super::*;
+  use crate::encoder::{FrameState, Sequence};
+  use std::sync::Arc;
+
+  fn frame(sah_tune: bool, variance_boost: bool) -> FrameInvariants<u8> {
+    let config = EncoderConfig {
+      width: 192,
+      height: 64,
+      chroma_sampling: ChromaSampling::Cs400,
+      sah_tune,
+      variance_boost,
+      ..EncoderConfig::with_speed_preset(2)
+    };
+    let seq = Arc::new(Sequence::new(&config));
+    let mut fi =
+      FrameInvariants::new_key_frame(Arc::new(config), seq, 0, Box::new([]));
+    // RDCOST's rate multiplier at this lambda is 2.0 * 2048 = 4096.
+    fi.lambda = 2.0;
+    fi.coded_frame_data.as_mut().unwrap().sb_lambda_factors =
+      Box::new([128, 150, 100]);
+    fi
+  }
+
+  /// The rate multipliers of the three 64x64 blocks of `fi`.
+  fn rdmults(fi: &FrameInvariants<u8>) -> [u64; 3] {
+    let mut fs = FrameState::new(fi);
+    fs.apply_tile_state_mut(|ts| {
+      [0, 16, 32].map(|x| {
+        let bo = TileBlockOffset(BlockOffset { x, y: 0 });
+        block_rdmult(fi, ts, bo, BlockSize::BLOCK_64X64)
+      })
+    })
+  }
+
+  #[test]
+  fn compound_searches_take_the_block_lambda() {
+    // SAH: update_lambda scales full_lambda_md by factor / 128:
+    // 4096 * 150 >> 7 = 4800 and 4096 * 100 >> 7 = 3200. The distortion
+    // scales 13981 and 20972 give 2.0 * 16384 / 13981 * 2048 = 4800.005 and
+    // 2.0 * 16384 / 20972 * 2048 = 3199.93, which round to the same.
+    assert_eq!(rdmults(&frame(true, false)), [4096, 4800, 3200]);
+    // With variance boost and no superblock quantizers the block scale is
+    // neutral, and the motion search factor still applies.
+    assert_eq!(rdmults(&frame(true, true)), [4096, 4800, 3200]);
+    // Without sah_tune the factor does not apply: the frame lambda.
+    assert_eq!(rdmults(&frame(false, false)), [4096; 3]);
+    assert_eq!(rdmults(&frame(false, true)), [4096; 3]);
+    // A frame that signals delta-q keys lambda to its superblock quantizers.
+    let mut fi = frame(true, false);
+    fi.delta_q_present = true;
+    assert_eq!(rdmults(&fi), [4096; 3]);
+  }
+
+  #[test]
+  fn block_lambda_is_the_frame_lambda_without_the_options() {
+    let fi = frame(false, false);
+    let bo = |x| PlaneBlockOffset(BlockOffset { x, y: 0 });
+    for x in [0, 16, 32] {
+      assert_eq!(block_lambda(&fi, bo(x), BlockSize::BLOCK_64X64), fi.lambda);
+    }
+  }
+
+  /// The mode decision search's SAD lambda of the three 64x64 blocks of
+  /// `fi`, as the NEWMV search takes it.
+  fn md_sad_lambdas(fi: &FrameInvariants<u8>) -> [u32; 3] {
+    [0, 16, 32].map(|x| {
+      let bo = PlaneBlockOffset(BlockOffset { x, y: 0 });
+      (md_me_lambda(fi, bo, BlockSize::BLOCK_64X64) * 256.0 * 0.5) as u32
+    })
+  }
+
+  #[test]
+  fn md_motion_search_takes_the_block_lambda() {
+    // SAH: update_lambda scales fast_lambda_md by factor / 128 as it does
+    // full_lambda_md. At a motion search lambda of 4.0 the frame's SAD
+    // lambda is 4.0 * 256 * 0.5 = 512; the distortion scales 13981 and 20972
+    // give 512 * 16384 / 13981 = 600.0005 and 512 * 16384 / 20972 = 399.99,
+    // truncated to 600 and 399 (SAH: 512 * 150 >> 7 = 600, 512 * 100 >> 7 =
+    // 400). Picture qp 0 has no lambda weight.
+    let mut fi = frame(true, false);
+    fi.me_lambda = 4.0;
+    fi.base_q_idx = 0;
+    assert_eq!(md_sad_lambdas(&fi), [512, 600, 399]);
+    // Without sah_tune the factor does not apply: the frame's lambda.
+    let mut fi = frame(false, false);
+    fi.me_lambda = 4.0;
+    assert_eq!(md_sad_lambdas(&fi), [512; 3]);
+    let bo = |x| PlaneBlockOffset(BlockOffset { x, y: 0 });
+    for x in [0, 16, 32] {
+      assert_eq!(md_me_lambda(&fi, bo(x), BlockSize::BLOCK_64X64), 4.0);
+    }
+  }
+
+  #[test]
+  fn md_motion_search_takes_the_frame_factors() {
+    // SAH: av1_lambda_assign_md weighs fast_lambda_md by 138 / 128 on
+    // frames that reference intra lambdas and by the lambda weight, 150 / 128
+    // at picture qp 25: 512 * 20700 / 16384 = 646.875, truncated to 646
+    // (SAH: (512 * 138 >> 7) * 150 >> 7 = 646). The block factors then give
+    // 646.875 * 16384 / 13981 = 758.06 and 646.875 * 16384 / 20972 = 505.36
+    // (SAH truncates first: 646 * 150 >> 7 = 757, 646 * 100 >> 7 = 504).
+    let with_frame_factors = |sah_tune| {
+      let mut fi = frame(sah_tune, false);
+      fi.me_lambda = 4.0;
+      fi.base_q_idx = 100;
+      fi.coded_frame_data.as_mut().unwrap().ref_intra_lambda = true;
+      fi
+    };
+    assert_eq!(md_sad_lambdas(&with_frame_factors(true)), [646, 758, 505]);
+    // Without sah_tune neither the frame nor the block factors apply.
+    assert_eq!(md_sad_lambdas(&with_frame_factors(false)), [512; 3]);
+    // Tuned block lambdas start from the picture lambda, without the frame
+    // factors.
+    let mut fi = with_frame_factors(true);
+    fi.sb_quantizers = Some(Arc::new(crate::variance_boost::SbQuantizers {
+      block_scale: Some(Vec::new()),
+      ..Default::default()
+    }));
+    assert_eq!(crate::encoder::md_me_lambda_factor(&fi), 1.0);
+  }
+}
+
 #[profiling::function]
 fn intra_frame_rdo_mode_decision<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
@@ -4526,13 +4756,13 @@ pub(crate) fn frame_loop_plane_error<T: Pixel>(
         // area)
         let frame_bo =
           base.with_offset(loop_bo.0.x as isize, loop_bo.0.y as isize);
-        // With variance boost the reference searches loop filters with
-        // the frame lambda.
+        // The reference searches loop filters with the frame lambda, without
+        // the superblock and motion search lambdas of mode decision.
         // SAH: svt_aom_lambda_assign
         let bias = if fi.config.variance_boost {
           DistortionScale::default()
         } else {
-          distortion_scale(fi, frame_bo, BlockSize::BLOCK_8X8)
+          frame_distortion_scale(fi, frame_bo, BlockSize::BLOCK_8X8)
         };
 
         let src_region =
