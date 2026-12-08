@@ -241,6 +241,9 @@ pub struct CliOptions {
   /// Search filter-intra luma prediction modes
   #[clap(long, help_heading = "ENCODE SETTINGS")]
   pub filter_intra: bool,
+  /// Search palette prediction for intra blocks
+  #[clap(long, help_heading = "ENCODE SETTINGS")]
+  pub palette: bool,
   /// Uses grain synthesis to add photon noise to the resulting encode.
   /// Takes a strength value 0-64.
   #[clap(
@@ -558,6 +561,7 @@ pub fn parse_cli() -> Result<ParsedCliOptions, CliError> {
     enc.sharpness = sharpness;
   }
   enc.filter_intra |= matches.filter_intra;
+  enc.palette |= matches.palette;
 
   let verbose = if matches.quiet {
     Verboseness::Quiet

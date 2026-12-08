@@ -67,6 +67,11 @@ pub struct EncoderConfig {
   #[cfg_attr(feature = "serialize", serde(default))]
   pub filter_intra: bool,
 
+  /// Search palette prediction for intra blocks; signals screen content
+  /// tools in the sequence header.
+  #[cfg_attr(feature = "serialize", serde(default))]
+  pub palette: bool,
+
   /// Flag to force all frames to be error resilient.
   pub error_resilient: bool,
 
@@ -259,6 +264,7 @@ impl EncoderConfig {
 
       still_picture: false,
       filter_intra: false,
+      palette: false,
 
       error_resilient: false,
       switch_frame_interval: 0,

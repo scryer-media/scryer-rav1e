@@ -94,6 +94,10 @@ pub struct EncoderStats {
   #[cfg(test)]
   #[serde(skip)]
   pub(crate) filter_intra_cfl_blocks: usize,
+  /// Blocks coded with a luma palette and with a chroma palette
+  #[cfg(test)]
+  #[serde(skip)]
+  pub(crate) palette_blocks: [usize; 2],
 }
 
 impl Default for EncoderStats {
@@ -139,6 +143,8 @@ impl Default for EncoderStats {
       filter_intra_split_blocks: 0,
       #[cfg(test)]
       filter_intra_cfl_blocks: 0,
+      #[cfg(test)]
+      palette_blocks: [0; 2],
     }
   }
 }
@@ -230,6 +236,11 @@ impl AddAssign<&Self> for EncoderStats {
       }
       self.filter_intra_split_blocks += rhs.filter_intra_split_blocks;
       self.filter_intra_cfl_blocks += rhs.filter_intra_cfl_blocks;
+      for (count, extra) in
+        self.palette_blocks.iter_mut().zip(rhs.palette_blocks)
+      {
+        *count += extra;
+      }
       for (count, extra) in
         self.filter_intra_blocks.iter_mut().zip(rhs.filter_intra_blocks)
       {

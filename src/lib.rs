@@ -111,6 +111,7 @@ mod mc;
 mod me;
 mod motion_stats;
 mod obmc;
+mod palette;
 mod rate;
 mod recon_intra;
 mod scan_order;

@@ -555,31 +555,6 @@ pub enum MotionMode {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd)]
-pub enum PaletteSize {
-  TWO_COLORS,
-  THREE_COLORS,
-  FOUR_COLORS,
-  FIVE_COLORS,
-  SIX_COLORS,
-  SEVEN_COLORS,
-  EIGHT_COLORS,
-  PALETTE_SIZES,
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd)]
-pub enum PaletteColor {
-  PALETTE_COLOR_ONE,
-  PALETTE_COLOR_TWO,
-  PALETTE_COLOR_THREE,
-  PALETTE_COLOR_FOUR,
-  PALETTE_COLOR_FIVE,
-  PALETTE_COLOR_SIX,
-  PALETTE_COLOR_SEVEN,
-  PALETTE_COLOR_EIGHT,
-  PALETTE_COLORS,
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd)]
 pub enum FilterIntraMode {
   FILTER_DC_PRED,
   FILTER_V_PRED,
@@ -718,6 +693,8 @@ pub enum IntraParam {
   Filter(FilterIntraMode),
   AngleDelta(i8),
   Alpha(i16),
+  /// The block's palette; prediction comes from the source's colour map.
+  Palette(crate::palette::PaletteInfo),
   None,
 }
 

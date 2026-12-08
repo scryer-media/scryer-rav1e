@@ -23,6 +23,7 @@ use crate::encoder::{encode_tx_block, encode_tx_block_from};
 use crate::encoder::{get_qidx, motion_compensate};
 use crate::encoder::{pixel_diff, FrameInvariants};
 use crate::mc::{FilterMode, MotionVector};
+use crate::palette::PaletteInfo;
 use crate::partition::*;
 use crate::predict::{
   FilterIntraMode, IntraParam, MotionMode, PredictionMode,
@@ -223,8 +224,8 @@ pub fn search<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, bsize: BlockSize, tile_bo: TileBlockOffset,
   mode: PredictionMode, filter_intra: Option<FilterIntraMode>,
-  ref_frames: [RefType; 2], mvs: [MotionVector; 2], filters: [FilterMode; 2],
-  blend: InterBlend, budget: f64,
+  palette: PaletteInfo, ref_frames: [RefType; 2], mvs: [MotionVector; 2],
+  filters: [FilterMode; 2], blend: InterBlend, budget: f64,
 ) -> Option<(TxSize, TxTypes)> {
   let is_inter = !mode.is_intra();
   let controls = Controls::new(fi);
@@ -232,7 +233,7 @@ pub fn search<T: Pixel>(
   let checkpoint = cw.checkpoint(&tile_bo, fi.sequence.chroma_sampling);
 
   // The size syntax reads the mode of the block being coded.
-  cw.bc.blocks.set_mode(tile_bo, bsize, mode, filter_intra);
+  cw.bc.blocks.set_mode(tile_bo, bsize, mode, filter_intra, palette);
   cw.bc.blocks.set_ref_frames(tile_bo, bsize, ref_frames);
 
   let mut tx_size = max_txsize_rect_lookup[bsize as usize];
@@ -278,6 +279,7 @@ pub fn search<T: Pixel>(
       tile_bo,
       mode,
       filter_intra,
+      palette,
       tx_size,
       depth,
       end_depth > 0,
@@ -305,8 +307,8 @@ fn search_depth<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, controls: &Controls, bsize: BlockSize,
   tile_bo: TileBlockOffset, mode: PredictionMode,
-  filter_intra: Option<FilterIntraMode>, tx_size: TxSize, depth: usize,
-  code_size: bool, best_rd: f64,
+  filter_intra: Option<FilterIntraMode>, palette: PaletteInfo,
+  tx_size: TxSize, depth: usize, code_size: bool, best_rd: f64,
 ) -> Option<(TxTypes, f64, bool)> {
   let is_inter = !mode.is_intra();
   let bw = bsize.width_mi() / tx_size.width_mi();
@@ -347,6 +349,7 @@ fn search_depth<T: Pixel>(
         &txb,
         mode,
         filter_intra,
+        palette,
         depth,
       );
       types.set(by * bw + bx, tx_type);
@@ -398,11 +401,15 @@ struct Txb {
 fn search_txb<T: Pixel, W: Writer>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, w: &mut W, controls: &Controls, txb: &Txb,
-  mode: PredictionMode, filter_intra: Option<FilterIntraMode>, depth: usize,
+  mode: PredictionMode, filter_intra: Option<FilterIntraMode>,
+  palette: PaletteInfo, depth: usize,
 ) -> (TxType, bool, ScaledDistortion) {
   let is_inter = !mode.is_intra();
-  let intra_param =
-    filter_intra.map_or(IntraParam::AngleDelta(0), IntraParam::Filter);
+  let intra_param = if palette.size[0] > 0 {
+    IntraParam::Palette(palette)
+  } else {
+    filter_intra.map_or(IntraParam::AngleDelta(0), IntraParam::Filter)
+  };
   // libaom: av1_get_tx_type, fimode_to_intradir
   let type_mode = filter_intra.map_or(mode, FilterIntraMode::intra_direction);
   let tx_size = txb.tx_size;

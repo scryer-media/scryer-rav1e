@@ -57,6 +57,8 @@ mod tx_search;
 
 #[cfg(test)]
 mod filter_intra;
+#[cfg(test)]
+mod palette;
 
 #[cfg(feature = "decode_test")]
 use aom::AomDecoder;

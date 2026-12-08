@@ -9,6 +9,7 @@
 
 use crate::context::*;
 use crate::mc::{FilterMode, MotionVector};
+use crate::palette::PaletteInfo;
 use crate::partition::*;
 use crate::predict::{FilterIntraMode, PredictionMode};
 use crate::transform::*;
@@ -226,11 +227,12 @@ impl TileBlocksMut<'_> {
   #[inline(always)]
   pub fn set_mode(
     &mut self, bo: TileBlockOffset, bsize: BlockSize, mode: PredictionMode,
-    filter_intra: Option<FilterIntraMode>,
+    filter_intra: Option<FilterIntraMode>, palette: PaletteInfo,
   ) {
     self.for_each(bo, bsize, |block| {
       block.mode = mode;
       block.filter_intra = filter_intra;
+      block.palette = palette;
     });
   }
 
