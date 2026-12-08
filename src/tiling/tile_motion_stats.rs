@@ -62,8 +62,15 @@ macro_rules! tile_me_stats_common {
         cols: usize,
         rows: usize,
       ) -> Self {
-        assert!(x + cols <= frame_mvs.cols);
-        assert!(y + rows <= frame_mvs.rows);
+        assert!(x.checked_add(cols).is_some_and(|end| end <= frame_mvs.cols));
+        let end_row = y.checked_add(rows).expect("rows overflow");
+        assert!(end_row <= frame_mvs.rows);
+        // `cols` and `rows` of `FrameMEStats` are public, so the last row is
+        // checked through its bounds-checked indexing against the storage.
+        assert!(end_row.checked_mul(frame_mvs.cols).is_some());
+        if rows > 0 {
+          let _ = &frame_mvs[end_row - 1];
+        }
         Self {
           data: & $($opt_mut)? frame_mvs[y][x],
           x,
@@ -142,5 +149,18 @@ impl IndexMut<usize> for TileMEStatsMut<'_> {
       let ptr = self.data.add(index * self.stride);
       slice::from_raw_parts_mut(ptr, self.cols)
     }
+  }
+}
+
+#[cfg(test)]
+mod test {
+  use super::*;
+
+  #[test]
+  #[should_panic]
+  fn new_checks_rows_against_storage() {
+    let mut stats = FrameMEStats::new(8, 8);
+    stats.rows = 64;
+    let _ = TileMEStatsMut::new(&mut stats, 0, 0, 8, 64);
   }
 }

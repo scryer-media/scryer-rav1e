@@ -272,9 +272,11 @@ pub(crate) fn compute_motion_vectors<T: Pixel>(
   fi: &mut FrameInvariants<T>, fs: &mut FrameState<T>, inter_cfg: &InterConfig,
 ) {
   let mut blocks = FrameBlocks::new(fi.w_in_b, fi.h_in_b);
+  let frame_me_stats = fs.frame_me_stats.clone();
+  let frame_me_stats = &mut *frame_me_stats.write().expect("poisoned lock");
   fi.sequence
     .tiling
-    .tile_iter_mut(fs, &mut blocks)
+    .tile_iter_mut(fs, &mut blocks, &mut frame_me_stats[..])
     .collect::<Vec<_>>()
     .into_par_iter()
     .for_each(|mut ctx| {

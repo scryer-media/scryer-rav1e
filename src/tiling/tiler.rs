@@ -11,7 +11,7 @@ use super::*;
 
 use crate::context::*;
 use crate::encoder::*;
-use crate::me::WriteGuardMEStats;
+use crate::me::FrameMEStats;
 use crate::util::*;
 
 use std::iter::FusedIterator;
@@ -169,12 +169,15 @@ impl TilingInfo {
   /// Split frame-level structures into tiles
   ///
   /// Provide mutable tiled views of frame-level structures.
+  ///
+  /// `frame_me_stats` is the content of `fs.frame_me_stats`, borrowed from a
+  /// write guard the caller holds for as long as the tiled views live.
   pub fn tile_iter_mut<'a, T: Pixel>(
     &self, fs: &'a mut FrameState<T>, fb: &'a mut FrameBlocks,
+    frame_me_stats: &'a mut [FrameMEStats],
   ) -> TileContextIterMut<'a, T> {
     let afs = fs as *mut _;
     let afb = fb as *mut _;
-    let frame_me_stats = fs.frame_me_stats.write().expect("poisoned lock");
     TileContextIterMut { ti: *self, fs: afs, fb: afb, next: 0, frame_me_stats }
   }
 }
@@ -190,7 +193,7 @@ pub struct TileContextIterMut<'a, T: Pixel> {
   ti: TilingInfo,
   fs: *mut FrameState<T>,
   fb: *mut FrameBlocks,
-  frame_me_stats: WriteGuardMEStats<'a>,
+  frame_me_stats: &'a mut [FrameMEStats],
   next: usize,
 }
 
@@ -393,7 +396,10 @@ pub mod test {
         1,
         false,
       );
-      let mut iter = ti.tile_iter_mut(&mut fs, &mut fb);
+      let frame_me_stats = fs.frame_me_stats.clone();
+      let frame_me_stats = &mut *frame_me_stats.write().unwrap();
+      let mut iter =
+        ti.tile_iter_mut(&mut fs, &mut fb, &mut frame_me_stats[..]);
       assert_eq!(4, iter.len());
       assert!(iter.next().is_some());
       assert_eq!(3, iter.len());
@@ -417,7 +423,10 @@ pub mod test {
         2,
         false,
       );
-      let mut iter = ti.tile_iter_mut(&mut fs, &mut fb);
+      let frame_me_stats = fs.frame_me_stats.clone();
+      let frame_me_stats = &mut *frame_me_stats.write().unwrap();
+      let mut iter =
+        ti.tile_iter_mut(&mut fs, &mut fb, &mut frame_me_stats[..]);
       assert_eq!(9, iter.len());
       assert!(iter.next().is_some());
       assert_eq!(8, iter.len());
@@ -463,7 +472,9 @@ pub mod test {
       2,
       false,
     );
-    let iter = ti.tile_iter_mut(&mut fs, &mut fb);
+    let frame_me_stats = fs.frame_me_stats.clone();
+    let frame_me_stats = &mut *frame_me_stats.write().unwrap();
+    let iter = ti.tile_iter_mut(&mut fs, &mut fb, &mut frame_me_stats[..]);
     let tile_states = iter.map(|ctx| ctx.ts).collect::<Vec<_>>();
 
     // the frame must be split into 9 tiles:
@@ -540,7 +551,9 @@ pub mod test {
       2,
       false,
     );
-    let iter = ti.tile_iter_mut(&mut fs, &mut fb);
+    let frame_me_stats = fs.frame_me_stats.clone();
+    let frame_me_stats = &mut *frame_me_stats.write().unwrap();
+    let iter = ti.tile_iter_mut(&mut fs, &mut fb, &mut frame_me_stats[..]);
     let tbs = iter.map(|ctx| ctx.tb).collect::<Vec<_>>();
 
     // the FrameBlocks must be split into 9 TileBlocks:
@@ -579,7 +592,9 @@ pub mod test {
         2,
         false,
       );
-      let iter = ti.tile_iter_mut(&mut fs, &mut fb);
+      let frame_me_stats = fs.frame_me_stats.clone();
+      let frame_me_stats = &mut *frame_me_stats.write().unwrap();
+      let iter = ti.tile_iter_mut(&mut fs, &mut fb, &mut frame_me_stats[..]);
       let mut tile_states = iter.map(|ctx| ctx.ts).collect::<Vec<_>>();
 
       {
@@ -643,7 +658,9 @@ pub mod test {
       2,
       false,
     );
-    let iter = ti.tile_iter_mut(&mut fs, &mut fb);
+    let frame_me_stats = fs.frame_me_stats.clone();
+    let frame_me_stats = &mut *frame_me_stats.write().unwrap();
+    let iter = ti.tile_iter_mut(&mut fs, &mut fb, &mut frame_me_stats[..]);
     let mut tile_states = iter.map(|ctx| ctx.ts).collect::<Vec<_>>();
 
     assert_eq!(tile_states.len(), 2);
@@ -682,7 +699,9 @@ pub mod test {
         1,
         false,
       );
-      let iter = ti.tile_iter_mut(&mut fs, &mut fb);
+      let frame_me_stats = fs.frame_me_stats.clone();
+      let frame_me_stats = &mut *frame_me_stats.write().unwrap();
+      let iter = ti.tile_iter_mut(&mut fs, &mut fb, &mut frame_me_stats[..]);
       let mut tile_states = iter.map(|ctx| ctx.ts).collect::<Vec<_>>();
 
       {
@@ -743,7 +762,9 @@ pub mod test {
         2,
         false,
       );
-      let iter = ti.tile_iter_mut(&mut fs, &mut fb);
+      let frame_me_stats = fs.frame_me_stats.clone();
+      let frame_me_stats = &mut *frame_me_stats.write().unwrap();
+      let iter = ti.tile_iter_mut(&mut fs, &mut fb, &mut frame_me_stats[..]);
       let mut tile_states = iter.map(|ctx| ctx.ts).collect::<Vec<_>>();
 
       {
@@ -786,7 +807,9 @@ pub mod test {
         2,
         false,
       );
-      let iter = ti.tile_iter_mut(&mut fs, &mut fb);
+      let frame_me_stats = fs.frame_me_stats.clone();
+      let frame_me_stats = &mut *frame_me_stats.write().unwrap();
+      let iter = ti.tile_iter_mut(&mut fs, &mut fb, &mut frame_me_stats[..]);
       let mut tbs = iter.map(|ctx| ctx.tb).collect::<Vec<_>>();
 
       {

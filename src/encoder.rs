@@ -4532,8 +4532,10 @@ fn encode_tile_group<T: Pixel>(
   let mut cdfs = vec![initial_cdf; ti.tile_count()];
 
   let defer_filters = fi.frame_type.has_inter() && fi.is_filter_switchable;
+  let frame_me_stats = fs.frame_me_stats.clone();
+  let mut frame_me_stats = frame_me_stats.write().expect("poisoned lock");
   let tile_contexts = ti
-    .tile_iter_mut(fs, &mut blocks)
+    .tile_iter_mut(fs, &mut blocks, &mut frame_me_stats[..])
     .zip(cdfs.iter_mut())
     .collect::<Vec<_>>()
     .into_par_iter();
@@ -4585,6 +4587,7 @@ fn encode_tile_group<T: Pixel>(
       })
       .unzip()
   };
+  drop(frame_me_stats);
 
   if fi.sequence.enable_ref_frame_mvs {
     fs.saved_field =
@@ -4768,7 +4771,9 @@ fn encode_tile_group<T: Pixel>(
   if lr_search && !full_search && fi.sequence.enable_cdef {
     // The superblock CDEF choice, without restoration, on the deblocked
     // frame; the restoration search follows on the CDEF'd frame.
-    ti.tile_iter_mut(fs, &mut blocks)
+    let frame_me_stats = fs.frame_me_stats.clone();
+    let frame_me_stats = &mut *frame_me_stats.write().expect("poisoned lock");
+    ti.tile_iter_mut(fs, &mut blocks, &mut frame_me_stats[..])
       .zip(&cdfs)
       .zip(&recordings)
       .collect::<Vec<_>>()
@@ -4817,7 +4822,10 @@ fn encode_tile_group<T: Pixel>(
     } else if full_search && fi.sequence.enable_restoration {
       // The counting pass sees the same symbol order and restoration CDFs
       // as the final writer. Only its chosen restoration units persist.
-      ti.tile_iter_mut(fs, &mut blocks)
+      let frame_me_stats = fs.frame_me_stats.clone();
+      let frame_me_stats =
+        &mut *frame_me_stats.write().expect("poisoned lock");
+      ti.tile_iter_mut(fs, &mut blocks, &mut frame_me_stats[..])
         .zip(&cdfs)
         .zip(&recordings)
         .collect::<Vec<_>>()
@@ -4848,8 +4856,10 @@ fn encode_tile_group<T: Pixel>(
   }
 
   if deferred {
+    let frame_me_stats = fs.frame_me_stats.clone();
+    let frame_me_stats = &mut *frame_me_stats.write().expect("poisoned lock");
     tiles = ti
-      .tile_iter_mut(fs, &mut blocks)
+      .tile_iter_mut(fs, &mut blocks, &mut frame_me_stats[..])
       .zip(&mut cdfs)
       .zip(recordings)
       .collect::<Vec<_>>()
