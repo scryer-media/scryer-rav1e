@@ -5972,6 +5972,9 @@ mod test {
       ac_qi: [170; 3],
       lambda: 1.0,
       dist_scale: [1.0; 3],
+      pass2_target: None,
+      pass2_log_estimate: None,
+      pass2_recode: None,
     };
     let past = FrameState::new(&fi);
     past.frame_me_stats.write().unwrap().high_precision_area_pct = Some(60);

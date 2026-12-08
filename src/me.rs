@@ -41,7 +41,7 @@ pub struct FrameMEStats {
   pub rows: usize,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ReferenceMotionStats {
   grids: [FrameMEStats; REF_FRAMES],
   pub(crate) high_precision_area_pct: Option<u8>,

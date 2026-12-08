@@ -25,7 +25,7 @@ use crate::frame::*;
 use crate::grain_analysis::GrainAnalysis;
 use crate::partition::*;
 use crate::rate::{
-  RCState, FRAME_NSUBTYPES, FRAME_SUBTYPE_I, FRAME_SUBTYPE_P,
+  RCState, RecodeLoop, FRAME_NSUBTYPES, FRAME_SUBTYPE_I, FRAME_SUBTYPE_P,
   FRAME_SUBTYPE_SEF,
 };
 use crate::rdo::DistortionScale;
@@ -41,7 +41,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
+
+// A copy of a frame's encoder state that coding the original cannot change,
+//  so the frame can be coded again from where it started. The motion
+//  statistics are shared behind a lock, so they are copied too.
+fn snapshot_frame_state<T: Pixel>(fs: &FrameState<T>) -> FrameState<T> {
+  let mut snapshot = fs.clone();
+  let me_stats = fs.frame_me_stats.read().expect("poisoned lock").clone();
+  snapshot.frame_me_stats = Arc::new(RwLock::new(me_stats));
+  snapshot
+}
 
 /// The set of options that controls frame re-ordering and reference picture
 ///  selection.
@@ -2095,6 +2105,7 @@ impl<T: Pixel> ContextInner<T> {
     }
 
     let fti = frame_data.fi.get_frame_subtype();
+    self.rc_state.pass2_begin_frame(fti);
     // Deep groups take the model's quantizer through deep_cq_qindex.
     let tpl_qps =
       if tpl_recon && self.deep.is_none() && self.rc_state.quantizer_mode() {
@@ -2132,7 +2143,7 @@ impl<T: Pixel> ContextInner<T> {
     frame_data.fi.prepare_temporal_prediction();
     frame_data.fi.motion_stats = self.motion_stats.frame(&frame_data.fi);
     if self.rc_state.needs_trial_encode(fti) {
-      let mut trial_fs = frame_data.fs.clone();
+      let mut trial_fs = snapshot_frame_state(&frame_data.fs);
       let data =
         encode_frame(&mut frame_data.fi, &mut trial_fs, &self.inter_cfg);
       self.rc_state.update_state(
@@ -2143,6 +2154,7 @@ impl<T: Pixel> ContextInner<T> {
         true,
         false,
       );
+      self.rc_state.pass2_trial(&qps, fti, (data.len() * 8) as i64);
       let adjusted = self.rc_state.select_qi(
         self,
         cur_output_frameno,
@@ -2164,8 +2176,42 @@ impl<T: Pixel> ContextInner<T> {
       }
     }
 
-    let data =
-      encode_frame(&mut frame_data.fi, &mut frame_data.fs, &self.inter_cfg);
+    // A second-pass frame coded against a target may be coded again at a new
+    //  quantizer, from the same state and references, until it lands within
+    //  its size bounds; only the last attempt is kept.
+    // SAH: recode_loop_decision_maker
+    // libaom: encode_with_recode_loop
+    let data = if qps.pass2_recode.is_some() {
+      let initial_fs = snapshot_frame_state(&frame_data.fs);
+      let mut recode = RecodeLoop::default();
+      let mut data =
+        encode_frame(&mut frame_data.fi, &mut frame_data.fs, &self.inter_cfg);
+      while let Some(next) = self.rc_state.pass2_recode(
+        &qps,
+        fti,
+        (data.len() * 8) as i64,
+        &mut recode,
+      ) {
+        qps = next;
+        frame_data.fi.set_quantizers(&qps);
+        if tpl_recon {
+          self.tpl_apply_lambda(
+            &mut frame_data,
+            cur_output_frameno,
+            qps.ac_qi[0] as usize,
+          );
+        }
+        frame_data.fs = snapshot_frame_state(&initial_fs);
+        data = encode_frame(
+          &mut frame_data.fi,
+          &mut frame_data.fs,
+          &self.inter_cfg,
+        );
+      }
+      data
+    } else {
+      encode_frame(&mut frame_data.fi, &mut frame_data.fs, &self.inter_cfg)
+    };
     if tpl_recon {
       self.tpl.coded.insert(
         cur_output_frameno,
@@ -2193,6 +2239,12 @@ impl<T: Pixel> ContextInner<T> {
       qps.log_target_q,
       false,
       false,
+    );
+    self.rc_state.pass2_postencode(
+      &qps,
+      fti,
+      frame_data.fi.show_frame,
+      (data.len() * 8) as i64,
     );
     self.packet_data.extend(data);
 
