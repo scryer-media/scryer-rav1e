@@ -13,5 +13,6 @@ pub mod ec;
 pub mod lrf;
 pub mod mc;
 pub mod predict;
+pub mod psy;
 pub mod quantize;
 pub mod transform;

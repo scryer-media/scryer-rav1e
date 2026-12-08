@@ -519,6 +519,7 @@ fn psy_rd_distortion<T: Pixel>(
     effective_ac_bias(!fi.frame_type.has_inter(), fi.pyramid_level);
   let bit_depth = fi.sequence.bit_depth;
   let src_energy = fi.psy_source.as_deref().map(|e| &e.planes[plane]);
+  let cpu = fi.cpu_feature_level;
   let bias_at = |x: usize, y: usize| {
     distortion_scale(
       fi,
@@ -536,7 +537,7 @@ fn psy_rd_distortion<T: Pixel>(
       if uniform_scale.is_some() || !fi.config.temporal_rdo() {
         // The coding block has one bias.
         let gap =
-          psy_energy_gap(src, rec, tx, ty, bw, bh, bit_depth, src_energy);
+          psy_energy_gap(src, rec, tx, ty, bw, bh, bit_depth, src_energy, cpu);
         let scale = uniform_scale.unwrap_or_else(|| bias_at(0, 0));
         sum += RawDistortion(psy_distortion(gap, ac_bias)) * scale;
         continue;
@@ -557,6 +558,7 @@ fn psy_rd_distortion<T: Pixel>(
             (bh - y).min(8),
             bit_depth,
             src_energy,
+            cpu,
           );
           gap += g;
           weighted += g * u64::from(bias_at(tx + x, ty + y).0);
@@ -1540,6 +1542,7 @@ fn rank_interp_filters<T: Pixel>(
         height,
         depth,
         src_energy,
+        fi.cpu_feature_level,
       );
       sse += psy_distortion(gap, ac_bias);
     }
