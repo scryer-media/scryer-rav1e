@@ -46,6 +46,7 @@ use crate::serialize::{Deserialize, Serialize};
 use crate::stats::EncoderStats;
 use crate::tiling::*;
 use crate::transform::*;
+use crate::tx_search::{uv_inter_tx_type, TxTypes, MAX_TXB};
 use crate::util::*;
 use crate::wasm_bindgen::*;
 
@@ -817,7 +818,9 @@ impl<T: Pixel> FrameInvariants<T> {
     let render_and_frame_size_different =
       render_width != width || render_height != height;
 
-    let use_reduced_tx_set = config.speed_settings.transform.reduced_tx_set;
+    // libaom: av1_get_ext_tx_set_type with reduced_tx_set_used = 0
+    let use_reduced_tx_set =
+      config.speed_settings.transform.reduced_tx_set && !config.tx_search;
     let use_tx_domain_distortion = config.tune == Tune::Psnr
       && config.speed_settings.transform.tx_domain_distortion;
     let use_tx_domain_rate = config.speed_settings.transform.tx_domain_rate;
@@ -911,7 +914,8 @@ impl<T: Pixel> FrameInvariants<T> {
     config: Arc<EncoderConfig>, sequence: Arc<Sequence>,
     gop_input_frameno_start: u64, t35_metadata: Box<[T35]>,
   ) -> Self {
-    let tx_mode_select = config.speed_settings.transform.rdo_tx_decision;
+    let tx_mode_select =
+      config.speed_settings.transform.rdo_tx_decision || config.tx_search;
     let mut fi = Self::new(config, sequence);
     fi.input_frameno = gop_input_frameno_start;
     fi.tx_mode_select = tx_mode_select;
@@ -942,7 +946,9 @@ impl<T: Pixel> FrameInvariants<T> {
     fi.force_integer_mv = 0; // note: should be 1 if fi.intra_only is true
     fi.idx_in_group_output =
       inter_cfg.get_idx_in_group_output(output_frameno_in_gop);
-    fi.tx_mode_select = fi.enable_inter_txfm_split;
+    // SAH: svt_aom_sig_deriv_mode_decision_config, TX_MODE_SELECT when
+    // txs_level is set
+    fi.tx_mode_select = fi.enable_inter_txfm_split || fi.config.tx_search;
 
     let show_existing_frame =
       inter_cfg.get_show_existing_frame(fi.idx_in_group_output);
@@ -1331,7 +1337,7 @@ fn write_key_frame_obus<T: Pixel>(
 }
 
 /// Write into `dst` the difference between the blocks at `src1` and `src2`
-fn diff<T: Pixel>(
+pub(crate) fn pixel_diff<T: Pixel>(
   dst: &mut [MaybeUninit<i16>], src1: &PlaneRegion<'_, T>,
   src2: &PlaneRegion<'_, T>,
 ) {
@@ -1509,7 +1515,7 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
   );
 
   if visible_tx_w != 0 && visible_tx_h != 0 {
-    diff(
+    pixel_diff(
       residual,
       &ts.input_tile.planes[p].subregion(area),
       &rec.subregion(area),
@@ -1847,7 +1853,7 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
   chroma_mode: PredictionMode, angle_delta: AngleDelta,
   ref_frames: [RefType; 2], mvs: [MotionVector; 2], filters: [FilterMode; 2],
   bsize: BlockSize, tile_bo: TileBlockOffset, decision: impl Into<BlockSkip>,
-  cfl: CFLParams, tx_size: TxSize, tx_type: TxType, mode_context: usize,
+  cfl: CFLParams, tx_size: TxSize, tx_type: TxTypes, mode_context: usize,
   mv_stack: &[CandidateMV], rdo_type: RDOType, need_recon_pixel: bool,
   enc_stats: Option<&mut EncoderStats>,
 ) -> (bool, ScaledDistortion) {
@@ -2087,20 +2093,13 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
         let max_tx_size = max_txsize_rect_lookup[bsize as usize];
         debug_assert!(max_tx_size.block_size() <= BlockSize::BLOCK_64X64);
 
-        //TODO: "&& tx_size.block_size() < bsize" will be replaced with tx-split info for a partition
-        //  once it is available.
-        let txfm_split =
-          fi.enable_inter_txfm_split && tx_size.block_size() < bsize;
-
-        // TODO: Revise write_tx_size_inter() for txfm_split = true
         cw.write_tx_size_inter(
           w,
           tile_bo,
           bsize,
+          tile_bo,
           max_tx_size,
-          txfm_split,
-          0,
-          0,
+          tx_size,
           0,
         );
       }
@@ -2113,7 +2112,7 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
   if let Some(enc_stats) = enc_stats {
     let pixels = tx_size.area();
     enc_stats.block_size_counts[bsize as usize] += pixels;
-    enc_stats.tx_type_counts[tx_type as usize] += pixels;
+    enc_stats.tx_type_counts[tx_type.first() as usize] += pixels;
     enc_stats.luma_pred_mode_counts[luma_mode as usize] += pixels;
     enc_stats.chroma_pred_mode_counts[chroma_mode as usize] += pixels;
     if skip {
@@ -2188,7 +2187,7 @@ pub fn write_tx_blocks<T: Pixel, W: Writer>(
   cw: &mut ContextWriter, w: &mut W, luma_mode: PredictionMode,
   chroma_mode: PredictionMode, angle_delta: AngleDelta,
   tile_bo: TileBlockOffset, bsize: BlockSize, tx_size: TxSize,
-  tx_type: TxType, skip: bool, cfl: CFLParams, luma_only: bool,
+  tx_type: TxTypes, skip: bool, cfl: CFLParams, luma_only: bool,
   rdo_type: RDOType, need_recon_pixel: bool,
 ) -> (bool, ScaledDistortion) {
   let bw = bsize.width_mi() / tx_size.width_mi();
@@ -2238,7 +2237,7 @@ pub fn write_tx_blocks<T: Pixel, W: Writer>(
         tx_bo,
         luma_mode,
         tx_size,
-        tx_type,
+        tx_type.get(by * bw + bx),
         bsize,
         po,
         skip,
@@ -2347,7 +2346,7 @@ pub fn write_tx_tree<T: Pixel, W: Writer>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, w: &mut W, luma_mode: PredictionMode,
   angle_delta_y: i8, tile_bo: TileBlockOffset, bsize: BlockSize,
-  tx_size: TxSize, tx_type: TxType, skip: bool, luma_only: bool,
+  tx_size: TxSize, tx_type: TxTypes, skip: bool, luma_only: bool,
   rdo_type: RDOType, need_recon_pixel: bool,
 ) -> (bool, ScaledDistortion) {
   if skip {
@@ -2371,9 +2370,10 @@ pub fn write_tx_tree<T: Pixel, W: Writer>(
     0,
   );
 
-  // TODO: If tx-parition more than only 1-level, this code does not work.
-  // It should recursively traverse the tx block that are split recursivelty by calling write_tx_tree(),
-  // as defined in https://aomediacodec.github.io/av1-spec/#transform-tree-syntax
+  // Transform blocks have one size, so the transform tree is coded in raster
+  // order. `coded` marks the luma transform blocks with coefficients.
+  debug_assert!(bw * bh <= MAX_TXB);
+  let mut coded = 0u16;
   for by in 0..bh {
     for bx in 0..bw {
       let tx_bo = TileBlockOffset(BlockOffset {
@@ -2397,7 +2397,7 @@ pub fn write_tx_tree<T: Pixel, W: Writer>(
         tx_bo,
         luma_mode,
         tx_size,
-        tx_type,
+        tx_type.get(by * bw + bx),
         bsize,
         po,
         skip,
@@ -2408,6 +2408,9 @@ pub fn write_tx_tree<T: Pixel, W: Writer>(
         need_recon_pixel,
       );
       partition_has_coeff |= has_coeff;
+      if by * bw + bx < MAX_TXB {
+        coded |= u16::from(has_coeff) << (by * bw + bx);
+      }
       tx_dist += dist;
     }
   }
@@ -2434,11 +2437,6 @@ pub fn write_tx_tree<T: Pixel, W: Writer>(
   let bh_uv =
     (max_tx_size.height_mi() >> ydec).max(1) / uv_tx_size.height_mi();
 
-  let uv_tx_type = if partition_has_coeff {
-    tx_type.uv_inter(uv_tx_size)
-  } else {
-    TxType::DCT_DCT
-  };
 
   for p in 1..3 {
     ts.qc.update(
@@ -2462,6 +2460,15 @@ pub fn write_tx_tree<T: Pixel, W: Writer>(
         let mut po = tile_bo.plane_offset(&ts.input.planes[p].cfg);
         po.x += (bx * uv_tx_size.width()) as isize;
         po.y += (by * uv_tx_size.height()) as isize;
+        let uv_tx_type = uv_inter_tx_type(
+          &tx_type,
+          coded,
+          bsize,
+          tx_size,
+          uv_tx_size,
+          (bx * uv_tx_size.width_mi()) << xdec,
+          (by * uv_tx_size.height_mi()) << ydec,
+        );
         let (has_coeff, dist) = encode_tx_block(
           fi,
           ts,

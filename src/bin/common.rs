@@ -116,6 +116,9 @@ pub struct CliOptions {
   /// Search frame-level CDEF strengths and damping
   #[clap(long, help_heading = "ENCODE SETTINGS")]
   pub cdef_search: bool,
+  /// Search all transform types and sizes, with inter transform partitioning
+  #[clap(long, help_heading = "ENCODE SETTINGS")]
+  pub tx_search: bool,
   /// Search vertical and horizontal interpolation filters per inter block
   #[clap(long, help_heading = "ENCODE SETTINGS")]
   pub switchable_filters: bool,
@@ -478,6 +481,7 @@ pub fn parse_cli() -> Result<ParsedCliOptions, CliError> {
 
   let mut enc = enc.map_or_else(|| parse_config(&matches), Ok)?;
   enc.cdef_search |= matches.cdef_search;
+  enc.tx_search |= matches.tx_search;
   enc.switchable_filters |= matches.switchable_filters;
   enc.ext_partitions |= matches.ext_partitions;
 

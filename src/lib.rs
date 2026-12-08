@@ -91,6 +91,7 @@ mod predict;
 mod quantize;
 mod rdo;
 mod rdo_tables;
+mod tx_search;
 mod temporal_mv;
 #[macro_use]
 mod util;

@@ -44,6 +44,7 @@ use crate::predict::{
 };
 use crate::rdo_tables::*;
 use crate::tiling::*;
+use crate::tx_search::TxTypes;
 use crate::transform::{TxSet, TxSize, TxType, RAV1E_TX_TYPES};
 use crate::util::{init_slice_repeat_mut, Aligned, Pixel};
 use crate::write_tx_blocks;
@@ -119,7 +120,7 @@ pub struct PartitionParameters {
   pub skip: BlockSkip,
   pub has_coeff: bool,
   pub tx_size: TxSize,
-  pub tx_type: TxType,
+  pub tx_type: TxTypes,
   pub sidx: u8,
 }
 
@@ -139,7 +140,7 @@ impl Default for PartitionParameters {
       skip: BlockSkip::None,
       has_coeff: true,
       tx_size: TxSize::TX_4X4,
-      tx_type: TxType::DCT_DCT,
+      tx_type: TxTypes::uniform(TxType::DCT_DCT),
       sidx: 0,
     }
   }
@@ -749,9 +750,14 @@ pub fn rdo_tx_size_type<T: Pixel>(
   cw: &mut ContextWriter, bsize: BlockSize, tile_bo: TileBlockOffset,
   luma_mode: PredictionMode, ref_frames: [RefType; 2], mvs: [MotionVector; 2],
   filters: [FilterMode; 2], skip: impl Into<BlockSkip>,
-) -> (TxSize, TxType) {
+) -> (TxSize, TxTypes) {
   let skip = skip.into() != BlockSkip::None;
   let is_inter = !luma_mode.is_intra();
+  if fi.config.tx_search && !skip {
+    return crate::tx_search::search(
+      fi, ts, cw, bsize, tile_bo, luma_mode, ref_frames, mvs, filters,
+    );
+  }
   let mut tx_size = max_txsize_rect_lookup[bsize as usize];
 
   if fi.enable_inter_txfm_split && is_inter && !skip {
@@ -777,7 +783,7 @@ pub fn rdo_tx_size_type<T: Pixel>(
       && !skip;
 
     if !do_rdo_tx_size && !do_rdo_tx_type {
-      return (best_tx_size, best_tx_type);
+      return (best_tx_size, TxTypes::uniform(best_tx_type));
     };
 
     let tx_types =
@@ -822,7 +828,7 @@ pub fn rdo_tx_size_type<T: Pixel>(
     };
   }
 
-  (best_tx_size, best_tx_type)
+  (best_tx_size, TxTypes::uniform(best_tx_type))
 }
 
 #[inline]
@@ -2060,7 +2066,7 @@ pub fn rdo_tx_type_decision<T: Pixel>(
         tile_bo,
         bsize,
         tx_size,
-        tx_type,
+        TxTypes::uniform(tx_type),
         false,
         true,
         rdo_type,
@@ -2078,7 +2084,7 @@ pub fn rdo_tx_type_decision<T: Pixel>(
         tile_bo,
         bsize,
         tx_size,
-        tx_type,
+        TxTypes::uniform(tx_type),
         false,
         CFLParams::default(), // Unused.
         true,

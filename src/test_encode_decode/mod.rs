@@ -35,6 +35,8 @@ mod dav1d;
 mod partition;
 #[cfg(test)]
 mod temporal;
+#[cfg(test)]
+mod tx_search;
 
 #[cfg(feature = "decode_test")]
 use aom::AomDecoder;

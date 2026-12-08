@@ -96,6 +96,10 @@ pub struct EncoderConfig {
   /// Search frame-level CDEF strengths and damping on the deblocked picture.
   #[cfg_attr(feature = "serialize", serde(default))]
   pub cdef_search: bool,
+  /// Search the full transform type sets and transform sizes, including
+  /// inter transform partitioning.
+  #[cfg_attr(feature = "serialize", serde(default))]
+  pub tx_search: bool,
   /// Search and signal separate vertical and horizontal interpolation filters.
   #[cfg_attr(feature = "serialize", serde(default))]
   pub switchable_filters: bool,
@@ -185,6 +189,7 @@ impl EncoderConfig {
       forced_partition: None,
       quantizer: 100,
       cdef_search: false,
+      tx_search: false,
       switchable_filters: false,
       bitrate: 0,
       tune: Tune::default(),
