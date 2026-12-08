@@ -12,6 +12,7 @@ use std::mem::MaybeUninit;
 use super::*;
 
 use crate::compound::{wedge_allowed, CompoundTools, InterBlend};
+use crate::cpu_features::CpuFeatureLevel;
 #[cfg(test)]
 use crate::ec::WriterCounter;
 use crate::global_motion::global_mvs;
@@ -2216,7 +2217,7 @@ impl ContextWriter<'_> {
     eob: u16, pred_mode: PredictionMode, tx_size: TxSize, tx_type: TxType,
     plane_bsize: BlockSize, xdec: usize, ydec: usize,
     use_reduced_tx_set: bool, frame_clipped_txw: usize,
-    frame_clipped_txh: usize,
+    frame_clipped_txh: usize, cpu: CpuFeatureLevel,
   ) -> bool {
     debug_assert!(frame_clipped_txw != 0);
     debug_assert!(frame_clipped_txh != 0);
@@ -2262,7 +2263,7 @@ impl ContextWriter<'_> {
     let levels: &mut [u8] =
       &mut levels_buf[TX_PAD_TOP * (height + TX_PAD_HOR)..];
 
-    self.txb_init_levels(coeffs_in, height, levels, height + TX_PAD_HOR);
+    self.txb_init_levels(coeffs_in, height, levels, height + TX_PAD_HOR, cpu);
 
     let tx_class = tx_type_to_class[tx_type as usize];
     let plane_type = usize::from(plane != 0);
@@ -2289,6 +2290,7 @@ impl ContextWriter<'_> {
     );
     self.encode_coeffs(
       coeffs, levels, scan, eob, tx_size, tx_class, txs_ctx, plane_type, w,
+      cpu,
     );
     let cul_level =
       self.encode_coeff_signs(coeffs, w, plane_type, txb_ctx, cul_level);
@@ -2353,7 +2355,7 @@ impl ContextWriter<'_> {
   fn encode_coeffs<T: Coefficient, W: Writer>(
     &mut self, coeffs: &[T], levels: &mut [u8], scan: &[u16], eob: u16,
     tx_size: TxSize, tx_class: TxClass, txs_ctx: usize, plane_type: usize,
-    w: &mut W,
+    w: &mut W, cpu: CpuFeatureLevel,
   ) {
     let mut coeff_contexts =
       Aligned::<[MaybeUninit<i8>; MAX_CODED_TX_SQUARE]>::uninit_array();
@@ -2366,6 +2368,7 @@ impl ContextWriter<'_> {
       tx_size,
       tx_class,
       &mut coeff_contexts.data,
+      cpu,
     );
 
     let bhl = Self::get_txb_bhl(tx_size);

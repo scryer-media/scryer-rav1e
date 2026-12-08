@@ -10,6 +10,7 @@
 #[cfg(all(test, any(windows, target_os = "linux")))]
 pub(crate) mod abi;
 pub mod cdef;
+pub mod coef;
 pub mod dist;
 pub mod ec;
 pub mod lrf;

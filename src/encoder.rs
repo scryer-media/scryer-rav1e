@@ -2396,6 +2396,7 @@ pub(crate) fn encode_tx_block_sse<T: Pixel, W: Writer>(
       fi.use_reduced_tx_set,
       frame_clipped_txw,
       frame_clipped_txh,
+      fi.cpu_feature_level,
     )
   } else {
     true
