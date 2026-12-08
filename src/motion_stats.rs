@@ -8,8 +8,8 @@
 // PATENTS file, you can obtain it at www.aomedia.org/license/patent.
 
 //! How much of the motion mode and global motion search a frame runs: the
-//! per-preset levels of OBMC and local warped motion, and the statistics of
-//! earlier frames that prune OBMC and global motion.
+//! per-preset levels of local warped motion, and the statistics of earlier
+//! frames that prune OBMC and global motion.
 
 use crate::api::FrameType;
 use crate::encoder::FrameInvariants;
@@ -17,11 +17,6 @@ use crate::partition::{BlockSize, GlobalMVMode};
 use crate::util::Pixel;
 
 const BLOCK_SIZES_ALL: usize = BlockSize::BLOCK_SIZES_ALL;
-
-// Measurement toggles: each prunes one tool the reference way.
-pub const PRUNE_OBMC: bool = true;
-pub const PRUNE_WARP: bool = true;
-pub const PRUNE_GM: bool = true;
 
 /// libaom: FRAME_UPDATE_TYPES
 const FRAME_UPDATE_TYPES: usize = 7;
@@ -51,8 +46,8 @@ fn update_type<T: Pixel>(fi: &FrameInvariants<T>) -> usize {
 const DEFAULT_OBMC_PROBS: [[u8; BLOCK_SIZES_ALL]; FRAME_UPDATE_TYPES] = [
   [0; BLOCK_SIZES_ALL],
   [
-    0, 0, 0, 106, 90, 90, 97, 67, 59, 70, 28, 30, 38, 16, 16, 16, 0, 0, 44, 50,
-    26, 25,
+    0, 0, 0, 106, 90, 90, 97, 67, 59, 70, 28, 30, 38, 16, 16, 16, 0, 0, 44,
+    50, 26, 25,
   ],
   [0; BLOCK_SIZES_ALL],
   [
@@ -65,8 +60,8 @@ const DEFAULT_OBMC_PROBS: [[u8; BLOCK_SIZES_ALL]; FRAME_UPDATE_TYPES] = [
   ],
   [0; BLOCK_SIZES_ALL],
   [
-    0, 0, 0, 103, 89, 89, 89, 62, 63, 76, 34, 35, 32, 19, 16, 16, 0, 0, 49, 55,
-    29, 19,
+    0, 0, 0, 103, 89, 89, 89, 62, 63, 76, 34, 35, 32, 19, 16, 16, 0, 0, 49,
+    55, 29, 19,
   ],
 ];
 
@@ -109,7 +104,10 @@ pub struct MotionStats {
 
 impl Default for MotionStats {
   fn default() -> Self {
-    Self { obmc_probs: DEFAULT_OBMC_PROBS, gm_found: [None; FRAME_UPDATE_TYPES] }
+    Self {
+      obmc_probs: DEFAULT_OBMC_PROBS,
+      gm_found: [None; FRAME_UPDATE_TYPES],
+    }
   }
 }
 
@@ -139,7 +137,8 @@ impl MotionStats {
   ///
   /// libaom: update_gm_stats, av1_encode_frame (obmc_probs)
   pub fn update<T: Pixel>(
-    &mut self, fi: &FrameInvariants<T>, obmc_used: &[[u32; 2]; BLOCK_SIZES_ALL],
+    &mut self, fi: &FrameInvariants<T>,
+    obmc_used: &[[u32; 2]; BLOCK_SIZES_ALL],
   ) {
     let update = update_type(fi);
     let present =
@@ -151,65 +150,6 @@ impl MotionStats {
       let new_prob = if sum > 0 { 128 * used[1] / sum } else { 0 };
       *prob = ((u32::from(*prob) + new_prob) >> 1) as u8;
     }
-  }
-}
-
-/// The OBMC controls of a level.
-///
-/// SAH: set_obmc_controls
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ObmcControls {
-  pub max_blk_size_to_refine: usize,
-  pub max_blk_size: usize,
-  /// 0 and 1 refine at injection and the first stage with a full-pel and a
-  /// sub-pel search; 2 is sub-pel only at the first stage; 3 and 4 the same
-  /// at the last stage.
-  pub refine_level: u8,
-  pub trans_face_off: bool,
-  pub fpel_search_range: usize,
-  pub fpel_search_diag: bool,
-}
-
-/// SAH: set_obmc_controls
-pub const fn obmc_controls(level: u8) -> Option<ObmcControls> {
-  const fn c(
-    max_blk_size_to_refine: usize, max_blk_size: usize, refine_level: u8,
-    trans_face_off: bool, fpel_search_range: usize, fpel_search_diag: bool,
-  ) -> ObmcControls {
-    ObmcControls {
-      max_blk_size_to_refine,
-      max_blk_size,
-      refine_level,
-      trans_face_off,
-      fpel_search_range,
-      fpel_search_diag,
-    }
-  }
-  match level {
-    1 => Some(c(128, 128, 0, false, 16, true)),
-    2 => Some(c(64, 128, 1, false, 16, true)),
-    3 => Some(c(32, 128, 1, false, 8, false)),
-    4 => Some(c(32, 128, 1, true, 16, true)),
-    5 => Some(c(32, 32, 4, true, 8, false)),
-    6 => Some(c(16, 16, 4, true, 8, false)),
-    _ => None,
-  }
-}
-
-/// The SAH OBMC level at preset 2, decided once per encode for a sequence quantizer `qp` (0 to 63),
-/// with the default `seq_qp_mod` of 2.
-///
-/// SAH: svt_aom_get_obmc_level
-pub const fn obmc_level(qp: u32) -> u8 {
-  let level = 5;
-  if qp <= 43 {
-    level + 2
-  } else if qp <= 53 {
-    level + 1
-  } else if qp > 60 {
-    level - 1
-  } else {
-    level
   }
 }
 
@@ -284,21 +224,6 @@ mod tests {
   use super::*;
 
   #[test]
-  fn obmc_levels_follow_the_quantizer_bands() {
-    assert_eq!(obmc_level(15), 7);
-    assert_eq!(obmc_level(43), 7);
-    assert_eq!(obmc_level(44), 6);
-    assert_eq!(obmc_level(53), 6);
-    assert_eq!(obmc_level(54), 5);
-    assert_eq!(obmc_level(60), 5);
-    assert_eq!(obmc_level(61), 4);
-    assert_eq!(obmc_controls(7), None);
-    let six = obmc_controls(6).unwrap();
-    assert_eq!((six.max_blk_size, six.refine_level), (16, 4));
-    assert!(six.trans_face_off && !six.fpel_search_diag);
-  }
-
-  #[test]
   fn wm_levels_follow_the_layer() {
     assert_eq!(wm_level(true, 15), 1);
     assert_eq!(wm_level(false, 15), 3);
@@ -314,11 +239,8 @@ mod tests {
     use crate::api::EncoderConfig;
     use crate::encoder::Sequence;
     use std::sync::Arc;
-    let config = Arc::new(EncoderConfig {
-      width: 64,
-      height: 64,
-      ..Default::default()
-    });
+    let config =
+      Arc::new(EncoderConfig { width: 64, height: 64, ..Default::default() });
     let sequence = Arc::new(Sequence::new(&config));
     let mut fi = FrameInvariants::new(config, sequence);
     fi.frame_type = frame_type;
