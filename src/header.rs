@@ -841,94 +841,105 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
         // Apply grain
         self.write_bit(true)?;
         self.write::<16, u16>(grain_params.random_seed)?;
+        let reuse_slot = fi.film_grain_ref_slot();
         if fi.frame_type == FrameType::INTER {
           // For the purposes of photon noise,
           // it's simpler to always update the params,
           // and the output will be the same.
-          self.write_bit(true)?;
+          // SAH: write_film_grain_params reuses a reference's estimated model.
+          self.write_bit(reuse_slot.is_none())?;
+          if let Some(slot) = reuse_slot {
+            self.write::<3, u8>(slot)?;
+          }
         }
+        if reuse_slot.is_none() {
+          self.write::<4, u8>(grain_params.scaling_points_y.len() as u8)?;
+          for point in &grain_params.scaling_points_y {
+            self.write::<8, u8>(point[0])?;
+            self.write::<8, u8>(point[1])?;
+          }
 
-        self.write::<4, u8>(grain_params.scaling_points_y.len() as u8)?;
-        for point in &grain_params.scaling_points_y {
-          self.write::<8, u8>(point[0])?;
-          self.write::<8, u8>(point[1])?;
-        }
+          let chroma_scaling_from_luma =
+            if fi.sequence.chroma_sampling != ChromaSampling::Cs400 {
+              self.write_bit(grain_params.chroma_scaling_from_luma)?;
+              grain_params.chroma_scaling_from_luma
+            } else {
+              false
+            };
+          if !(fi.sequence.chroma_sampling == ChromaSampling::Cs400
+            || chroma_scaling_from_luma
+            || (fi.sequence.chroma_sampling == ChromaSampling::Cs420
+              && grain_params.scaling_points_y.is_empty()))
+          {
+            self.write::<4, u8>(grain_params.scaling_points_cb.len() as u8)?;
+            for point in &grain_params.scaling_points_cb {
+              self.write::<8, u8>(point[0])?;
+              self.write::<8, u8>(point[1])?;
+            }
+            self.write::<4, u8>(grain_params.scaling_points_cr.len() as u8)?;
+            for point in &grain_params.scaling_points_cr {
+              self.write::<8, u8>(point[0])?;
+              self.write::<8, u8>(point[1])?;
+            }
+          }
 
-        let chroma_scaling_from_luma =
-          if fi.sequence.chroma_sampling != ChromaSampling::Cs400 {
-            self.write_bit(grain_params.chroma_scaling_from_luma)?;
-            grain_params.chroma_scaling_from_luma
+          self.write::<2, u8>(grain_params.scaling_shift - 8)?;
+          self.write::<2, u8>(grain_params.ar_coeff_lag)?;
+
+          let mut num_pos_luma =
+            (2 * grain_params.ar_coeff_lag * (grain_params.ar_coeff_lag + 1))
+              as usize;
+          let mut num_pos_chroma;
+          if !grain_params.scaling_points_y.is_empty() {
+            num_pos_chroma = num_pos_luma + 1;
+            for i in 0..num_pos_luma {
+              self.write::<8, u8>(
+                (grain_params.ar_coeffs_y[i] as i16 + 128) as u8,
+              )?;
+            }
           } else {
-            false
-          };
-        if !(fi.sequence.chroma_sampling == ChromaSampling::Cs400
-          || chroma_scaling_from_luma
-          || (fi.sequence.chroma_sampling == ChromaSampling::Cs420
-            && grain_params.scaling_points_y.is_empty()))
-        {
-          self.write::<4, u8>(grain_params.scaling_points_cb.len() as u8)?;
-          for point in &grain_params.scaling_points_cb {
-            self.write::<8, u8>(point[0])?;
-            self.write::<8, u8>(point[1])?;
+            num_pos_chroma = num_pos_luma;
           }
-          self.write::<4, u8>(grain_params.scaling_points_cr.len() as u8)?;
-          for point in &grain_params.scaling_points_cr {
-            self.write::<8, u8>(point[0])?;
-            self.write::<8, u8>(point[1])?;
-          }
-        }
 
-        self.write::<2, u8>(grain_params.scaling_shift - 8)?;
-        self.write::<2, u8>(grain_params.ar_coeff_lag)?;
-
-        let mut num_pos_luma =
-          (2 * grain_params.ar_coeff_lag * (grain_params.ar_coeff_lag + 1))
-            as usize;
-        let mut num_pos_chroma;
-        if !grain_params.scaling_points_y.is_empty() {
-          num_pos_chroma = num_pos_luma + 1;
-          for i in 0..num_pos_luma {
-            self.write::<8, u8>(
-              (grain_params.ar_coeffs_y[i] as i16 + 128) as u8,
-            )?;
+          if chroma_scaling_from_luma
+            || !grain_params.scaling_points_cb.is_empty()
+          {
+            for i in 0..num_pos_chroma {
+              self.write::<8, u8>(
+                (grain_params.ar_coeffs_cb[i] as i16 + 128) as u8,
+              )?;
+            }
           }
-        } else {
-          num_pos_chroma = num_pos_luma;
-        }
-
-        if chroma_scaling_from_luma
-          || !grain_params.scaling_points_cb.is_empty()
-        {
-          for i in 0..num_pos_chroma {
-            self.write::<8, u8>(
-              (grain_params.ar_coeffs_cb[i] as i16 + 128) as u8,
-            )?;
+          if chroma_scaling_from_luma
+            || !grain_params.scaling_points_cr.is_empty()
+          {
+            for i in 0..num_pos_chroma {
+              self.write::<8, u8>(
+                (grain_params.ar_coeffs_cr[i] as i16 + 128) as u8,
+              )?;
+            }
           }
-        }
-        if chroma_scaling_from_luma
-          || !grain_params.scaling_points_cr.is_empty()
-        {
-          for i in 0..num_pos_chroma {
-            self.write::<8, u8>(
-              (grain_params.ar_coeffs_cr[i] as i16 + 128) as u8,
-            )?;
-          }
-        }
 
-        self.write::<2, u8>(grain_params.ar_coeff_shift - 6)?;
-        self.write::<2, u8>(grain_params.grain_scale_shift)?;
-        if !grain_params.scaling_points_cb.is_empty() {
-          self.write::<8, u8>(grain_params.cb_mult)?;
-          self.write::<8, u8>(grain_params.cb_luma_mult)?;
-          self.write::<9, u16>(grain_params.cb_offset)?;
+          self.write::<2, u8>(grain_params.ar_coeff_shift - 6)?;
+          self.write::<2, u8>(grain_params.grain_scale_shift)?;
+          if !grain_params.scaling_points_cb.is_empty() {
+            self.write::<8, u8>(grain_params.cb_mult)?;
+            self.write::<8, u8>(grain_params.cb_luma_mult)?;
+            self.write::<9, u16>(grain_params.cb_offset)?;
+          }
+          if !grain_params.scaling_points_cr.is_empty() {
+            self.write::<8, u8>(grain_params.cr_mult)?;
+            self.write::<8, u8>(grain_params.cr_luma_mult)?;
+            self.write::<9, u16>(grain_params.cr_offset)?;
+          }
+          self.write_bit(grain_params.overlap_flag)?;
+          // SAH: svt_aom_noise_model_get_grain_parameters leaves clip_to_restricted_range
+          // at zero for an estimated model; only generated noise follows the colour range.
+          self.write_bit(
+            fi.config.film_grain == 0
+              && fi.sequence.pixel_range == PixelRange::Limited,
+          )?;
         }
-        if !grain_params.scaling_points_cr.is_empty() {
-          self.write::<8, u8>(grain_params.cr_mult)?;
-          self.write::<8, u8>(grain_params.cr_luma_mult)?;
-          self.write::<9, u16>(grain_params.cr_offset)?;
-        }
-        self.write_bit(grain_params.overlap_flag)?;
-        self.write_bit(fi.sequence.pixel_range == PixelRange::Limited)?;
       } else {
         // No film grain for this frame
         self.write_bit(false)?;

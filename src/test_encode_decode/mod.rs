@@ -27,6 +27,8 @@ use std::collections::VecDeque;
 mod aom;
 #[cfg(feature = "decode_test_dav1d")]
 mod dav1d;
+#[cfg(test)]
+mod grain;
 
 #[cfg(feature = "decode_test")]
 use aom::AomDecoder;
@@ -65,7 +67,7 @@ pub(crate) enum DecodeResult {
 }
 
 pub(crate) trait TestDecoder<T: Pixel> {
-  fn setup_decoder(w: usize, h: usize) -> Self
+  fn setup_decoder(w: usize, h: usize, apply_grain: bool) -> Self
   where
     Self: Sized;
   fn encode_decode(
@@ -155,7 +157,40 @@ pub(crate) trait TestDecoder<T: Pixel> {
   fn decode_packet(
     &mut self, packet: &[u8], rec_fifo: &mut VecDeque<Frame<T>>, w: usize,
     h: usize, chroma_sampling: ChromaSampling, bit_depth: usize, verify: bool,
+  ) -> DecodeResult {
+    self.decode_packet_with_luma(
+      packet,
+      rec_fifo,
+      w,
+      h,
+      chroma_sampling,
+      bit_depth,
+      verify,
+      None,
+    )
+  }
+  fn decode_packet_with_luma(
+    &mut self, packet: &[u8], rec_fifo: &mut VecDeque<Frame<T>>, w: usize,
+    h: usize, chroma_sampling: ChromaSampling, bit_depth: usize, verify: bool,
+    luma: Option<&mut Vec<u16>>,
   ) -> DecodeResult;
+}
+
+// SAFETY: the decoder owns a live luma plane with h rows of at least w samples.
+unsafe fn copy_luma(
+  dst: &mut Vec<u16>, data: *const u8, stride_bytes: usize, w: usize,
+  h: usize, high_bitdepth: bool,
+) {
+  for y in 0..h {
+    let row = data.add(y * stride_bytes);
+    if high_bitdepth {
+      dst.extend_from_slice(std::slice::from_raw_parts(row.cast::<u16>(), w));
+    } else {
+      dst.extend(
+        std::slice::from_raw_parts(row, w).iter().copied().map(u16::from),
+      );
+    }
+  }
 }
 
 pub fn compare_plane<T: Ord + std::fmt::Debug>(
@@ -835,11 +870,17 @@ fn still_picture_mode(decoder: &str) {
 pub(crate) fn get_decoder<T: Pixel>(
   decoder: &str, w: usize, h: usize,
 ) -> Box<dyn TestDecoder<T>> {
+  get_grain_decoder(decoder, w, h, true)
+}
+
+fn get_grain_decoder<T: Pixel>(
+  decoder: &str, w: usize, h: usize, apply_grain: bool,
+) -> Box<dyn TestDecoder<T>> {
   match decoder {
     #[cfg(feature = "decode_test")]
-    "aom" => Box::new(AomDecoder::<T>::setup_decoder(w, h)),
+    "aom" => Box::new(AomDecoder::<T>::setup_decoder(w, h, apply_grain)),
     #[cfg(feature = "decode_test_dav1d")]
-    "dav1d" => Box::new(Dav1dDecoder::<T>::setup_decoder(w, h)),
+    "dav1d" => Box::new(Dav1dDecoder::<T>::setup_decoder(w, h, apply_grain)),
     _ => unimplemented!(),
   }
 }

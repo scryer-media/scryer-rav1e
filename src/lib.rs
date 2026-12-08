@@ -114,6 +114,7 @@ mod token_cdfs;
 
 mod api;
 mod frame;
+mod grain_analysis;
 mod header;
 
 /// Commonly used types and traits.

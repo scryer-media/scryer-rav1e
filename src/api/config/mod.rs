@@ -35,6 +35,12 @@ pub use crate::tiling::TilingInfo;
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Error)]
 #[non_exhaustive]
 pub enum InvalidConfig {
+  /// Film grain estimation and an explicit film grain table were both requested.
+  #[error("film grain estimation conflicts with a film grain table")]
+  ConflictingFilmGrain,
+  /// The film grain denoise strength is invalid.
+  #[error("invalid film grain strength {0} (expected <= 50)")]
+  InvalidFilmGrain(u8),
   /// The width is invalid.
   #[error("invalid width {0} (expected >= 16, <= 65535)")]
   InvalidWidth(usize),
@@ -306,6 +312,14 @@ impl Config {
     use InvalidConfig::*;
 
     let config = &self.enc;
+
+    if config.film_grain > 0 && config.film_grain_params.is_some() {
+      return Err(ConflictingFilmGrain);
+    }
+    // SAH: svt_av1_verify_settings
+    if config.film_grain > 50 {
+      return Err(InvalidFilmGrain(config.film_grain));
+    }
 
     if (config.still_picture && config.width < 1)
       || (!config.still_picture && config.width < 16)

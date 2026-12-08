@@ -27,13 +27,15 @@ pub(crate) struct Dav1dDecoder<T: Pixel> {
 }
 
 impl<T: Pixel> TestDecoder<T> for Dav1dDecoder<T> {
-  fn setup_decoder(_w: usize, _h: usize) -> Self {
+  fn setup_decoder(_w: usize, _h: usize, apply_grain: bool) -> Self {
     unsafe {
       let mut settings = MaybeUninit::uninit();
       dav1d_default_settings(settings.as_mut_ptr());
 
       // Was initialized by dav1d_default_settings().
-      let settings = settings.assume_init();
+      let mut settings = settings.assume_init();
+      settings.apply_grain = i32::from(apply_grain);
+      settings.max_frame_delay = 1;
 
       let mut dec: Dav1dDecoder<T> =
         Dav1dDecoder { dec: ptr::null_mut(), pixel: PhantomData };
@@ -47,9 +49,10 @@ impl<T: Pixel> TestDecoder<T> for Dav1dDecoder<T> {
     }
   }
 
-  fn decode_packet(
+  fn decode_packet_with_luma(
     &mut self, packet: &[u8], rec_fifo: &mut VecDeque<Frame<T>>, w: usize,
     h: usize, chroma_sampling: ChromaSampling, bit_depth: usize, verify: bool,
+    mut luma: Option<&mut Vec<u16>>,
   ) -> DecodeResult {
     let mut corrupted_count = 0;
     let mut data = SafeDav1dData::new(packet);
@@ -72,6 +75,18 @@ impl<T: Pixel> TestDecoder<T> for Dav1dDecoder<T> {
           panic!("Decode fail");
         }
 
+        if let Some(dst) = luma.as_deref_mut() {
+          unsafe {
+            copy_luma(
+              dst,
+              pic.0.data[0].cast(),
+              pic.0.stride[0] as usize,
+              w,
+              h,
+              bit_depth > 8,
+            );
+          }
+        }
         if verify {
           let rec = rec_fifo.pop_front().unwrap();
           compare_pic(&pic.0, &rec, bit_depth, w, h, chroma_sampling);
@@ -142,8 +157,8 @@ fn compare_pic<T: Pixel>(
   use crate::frame::Plane;
 
   let cmp_plane = |data, stride, frame_plane: &Plane<T>, pli| {
-    let w = width >> frame_plane.cfg.xdec;
-    let h = height >> frame_plane.cfg.ydec;
+    let w = width.div_ceil(1 << frame_plane.cfg.xdec);
+    let h = height.div_ceil(1 << frame_plane.cfg.ydec);
     let rec_stride = frame_plane.cfg.stride;
 
     if bit_depth > 8 {

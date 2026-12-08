@@ -19,12 +19,11 @@ use std::{mem::MaybeUninit, ptr, slice};
 
 pub(crate) struct AomDecoder<T: Pixel> {
   dec: aom_codec_ctx,
-  iter: aom_codec_iter_t,
   pixel: PhantomData<T>,
 }
 
 impl<T: Pixel> TestDecoder<T> for AomDecoder<T> {
-  fn setup_decoder(w: usize, h: usize) -> Self {
+  fn setup_decoder(w: usize, h: usize, apply_grain: bool) -> Self {
     unsafe {
       let interface = aom_codec_av1_dx();
       let cfg = aom_codec_dec_cfg_t {
@@ -47,14 +46,25 @@ impl<T: Pixel> TestDecoder<T> for AomDecoder<T> {
       }
 
       // Was initialized by aom_codec_dec_init_ver().
-      let dec = dec.assume_init();
-      AomDecoder { dec, iter: ptr::null_mut(), pixel: PhantomData }
+      let mut dec = dec.assume_init();
+      if !apply_grain {
+        assert_eq!(
+          aom_codec_control(
+            &mut dec,
+            aom_dec_control_id::AV1D_SET_SKIP_FILM_GRAIN as i32,
+            1i32
+          ),
+          0
+        );
+      }
+      AomDecoder { dec, pixel: PhantomData }
     }
   }
 
-  fn decode_packet(
+  fn decode_packet_with_luma(
     &mut self, packet: &[u8], rec_fifo: &mut VecDeque<Frame<T>>, w: usize,
     h: usize, chroma_sampling: ChromaSampling, bit_depth: usize, verify: bool,
+    mut luma: Option<&mut Vec<u16>>,
   ) -> DecodeResult {
     let mut corrupted_count = 0;
     unsafe {
@@ -83,12 +93,13 @@ impl<T: Pixel> TestDecoder<T> for AomDecoder<T> {
       }
 
       if ret == 0 {
+        let mut iter = ptr::null();
         loop {
           debug!("Retrieving frame");
-          let img = aom_codec_get_frame(&mut self.dec, &mut self.iter);
+          let img = aom_codec_get_frame(&mut self.dec, &mut iter);
           debug!("Retrieved.");
           if img.is_null() {
-            return DecodeResult::Done;
+            break;
           }
           let mut corrupted = 0;
           let ret = aom_codec_control(
@@ -105,6 +116,16 @@ impl<T: Pixel> TestDecoder<T> for AomDecoder<T> {
           }
           corrupted_count += corrupted;
 
+          if let Some(dst) = luma.as_deref_mut() {
+            copy_luma(
+              dst,
+              (*img).planes[0],
+              (*img).stride[0] as usize,
+              w,
+              h,
+              bit_depth > 8,
+            );
+          }
           if verify {
             let rec = rec_fifo.pop_front().unwrap();
             compare_img(img, &rec, bit_depth, w, h, chroma_sampling);
@@ -115,7 +136,7 @@ impl<T: Pixel> TestDecoder<T> for AomDecoder<T> {
     if corrupted_count > 0 {
       DecodeResult::Corrupted(corrupted_count)
     } else {
-      DecodeResult::NotDone
+      DecodeResult::Done
     }
   }
 }
@@ -137,8 +158,8 @@ fn compare_img<T: Pixel>(
   for (pli, (img_plane, frame_plane)) in
     img_iter.zip(frame.planes.iter()).enumerate().take(planes)
   {
-    let w = width >> frame_plane.cfg.xdec;
-    let h = height >> frame_plane.cfg.ydec;
+    let w = width.div_ceil(1 << frame_plane.cfg.xdec);
+    let h = height.div_ceil(1 << frame_plane.cfg.ydec);
     let rec_stride = frame_plane.cfg.stride;
 
     if bit_depth > 8 {

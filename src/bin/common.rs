@@ -197,6 +197,13 @@ pub struct CliOptions {
     help_heading = "ENCODE SETTINGS"
   )]
   pub film_grain_table: Option<PathBuf>,
+  /// Film grain denoising strength (1..=50; 0 = off). Estimates the grain
+  /// of each source picture and signals it for grain synthesis.
+  #[clap(long, default_value = "0", value_parser = clap::value_parser!(u8).range(0..=50), conflicts_with_all = ["photon_noise", "film_grain_table"], help_heading = "ENCODE SETTINGS")]
+  pub film_grain: u8,
+  /// Encode the denoised picture instead of the source (needs --film-grain).
+  #[clap(long, help_heading = "ENCODE SETTINGS")]
+  pub film_grain_denoise: bool,
   /// Force the high bitdepth codepath even for 8bit content.
   /// Mainly for debugging purposes.
   #[clap(long, help_heading = "ENCODE SETTINGS")]
@@ -683,6 +690,8 @@ fn parse_config(matches: &CliOptions) -> Result<EncoderConfig, CliError> {
   }
 
   cfg.tune = matches.tune;
+  cfg.film_grain = matches.film_grain;
+  cfg.film_grain_denoise = matches.film_grain_denoise;
 
   if cfg.tune == Tune::Psychovisual {
     cfg.speed_settings.transform.tx_domain_distortion = false;

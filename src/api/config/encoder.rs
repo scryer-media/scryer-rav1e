@@ -91,6 +91,13 @@ pub struct EncoderConfig {
   pub tune: Tune,
   /// Parameters for grain synthesis.
   pub film_grain_params: Option<Vec<GrainTableSegment>>,
+  /// Film grain denoising strength (0 = off, 1..=50). Estimates a grain
+  /// model from each source picture and signals it for grain synthesis.
+  #[serde(default)]
+  pub film_grain: u8,
+  /// Code the denoised picture instead of the source when `film_grain` > 0.
+  #[serde(default)]
+  pub film_grain_denoise: bool,
   /// Number of tiles horizontally. Must be a power of two.
   ///
   /// Overridden by [`tiles`], if present.
@@ -167,6 +174,8 @@ impl EncoderConfig {
       bitrate: 0,
       tune: Tune::default(),
       film_grain_params: None,
+      film_grain: 0,
+      film_grain_denoise: false,
       tile_cols: 0,
       tile_rows: 0,
       tiles: 0,

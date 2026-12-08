@@ -87,6 +87,8 @@ pub struct ReferenceFrame<T: Pixel> {
   pub frame_me_stats: RefMEStats,
   pub output_frameno: u64,
   pub segmentation: SegmentationState,
+  /// The estimated film grain the decoder holds for this reference.
+  pub(crate) film_grain: Option<Arc<GrainTableSegment>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -321,11 +323,12 @@ impl Sequence {
       decoder_model_info_present_flag: false,
       level_idx,
       tier,
-      film_grain_params_present: config
-        .film_grain_params
-        .as_ref()
-        .map(|entries| !entries.is_empty())
-        .unwrap_or(false),
+      film_grain_params_present: config.film_grain > 0
+        || config
+          .film_grain_params
+          .as_ref()
+          .map(|entries| !entries.is_empty())
+          .unwrap_or(false),
       timing_info_present: config.enable_timing_info,
       time_base: config.time_base,
     }
@@ -682,6 +685,7 @@ pub struct FrameInvariants<T: Pixel> {
   pub default_filter: FilterMode,
   pub enable_segmentation: bool,
   pub t35_metadata: Box<[T35]>,
+  pub(crate) source_grain: Option<Arc<GrainTableSegment>>,
   /// Target CPU feature level.
   pub cpu_feature_level: crate::cpu_features::CpuFeatureLevel,
 
@@ -954,6 +958,7 @@ impl<T: Pixel> FrameInvariants<T> {
         .transform
         .enable_inter_tx_split,
       t35_metadata: Box::new([]),
+      source_grain: None,
       sequence,
       config,
       coded_frame_data: None,
@@ -1115,7 +1120,7 @@ impl<T: Pixel> FrameInvariants<T> {
     fi.input_frameno = input_frameno;
     fi.me_range_scale = (inter_cfg.group_input_len >> fi.pyramid_level) as u8;
 
-    if fi.show_frame || fi.showable_frame {
+    if fi.config.film_grain == 0 && (fi.show_frame || fi.showable_frame) {
       let cur_frame_time = fi.frame_timestamp();
       // Increment the film grain seed for the next frame
       if let Some(params) =
@@ -1204,8 +1209,35 @@ impl<T: Pixel> FrameInvariants<T> {
       default_filter: self.default_filter,
       enable_segmentation: self.enable_segmentation,
       t35_metadata: self.t35_metadata.clone(),
+      source_grain: self.source_grain.clone(),
       cpu_feature_level: self.cpu_feature_level,
     }
+  }
+
+  /// The reference slot whose film grain this frame can reuse instead of
+  /// signalling its own.
+  // SAH: write_film_grain_params
+  pub(crate) fn film_grain_ref_slot(&self) -> Option<u8> {
+    if self.config.film_grain == 0 || self.frame_type != FrameType::INTER {
+      return None;
+    }
+    let grain = self.source_grain.as_deref()?;
+    let equal = |slot: u8| {
+      self.rec_buffer.frames[slot as usize]
+        .as_ref()
+        .and_then(|r| r.film_grain.as_deref())
+        .is_some_and(|held| film_grain_params_equal(held, grain))
+    };
+    let last = self.ref_frames[LAST_FRAME.to_index()];
+    if equal(last) {
+      return Some(last);
+    }
+    // SAH compares the first backward reference of a B slice and names the
+    // ALTREF_FRAME slot; the comparison here uses that slot so that the
+    // decoder loads the parameters that were compared.
+    let alt = ALTREF_FRAME.to_index();
+    let altref = self.ref_frames[alt];
+    (self.ref_frame_sign_bias[alt] && equal(altref)).then_some(altref)
   }
 
   pub fn set_ref_frame_sign_bias(&mut self) {
@@ -1284,6 +1316,9 @@ impl<T: Pixel> FrameInvariants<T> {
   pub fn film_grain_params(&self) -> Option<&GrainTableSegment> {
     if !(self.show_frame || self.showable_frame) {
       return None;
+    }
+    if self.config.film_grain > 0 {
+      return self.source_grain.as_deref();
     }
     let cur_frame_time = self.frame_timestamp();
     self.config.get_film_grain_at(cur_frame_time)
@@ -3855,6 +3890,7 @@ pub fn update_rec_buffer<T: Pixel>(
     frame_me_stats: fs.frame_me_stats.clone(),
     output_frameno,
     segmentation: fs.segmentation,
+    film_grain: fi.film_grain_params().and(fi.source_grain.clone()),
   });
   for i in 0..REF_FRAMES {
     if (fi.refresh_frame_flags & (1 << i)) != 0 {
@@ -3875,4 +3911,30 @@ mod test {
       PartitionType::PARTITION_SPLIT
     );
   }
+}
+
+/// Whether two film grain models synthesize the same grain; the seed is
+/// signalled per frame and is not compared.
+// SAH: svt_aom_film_grain_params_equal
+fn film_grain_params_equal(
+  a: &GrainTableSegment, b: &GrainTableSegment,
+) -> bool {
+  a.overlap_flag == b.overlap_flag
+    && a.chroma_scaling_from_luma == b.chroma_scaling_from_luma
+    && a.grain_scale_shift == b.grain_scale_shift
+    && a.ar_coeff_shift == b.ar_coeff_shift
+    && a.cb_mult == b.cb_mult
+    && a.cb_luma_mult == b.cb_luma_mult
+    && a.cb_offset == b.cb_offset
+    && a.cr_mult == b.cr_mult
+    && a.cr_luma_mult == b.cr_luma_mult
+    && a.cr_offset == b.cr_offset
+    && a.scaling_shift == b.scaling_shift
+    && a.ar_coeff_lag == b.ar_coeff_lag
+    && a.scaling_points_y == b.scaling_points_y
+    && a.scaling_points_cb == b.scaling_points_cb
+    && a.scaling_points_cr == b.scaling_points_cr
+    && a.ar_coeffs_y == b.ar_coeffs_y
+    && a.ar_coeffs_cb == b.ar_coeffs_cb
+    && a.ar_coeffs_cr == b.ar_coeffs_cr
 }

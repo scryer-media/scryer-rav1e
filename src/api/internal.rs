@@ -17,6 +17,7 @@ use crate::color::ChromaSampling::Cs400;
 use crate::dist::get_satd;
 use crate::encoder::*;
 use crate::frame::*;
+use crate::grain_analysis::GrainAnalysis;
 use crate::partition::*;
 use crate::rate::{
   RCState, FRAME_NSUBTYPES, FRAME_SUBTYPE_I, FRAME_SUBTYPE_P,
@@ -26,6 +27,7 @@ use crate::stats::EncoderStats;
 use crate::tiling::Area;
 use crate::util::Pixel;
 use arrayvec::ArrayVec;
+use av1_grain::GrainTableSegment;
 use av_scenechange::SceneChangeDetector;
 use std::cmp;
 use std::collections::{BTreeMap, BTreeSet};
@@ -221,6 +223,52 @@ impl<T: Pixel> FrameData<T> {
 type FrameQueue<T> = BTreeMap<u64, Option<Arc<Frame<T>>>>;
 type FrameDataQueue<T> = BTreeMap<u64, Option<FrameData<T>>>;
 
+/// A source picture after film grain estimation.
+pub(crate) struct PreparedSource<T: Pixel> {
+  /// The picture to code.
+  pub(crate) frame: Arc<Frame<T>>,
+  pub(crate) grain: Option<Arc<GrainTableSegment>>,
+  /// The source picture, when `frame` is its denoised copy.
+  pub(crate) original: Option<Arc<Frame<T>>>,
+}
+
+/// Estimate film grain once per input picture, in input order, before
+/// lookahead or assignment to a GOP worker.
+// SAH: svt_aom_picture_pre_processing_operations runs
+// denoise_estimate_film_grain on every input picture when
+// film_grain_denoise_strength is set.
+pub(super) fn prepare_source<T: Pixel>(
+  analysis: &mut GrainAnalysis, config: &EncoderConfig, frame: Arc<Frame<T>>,
+) -> PreparedSource<T> {
+  if config.film_grain == 0 {
+    return PreparedSource { frame, grain: None, original: None };
+  }
+  // SAH: assign_film_grain_random_seed gives every input picture the next
+  // seed, whether or not grain is signalled for it.
+  let seed = analysis.next_seed();
+  let Some(estimate) = GrainAnalysis::analyze(
+    &frame,
+    config.chroma_sampling,
+    config.bit_depth,
+    (config.width, config.height),
+    config.film_grain,
+    config.film_grain_denoise,
+  ) else {
+    return PreparedSource { frame, grain: None, original: None };
+  };
+  let mut grain = estimate.grain;
+  grain.random_seed = seed;
+  let grain = Some(Arc::new(grain));
+  match estimate.denoised {
+    Some(denoised) => PreparedSource {
+      frame: Arc::new(denoised),
+      grain,
+      original: Some(frame),
+    },
+    None => PreparedSource { frame, grain, original: None },
+  }
+}
+
 // the fields pub(super) are accessed only by the tests
 pub(crate) struct ContextInner<T: Pixel> {
   pub(crate) frame_count: u64,
@@ -230,6 +278,11 @@ pub(crate) struct ContextInner<T: Pixel> {
   pub(super) frames_processed: u64,
   /// Maps *`input_frameno`* to frames
   pub(super) frame_q: FrameQueue<T>,
+  grain_analysis: GrainAnalysis,
+  /// Maps *`input_frameno`* to the estimated film grain
+  source_grain: BTreeMap<u64, Arc<GrainTableSegment>>,
+  /// Maps *`input_frameno`* to the source of a picture coded denoised
+  grain_originals: BTreeMap<u64, Arc<Frame<T>>>,
   /// Maps *`output_frameno`* to frame data
   pub(super) frame_data: FrameDataQueue<T>,
   /// A list of the `input_frameno` for keyframes in this encode.
@@ -306,6 +359,9 @@ impl<T: Pixel> ContextInner<T> {
       output_frameno: 0,
       frames_processed: 0,
       frame_q: BTreeMap::new(),
+      grain_analysis: GrainAnalysis::default(),
+      source_grain: BTreeMap::new(),
+      grain_originals: BTreeMap::new(),
       frame_data: BTreeMap::new(),
       keyframes,
       keyframes_forced: BTreeSet::new(),
@@ -336,9 +392,24 @@ impl<T: Pixel> ContextInner<T> {
 
   #[profiling::function]
   pub fn send_frame(
-    &mut self, mut frame: Option<Arc<Frame<T>>>,
+    &mut self, frame: Option<Arc<Frame<T>>>, params: Option<FrameParameters>,
+  ) -> Result<(), EncoderStatus> {
+    let source =
+      frame.map(|f| prepare_source(&mut self.grain_analysis, &self.config, f));
+    self.send_prepared_frame(source, params)
+  }
+
+  /// Queue a source picture whose grain has already been estimated at intake.
+  pub(super) fn send_prepared_frame(
+    &mut self, source: Option<PreparedSource<T>>,
     params: Option<FrameParameters>,
   ) -> Result<(), EncoderStatus> {
+    let (mut frame, grain, original) = match source {
+      Some(PreparedSource { frame, grain, original }) => {
+        (Some(frame), grain, original)
+      }
+      None => (None, None, None),
+    };
     if let Some(ref mut frame) = frame {
       use crate::api::color::ChromaSampling;
       let EncoderConfig { width, height, chroma_sampling, .. } = *self.config;
@@ -361,6 +432,12 @@ impl<T: Pixel> ContextInner<T> {
 
     let input_frameno = self.frame_count;
     let is_flushing = frame.is_none();
+    if let Some(grain) = grain {
+      self.source_grain.insert(input_frameno, grain);
+    }
+    if let Some(original) = original {
+      self.grain_originals.insert(input_frameno, original);
+    }
     if !is_flushing {
       self.frame_count += 1;
     }
@@ -475,7 +552,10 @@ impl<T: Pixel> ContextInner<T> {
   fn set_frame_properties(
     &mut self, output_frameno: u64,
   ) -> Result<(), EncoderStatus> {
-    let fi = self.build_frame_properties(output_frameno)?;
+    let mut fi = self.build_frame_properties(output_frameno)?;
+    if let Some(fi) = fi.as_mut().filter(|_| self.config.film_grain > 0) {
+      fi.source_grain = self.source_grain.get(&fi.input_frameno).cloned();
+    }
 
     self.frame_data.insert(
       output_frameno,
@@ -742,6 +822,7 @@ impl<T: Pixel> ContextInner<T> {
         frame_me_stats: fs.frame_me_stats.clone(),
         output_frameno,
         segmentation: fs.segmentation,
+        film_grain: None,
       });
       for i in 0..REF_FRAMES {
         if (fi.refresh_frame_flags & (1 << i)) != 0 {
@@ -824,6 +905,7 @@ impl<T: Pixel> ContextInner<T> {
       frame_me_stats: fs.frame_me_stats.clone(),
       output_frameno,
       segmentation: fs.segmentation,
+      film_grain: None,
     });
     for i in 0..REF_FRAMES {
       if (fi.refresh_frame_flags & (1 << i)) != 0 {
@@ -1547,6 +1629,12 @@ impl<T: Pixel> ContextInner<T> {
       return Err(EncoderStatus::Failure);
     }
 
+    // Quality is always reported against the source, not its denoised copy.
+    let source = match self.grain_originals.get(&input_frameno) {
+      Some(original) if source.is_some() => Some(original.clone()),
+      _ => source,
+    };
+
     self.frames_processed += 1;
     Ok(Packet {
       data,
@@ -1568,6 +1656,10 @@ impl<T: Pixel> ContextInner<T> {
     let frame_q_start = self.frame_q.keys().next().cloned().unwrap_or(0);
     for i in frame_q_start..cur_input_frameno {
       self.frame_q.remove(&i);
+      if self.config.film_grain > 0 {
+        self.source_grain.remove(&i);
+        self.grain_originals.remove(&i);
+      }
     }
 
     if self.output_frameno < 2 {
