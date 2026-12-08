@@ -532,12 +532,12 @@ pub(super) struct BlockSearch {
 impl BlockSearch {
   pub(super) fn new<T: Pixel>(
     fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, cw: &ContextWriter,
-    tile_bo: TileBlockOffset, bsize: BlockSize, pyramid_depth: u64,
+    tile_bo: TileBlockOffset, bsize: BlockSize,
   ) -> Self {
-    // frame_is_boosted and is_boosted_arf2_bwd_type: the top of the
-    // pyramid, and every level above the leaves.
-    let boosted = pyramid_depth > 0 && fi.pyramid_level == 0;
-    let arf2 = fi.pyramid_level < pyramid_depth;
+    // libaom: frame_is_boosted and is_boosted_arf2_bwd_type, by frame
+    // update type.
+    let boosted = crate::motion_stats::is_boosted(fi);
+    let arf2 = crate::motion_stats::is_boosted_arf2(fi);
     BlockSearch {
       cmp_avg: [[false; 9]; 9],
       top_comp_avg: [f64::MAX; 2],

@@ -2263,17 +2263,8 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
   let tools = crate::compound::CompoundTools::of(&fi.sequence);
   let interintra =
     tools.interintra && crate::compound::interintra_allowed(bsize);
-  let mut block_search =
-    (tools.jnt || tools.masked || interintra).then(|| {
-      compound_search::BlockSearch::new(
-        fi,
-        ts,
-        cw,
-        tile_bo,
-        bsize,
-        inter_cfg.pyramid_depth,
-      )
-    });
+  let mut block_search = (tools.jnt || tools.masked || interintra)
+    .then(|| compound_search::BlockSearch::new(fi, ts, cw, tile_bo, bsize));
   // libaom: motion_mode_rd keeps ref_skip_rd for the best mode so far.
   let track = |ts: &mut TileStateMut<'_, T>,
                cw: &mut ContextWriter,

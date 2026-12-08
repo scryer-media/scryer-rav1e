@@ -751,24 +751,11 @@ fn syntax_rates<const N: usize>(cdf: &[u16; N]) -> [u64; N] {
 /// The full-search lambda SAH gives the frame.
 // SAH: svt_aom_compute_rd_mult, svt_aom_lambda_assign
 fn sah_rdmult<T: Pixel>(fi: &FrameInvariants<T>) -> u64 {
-  // SvtAv1FrameUpdateType order
-  const KF: usize = 0;
-  const LF: usize = 1;
-  const ARF: usize = 3;
-  const INTNL_ARF: usize = 6;
+  use crate::motion_stats::{ARF_UPDATE as ARF, KF_UPDATE as KF};
   let bd = fi.sequence.bit_depth;
-  let depth = InterConfig::new(&fi.config).pyramid_depth;
-  let level = fi.pyramid_level;
-  // SAH: set_frame_update_type and update_lambda map the layers alike
-  let update_type = if fi.frame_type == FrameType::KEY {
-    KF
-  } else if depth == 0 || level == depth {
-    LF
-  } else if level == 0 {
-    ARF
-  } else {
-    INTNL_ARF
-  };
+  // SAH: set_frame_update_type (SvtAv1FrameUpdateType shares libaom's
+  // order); the classification picture_rd_mult uses.
+  let update_type = crate::motion_stats::update_type(fi);
   // SAH: svt_aom_compute_rd_mult_based_on_qindex
   let q = dc_q(fi.base_q_idx, 0, bd).get() as i64;
   let mult = match update_type {
@@ -2089,6 +2076,24 @@ pub(crate) fn pick_filter_restoration<T: Pixel>(
 #[cfg(test)]
 pub(crate) mod test {
   use super::*;
+
+  // SAH: svt_aom_compute_rd_mult and the picture lambda share the frame
+  // update type, so at 8 bits they agree on every frame of a shallow deep
+  // group, the leaves taking the leaf factor.
+  #[test]
+  fn sah_rdmult_matches_the_picture_rdmult() {
+    use crate::encoder::picture_rd_mult;
+    let mut group = crate::motion_stats::tests::deep_group(4);
+    for fi in &mut group {
+      fi.base_q_idx = 120;
+      assert_eq!(fi.sequence.bit_depth, 8);
+      assert_eq!(sah_rdmult(fi), picture_rd_mult(fi));
+    }
+    // The internal altref (level 1) and a leaf (level 2) differ only in the
+    // frame type factor, 150 against 180.
+    let (intnl, leaf) = (sah_rdmult(&group[1]), sah_rdmult(&group[2]));
+    assert!(leaf > intnl && leaf * 150 / 180 <= intnl + 1);
+  }
 
   const W: usize = 48;
   const HH: usize = 40;
