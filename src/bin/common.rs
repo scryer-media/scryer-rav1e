@@ -119,6 +119,12 @@ pub struct CliOptions {
   /// Search vertical and horizontal interpolation filters per inter block
   #[clap(long, help_heading = "ENCODE SETTINGS")]
   pub switchable_filters: bool,
+  /// Lower the quantizer of flat, dark and gradient superblocks
+  #[clap(long, help_heading = "ENCODE SETTINGS")]
+  pub variance_boost: bool,
+  /// Preserve texture and grain in rate-distortion decisions
+  #[clap(long, help_heading = "ENCODE SETTINGS")]
+  pub psy_rd: bool,
   /// Minimum quantizer (0-255) to use in bitrate mode [default: 0]
   #[clap(long, value_parser, help_heading = "ENCODE SETTINGS")]
   pub min_quantizer: Option<u8>,
@@ -473,6 +479,8 @@ pub fn parse_cli() -> Result<ParsedCliOptions, CliError> {
   let mut enc = enc.map_or_else(|| parse_config(&matches), Ok)?;
   enc.cdef_search |= matches.cdef_search;
   enc.switchable_filters |= matches.switchable_filters;
+  enc.variance_boost |= matches.variance_boost;
+  enc.psy_rd |= matches.psy_rd;
 
   let verbose = if matches.quiet {
     Verboseness::Quiet

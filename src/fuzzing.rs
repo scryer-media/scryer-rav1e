@@ -229,6 +229,8 @@ impl Arbitrary<'_> for ArbitraryEncoder {
       quantizer: Arbitrary::arbitrary(u)?,
       cdef_search: false,
       switchable_filters: false,
+      variance_boost: false,
+      psy_rd: false,
       min_quantizer: Arbitrary::arbitrary(u)?,
       bitrate: Arbitrary::arbitrary(u)?,
       tile_cols: u.int_in_range(0..=2)?,
