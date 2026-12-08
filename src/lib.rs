@@ -104,6 +104,7 @@ mod levels;
 mod lrf;
 mod mc;
 mod me;
+mod motion_stats;
 mod obmc;
 mod rate;
 mod recon_intra;

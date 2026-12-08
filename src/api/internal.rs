@@ -258,6 +258,8 @@ pub(crate) struct ContextInner<T: Pixel> {
   opaque_q: BTreeMap<u64, Opaque>,
   /// Optional T35 metadata per frame
   t35_q: BTreeMap<u64, Box<[T35]>>,
+  /// Statistics of coded frames that prune the search of later ones.
+  motion_stats: crate::motion_stats::MotionStats,
 }
 
 impl<T: Pixel> ContextInner<T> {
@@ -331,6 +333,7 @@ impl<T: Pixel> ContextInner<T> {
       next_lookahead_output_frameno: 0,
       opaque_q: BTreeMap::new(),
       t35_q: BTreeMap::new(),
+      motion_stats: Default::default(),
     }
   }
 
@@ -746,6 +749,7 @@ impl<T: Pixel> ContextInner<T> {
         output_frameno,
         segmentation: fs.segmentation,
         global_motion: Default::default(),
+        pyramid_level: fi.pyramid_level,
       });
       for i in 0..REF_FRAMES {
         if (fi.refresh_frame_flags & (1 << i)) != 0 {
@@ -832,6 +836,7 @@ impl<T: Pixel> ContextInner<T> {
       output_frameno,
       segmentation: fs.segmentation,
       global_motion: Default::default(),
+      pyramid_level: fi.pyramid_level,
     });
     for i in 0..REF_FRAMES {
       if (fi.refresh_frame_flags & (1 << i)) != 0 {
@@ -1397,6 +1402,7 @@ impl<T: Pixel> ContextInner<T> {
     frame_data.fi.set_quantizers(&qps);
 
     frame_data.fi.prepare_temporal_prediction();
+    frame_data.fi.motion_stats = self.motion_stats.frame(&frame_data.fi);
     if self.rc_state.needs_trial_encode(fti) {
       let mut trial_fs = frame_data.fs.clone();
       let data =
@@ -1421,6 +1427,7 @@ impl<T: Pixel> ContextInner<T> {
 
     let data =
       encode_frame(&mut frame_data.fi, &mut frame_data.fs, &self.inter_cfg);
+    self.motion_stats.update(&frame_data.fi, &frame_data.fs.obmc_used);
     #[cfg(feature = "dump_lookahead_data")]
     {
       let input_frameno = frame_data.fi.input_frameno;

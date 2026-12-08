@@ -11,8 +11,8 @@
 //! from feature corners and a dense optical flow, its parameter coding, and
 //! the motion vector and warp it gives a block.
 //!
-//! The estimation follows libaom at its speed 0 and 1 settings: the DISFLOW
-//! method on FAST-9 corners, RANSAC for ROTZOOM models, five refinement
+//! The estimation follows libaom at its speed 2 settings: the DISFLOW method
+//! on FAST-9 corners, RANSAC for ROTZOOM models, two parameter refinement
 //! steps and an error advantage threshold of 0.65.
 
 use arrayvec::ArrayVec;
@@ -47,11 +47,12 @@ const GM_ALPHA_PREC_DIFF: u32 = WARPEDMODEL_PREC_BITS - GM_ALPHA_PREC_BITS;
 const GM_TRANS_MAX: i32 = 1 << GM_ABS_TRANS_BITS;
 const GM_ALPHA_MAX: i32 = 1 << GM_ABS_ALPHA_BITS;
 
-// libaom: global_motion.h, global_motion_facade.c (speed 0 and 1)
+// libaom: set_good_speed_features_framesize_independent
 const ERRORADV_TR: f64 = 0.65;
 const ERRORADV_EARLY_TR: f64 = 0.70;
 const ERRORADV_PROD_TR: f64 = 20000.0;
-const NUM_REFINEMENT_STEPS: u32 = 5;
+const NUM_REFINEMENT_STEPS: u32 =
+  if crate::motion_stats::PRUNE_GM { 2 } else { 5 };
 const AV1_PROB_COST_SHIFT: u32 = 9;
 
 // libaom: warped_motion.h
@@ -1411,7 +1412,7 @@ impl<T: Pixel> ErrorContext<'_, T> {
   /// libaom: av1_refine_integerized_param
   fn refine(
     &mut self, fi: &FrameInvariants<T>, rf: RefType, gm: &mut GlobalMotion,
-    ref_frame_error: i64,
+    ref_frame_error: i64, n_refinements: u32,
   ) -> i64 {
     let wmtype = gm.wmtype;
     let n_params = match wmtype {
@@ -1422,14 +1423,20 @@ impl<T: Pixel> ErrorContext<'_, T> {
     };
     force_wmtype(gm, wmtype);
     gm.wmtype = get_wmtype(&gm.mat);
+    if n_refinements == 0 {
+      // The error may stop early once the model cannot be accepted.
+      let threshold =
+        (ref_frame_error as f64 * ERRORADV_TR).round_ties_even() as i64;
+      return self.warp_error(fi, rf, &gm.mat, threshold);
+    }
     let threshold =
       (ref_frame_error as f64 * ERRORADV_EARLY_TR).round_ties_even() as i64;
     let mut best_error = self.warp_error(fi, rf, &gm.mat, threshold);
     if best_error > threshold {
       return i64::MAX;
     }
-    let mut step = 1 << (NUM_REFINEMENT_STEPS - 1);
-    for _ in 0..NUM_REFINEMENT_STEPS {
+    let mut step = 1 << (n_refinements - 1);
+    for _ in 0..n_refinements {
       for p in 0..n_params {
         let mut step_dir = 0;
         let curr = gm.mat[p];
@@ -1512,7 +1519,7 @@ fn global_motion_for_ref<T: Pixel>(
   if ref_frame_error == 0 {
     return best;
   }
-  let warp_error = ctx.refine(fi, rf, &mut gm, ref_frame_error);
+  let warp_error = ctx.refine(fi, rf, &mut gm, ref_frame_error, NUM_REFINEMENT_STEPS);
   if gm.wmtype <= GlobalMVMode::TRANSLATION {
     return best;
   }
@@ -1568,6 +1575,10 @@ fn search_refs<T: Pixel>(
     if rec.width as usize != fi.width || rec.height as usize != fi.height {
       continue;
     }
+    // libaom: a reference above the frame in the pyramid is not searched.
+    if crate::motion_stats::PRUNE_GM && rec.pyramid_level > fi.pyramid_level {
+      continue;
+    }
     let dist = fi.sequence.get_relative_dist(rec.order_hint, fi.order_hint);
     if dist != 0 {
       dirs[usize::from(dist > 0)].push((dist.abs(), r));
@@ -1599,7 +1610,10 @@ pub fn estimate_global_motion<T: Pixel>(
   fi.global_motion = [GlobalMotion::IDENTITY; INTER_REFS_PER_FRAME];
   fi.globalmv_transformation_type =
     [GlobalMVMode::IDENTITY; INTER_REFS_PER_FRAME];
-  if !fi.config.motion_modes || fi.frame_type != crate::api::FrameType::INTER {
+  if !fi.config.motion_modes
+    || fi.frame_type != crate::api::FrameType::INTER
+    || (crate::motion_stats::PRUNE_GM && fi.motion_stats.gm_search_disabled)
+  {
     return;
   }
   // libaom: frame_is_boosted selects GM_REDUCED_REF_SEARCH_SKIP_L2_L3_ARF2
@@ -1714,6 +1728,7 @@ mod tests {
       output_frameno: 0,
       segmentation: Default::default(),
       global_motion: Default::default(),
+      pyramid_level: 0,
     }));
     fi
   }
@@ -1751,6 +1766,14 @@ mod tests {
   const EXPECTED_REFINED: (usize, i64, i64, GlobalMVMode, [i32; 6]) = (
     48,
     2_985_416,
+    410_668,
+    GlobalMVMode::ROTZOOM,
+    [396_288, -178_176, 67_480, 682, -682, 67_480],
+  );
+  // The same model with no parameter refinement, and with the two steps of
+  // speed 2.
+  const EXPECTED_UNREFINED_ERROR: i64 = 411_675;
+  const EXPECTED_SPEED2_REFINED: (i64, GlobalMVMode, [i32; 6]) = (
     410_668,
     GlobalMVMode::ROTZOOM,
     [396_288, -178_176, 67_480, 682, -682, 67_480],
@@ -1855,7 +1878,15 @@ mod tests {
     };
     let set = seg.map.iter().filter(|&&v| v != 0).count();
     let ref_error = ctx.segmented_frame_error(&rf.planes[0]);
-    let warp_error = ctx.refine(&fi, LAST_FRAME, &mut gm, ref_error);
+    let mut unrefined = gm;
+    let error = ctx.refine(&fi, LAST_FRAME, &mut unrefined, ref_error, 0);
+    assert_eq!(error, EXPECTED_UNREFINED_ERROR);
+    assert_eq!((unrefined.wmtype, unrefined.mat), EXPECTED_CONVERTED);
+    let mut speed2 = gm;
+    let error =
+      ctx.refine(&fi, LAST_FRAME, &mut speed2, ref_error, NUM_REFINEMENT_STEPS);
+    assert_eq!((error, speed2.wmtype, speed2.mat), EXPECTED_SPEED2_REFINED);
+    let warp_error = ctx.refine(&fi, LAST_FRAME, &mut gm, ref_error, 5);
     assert_eq!(
       (set, ref_error, warp_error, gm.wmtype, gm.mat),
       EXPECTED_REFINED

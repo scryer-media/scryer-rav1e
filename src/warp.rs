@@ -623,6 +623,137 @@ pub fn refine_warped_mv<T: Pixel>(
   best
 }
 
+/// Whether a model passes the band check of a warp level: models that barely
+/// shear, or shear almost to the limit, are rejected.
+///
+/// SAH: svt_aom_warped_motion_parameters
+pub fn warp_in_band(model: &WarpModel, lower: u32, upper: u32) -> bool {
+  let [alpha, beta, gamma, delta] = model.abcd.map(|v| u32::from(v.unsigned_abs()));
+  !((alpha + beta < lower && gamma + delta < lower)
+    || (4 * alpha + 7 * beta > upper && 4 * gamma + 4 * delta > upper))
+}
+
+/// The model of a block predicted from `samples` with `mv`, if the decoder
+/// accepts it and, with `bands`, it passes the band check.
+///
+/// SAH: svt_aom_warped_motion_parameters
+pub fn banded_warp_model(
+  samples: &Samples, bsize: BlockSize, mv: MotionVector, frame_bo: BlockOffset,
+  bands: Option<(u32, u32)>,
+) -> Option<WarpModel> {
+  local_warp_model(samples, bsize, mv, frame_bo).filter(|model| {
+    bands.map_or(true, |(lower, upper)| warp_in_band(model, lower, upper))
+  })
+}
+
+/// Refine a NEWMV motion vector for warped motion: a search of single steps
+/// at the motion vector precision around a moving centre, testing each
+/// position once and scoring it by the variance of its warped luma
+/// prediction plus its rate. Positions without a valid model are skipped.
+///
+/// SAH: svt_aom_wm_motion_refinement. The motion vector rate uses this
+/// encoder's motion search rate model in place of SAH's mv cost tables, and
+/// positions outside the motion vector range are skipped.
+pub fn sah_refine_warped_mv<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, bo: TileBlockOffset,
+  bsize: BlockSize, ref_frame: RefType, samples: &Samples, mv: MotionVector,
+  ref_mv: MotionVector, iterations: usize, diag: bool,
+  bands: Option<(u32, u32)>,
+) -> MotionVector {
+  // SAH: neighbors, as (row, col).
+  const NEIGHBORS: [(i16, i16); 9] = [
+    (0, 0),
+    (0, -1),
+    (1, 0),
+    (0, 1),
+    (-1, 0),
+    (-1, 1),
+    (1, 1),
+    (1, -1),
+    (-1, -1),
+  ];
+  let (bw, bh) = (bsize.width(), bsize.height());
+  let frame_bo = ts.to_frame_block_offset(bo);
+  let frame_px = (frame_bo.0.x * MI_SIZE, frame_bo.0.y * MI_SIZE);
+  let (x_min, x_max, y_min, y_max) =
+    crate::me::get_mv_range(fi.w_in_b, fi.h_in_b, frame_bo, bw, bh);
+  let in_range = |m: MotionVector| {
+    (x_min..=x_max).contains(&(m.col as isize))
+      && (y_min..=y_max).contains(&(m.row as isize))
+  };
+  let sse_lambda =
+    fi.lambda / f64::from(1 << (2 * (fi.sequence.bit_depth - 8)));
+  let src =
+    ts.input_tile.planes[0].subregion(Area::BlockStartingAt { bo: bo.0 });
+  let mut tmp = Plane::new(bw, bh, 0, 0, 0, 0);
+  let mut cost = |model: &WarpModel, m: MotionVector| -> f64 {
+    warp_plane(
+      fi,
+      0,
+      ref_frame,
+      model,
+      frame_px,
+      &mut tmp.as_region_mut(),
+      bw,
+      bh,
+    );
+    let pred = tmp.as_region();
+    let (mut sum, mut sse) = (0i64, 0i64);
+    for r in 0..bh {
+      for (&s, &p) in src[r][..bw].iter().zip(&pred[r][..bw]) {
+        let d = i64::from(i32::cast_from(s) - i32::cast_from(p));
+        sum += d;
+        sse += d * d;
+      }
+    }
+    (sse - sum * sum / (bw * bh) as i64) as f64
+      + sse_lambda
+        * f64::from(crate::me::get_mv_rate(
+          m,
+          ref_mv,
+          fi.allow_high_precision_mv,
+        ))
+  };
+
+  let step = 1 << i16::from(!fi.allow_high_precision_mv);
+  let positions = if diag { 9 } else { 5 };
+  let mut tested = ArrayVec::<MotionVector, { 9 + 15 * 8 }>::new();
+  let mut centre = mv;
+  let mut prev = mv;
+  let mut best = mv;
+  let mut best_cost = f64::MAX;
+  for iter in 0..iterations {
+    for &(dr, dc) in &NEIGHBORS[usize::from(iter > 0)..positions] {
+      let m =
+        MotionVector { row: centre.row + dr * step, col: centre.col + dc * step };
+      if iter > 0 && (m == prev || tested.contains(&m)) {
+        continue;
+      }
+      if tested.try_push(m).is_err() {
+        continue;
+      }
+      if !in_range(m) {
+        continue;
+      }
+      let Some(model) = banded_warp_model(samples, bsize, m, frame_bo.0, bands)
+      else {
+        continue;
+      };
+      let c = cost(&model, m);
+      if c < best_cost {
+        best = m;
+        best_cost = c;
+      }
+    }
+    prev = centre;
+    centre = best;
+    if prev == best {
+      break;
+    }
+  }
+  best
+}
+
 // libaom: av1_warped_filter; dav1d: dav1d_mc_warp_filter
 const WARPED_FILTER: [[i8; 8]; 193] = [
   [0, 0, 127, 1, 0, 0, 0, 0],

@@ -98,6 +98,7 @@ pub struct ReferenceFrame<T: Pixel> {
   pub output_frameno: u64,
   pub segmentation: SegmentationState,
   pub global_motion: [GlobalMotion; INTER_REFS_PER_FRAME],
+  pub pyramid_level: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -372,6 +373,9 @@ pub struct FrameState<T: Pixel> {
   pub frame_me_stats: RefMEStats,
   pub(crate) saved_field: Option<Arc<crate::temporal_mv::SavedField>>,
   pub enc_stats: EncoderStats,
+  /// For each block size, the final blocks that could use OBMC, by whether
+  /// they do. libaom: rd_counts.obmc_used
+  pub(crate) obmc_used: [[u32; 2]; BlockSize::BLOCK_SIZES_ALL],
 }
 
 impl<T: Pixel> FrameState<T> {
@@ -413,6 +417,7 @@ impl<T: Pixel> FrameState<T> {
       restoration: rs,
       frame_me_stats: me_stats,
       enc_stats: Default::default(),
+      obmc_used: [[0; 2]; BlockSize::BLOCK_SIZES_ALL],
       saved_field: Default::default(),
     }
   }
@@ -458,6 +463,7 @@ impl<T: Pixel> FrameState<T> {
         FrameMEStats::new_arc_array(fi.w_in_b, fi.h_in_b)
       },
       enc_stats: Default::default(),
+      obmc_used: [[0; 2]; BlockSize::BLOCK_SIZES_ALL],
       saved_field: Default::default(),
     }
   }
@@ -650,6 +656,8 @@ pub struct FrameInvariants<T: Pixel> {
   pub t35_metadata: Box<[T35]>,
   /// Target CPU feature level.
   pub cpu_feature_level: crate::cpu_features::CpuFeatureLevel,
+  /// Statistics of earlier frames that prune this frame's search.
+  pub motion_stats: crate::motion_stats::FrameMotionStats,
 
   // These will be set if this is a coded (non-SEF) frame.
   // We do not need them for SEFs.
@@ -903,6 +911,7 @@ impl<T: Pixel> FrameInvariants<T> {
       tx_mode_select: false,
       default_filter: FilterMode::REGULAR,
       cpu_feature_level: Default::default(),
+      motion_stats: Default::default(),
       enable_segmentation: config.speed_settings.segmentation
         != SegmentationLevel::Disabled,
       enable_inter_txfm_split: config
@@ -1180,6 +1189,7 @@ impl<T: Pixel> FrameInvariants<T> {
       enable_segmentation: self.enable_segmentation,
       t35_metadata: self.t35_metadata.clone(),
       cpu_feature_level: self.cpu_feature_level,
+      motion_stats: self.motion_stats,
     }
   }
 
@@ -3541,6 +3551,7 @@ fn encode_tile_group<T: Pixel>(
   }
   // Count each final block once, at its top-left 4x4, after every partition
   // trial has been rolled back.
+  fs.obmc_used = [[0; 2]; BlockSize::BLOCK_SIZES_ALL];
   if fi.is_motion_mode_switchable {
     for y in 0..blocks.rows {
       for (x, b) in blocks[y].iter().enumerate() {
@@ -3551,6 +3562,10 @@ fn encode_tile_group<T: Pixel>(
         {
           if let Some(m) = b.motion_mode {
             fs.enc_stats.motion_mode_counts[m as usize] += 1;
+            // libaom: update_state counts blocks whose motion_mode_allowed
+            // reaches OBMC_CAUSAL.
+            fs.obmc_used[b.bsize as usize]
+              [usize::from(m == MotionMode::OBMC_CAUSAL)] += 1;
           }
         }
       }
@@ -4326,6 +4341,7 @@ pub fn update_rec_buffer<T: Pixel>(
     output_frameno,
     segmentation: fs.segmentation,
     global_motion: fi.global_motion,
+    pyramid_level: fi.pyramid_level,
   });
   for i in 0..REF_FRAMES {
     if (fi.refresh_frame_flags & (1 << i)) != 0 {

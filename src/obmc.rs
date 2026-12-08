@@ -465,18 +465,38 @@ const fn round_signed(v: i64) -> i64 {
   }
 }
 
-/// Refine a NEWMV motion vector for OBMC: a full-pel cross search over the
-/// weighted target, then a sub-pel tree search with the regular filter.
+/// The full-pel stage of an OBMC motion search.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObmcFullPel {
+  /// The most single steps taken.
+  pub range: usize,
+  /// Whether diagonal steps are tried as well.
+  pub diag: bool,
+  /// Start from the motion vector rounded down to full pel and clamped, as
+  /// SAH does, rather than rounded to the nearest, as libaom does.
+  pub floor_start: bool,
+}
+
+impl ObmcFullPel {
+  /// libaom: obmc_full_pixel_search_level 1 (obmc_refining_search_sad).
+  pub const LIBAOM: Self = Self { range: 8, diag: false, floor_start: false };
+}
+
+/// Refine a NEWMV motion vector for OBMC: an optional full-pel search over
+/// the weighted target, then a sub-pel tree search with the regular filter.
+/// Without the full-pel stage the sub-pel search starts from the motion
+/// vector rounded down to full pel.
 ///
 /// libaom (speed 1 profile, the same as SAH at preset 2): av1_single_motion_search
 /// for OBMC_CAUSAL, av1_obmc_full_pixel_search with obmc_refining_search_sad,
-/// av1_find_best_obmc_sub_pixel_tree_up; SAH: svt_aom_obmc_motion_refinement.
-/// The motion vector rate uses this encoder's motion search rate model in
-/// place of libaom's mv cost tables.
+/// av1_find_best_obmc_sub_pixel_tree_up; SAH: svt_aom_obmc_motion_refinement,
+/// single_motion_search. The motion vector rate uses this encoder's motion
+/// search rate model in place of libaom's mv cost tables.
 pub fn obmc_motion_search<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, preds: &ObmcPreds<T>,
   overlaps: &Overlaps, bo: TileBlockOffset, bsize: BlockSize,
   ref_frame: RefType, mv: MotionVector, ref_mv: MotionVector,
+  full_pel: Option<ObmcFullPel>,
 ) -> MotionVector {
   let Some(ref rec) =
     fi.rec_buffer.frames[fi.ref_frames[ref_frame.to_index()] as usize]
@@ -499,44 +519,61 @@ pub fn obmc_motion_search<T: Pixel>(
     u64::from(crate::me::get_mv_rate(m, ref_mv, fi.allow_high_precision_mv))
   };
 
-  // Full pel: libaom obmc_refining_search_sad, range 8, no diagonals.
-  let plane = &rec.frame.planes[0];
-  let po = frame_bo.to_luma_plane_offset();
-  let sad_lambda = (fi.me_lambda * 256.0 * 0.5) as u64;
-  let full_cost = |m: MotionVector| {
-    let pre = plane.region(Area::StartingAt {
-      x: po.x + (m.col / 8) as isize,
-      y: po.y + (m.row / 8) as isize,
-    });
-    256 * target.sad(&pre) + rate(m) * sad_lambda
-  };
-  // libaom: GET_MV_RAWPEL, then clamp_fullmv.
-  let raw = |v: i16| ((i32::from(v) + 3 + i32::from(v >= 0)) >> 3) as isize;
-  let full = |v: isize, lo: isize, hi: isize| {
-    (v.clamp((lo + 7).div_euclid(8), hi.div_euclid(8)) * 8) as i16
-  };
-  let mut best = MotionVector {
-    row: full(raw(mv.row), y_min, y_max),
-    col: full(raw(mv.col), x_min, x_max),
-  };
-  let mut best_cost = full_cost(best);
-  for _ in 0..8 {
-    let mut site = None;
-    for (r, c) in [(-8, 0), (0, -8), (0, 8), (8, 0)] {
-      let m = MotionVector { row: best.row + r, col: best.col + c };
-      if in_range(m) {
-        let cost = full_cost(m);
-        if cost < best_cost {
-          best_cost = cost;
-          site = Some(m);
+  // libaom: obmc_refining_search_sad; SAH: obmc_refining_search_sad, with
+  // the diagonals after the cross.
+  const STEPS: [(i16, i16); 8] =
+    [(-8, 0), (0, -8), (0, 8), (8, 0), (-8, 8), (8, 8), (8, -8), (-8, -8)];
+  let mut best = if let Some(full_pel) = full_pel {
+    let plane = &rec.frame.planes[0];
+    let po = frame_bo.to_luma_plane_offset();
+    let sad_lambda = (fi.me_lambda * 256.0 * 0.5) as u64;
+    let full_cost = |m: MotionVector| {
+      let pre = plane.region(Area::StartingAt {
+        x: po.x + (m.col / 8) as isize,
+        y: po.y + (m.row / 8) as isize,
+      });
+      256 * target.sad(&pre) + rate(m) * sad_lambda
+    };
+    // libaom: GET_MV_RAWPEL, then clamp_fullmv; SAH: a shift, then
+    // clamp_mv.
+    let raw = |v: i16| {
+      if full_pel.floor_start {
+        (v >> 3) as isize
+      } else {
+        ((i32::from(v) + 3 + i32::from(v >= 0)) >> 3) as isize
+      }
+    };
+    let full = |v: isize, lo: isize, hi: isize| {
+      (v.clamp((lo + 7).div_euclid(8), hi.div_euclid(8)) * 8) as i16
+    };
+    let mut best = MotionVector {
+      row: full(raw(mv.row), y_min, y_max),
+      col: full(raw(mv.col), x_min, x_max),
+    };
+    let mut best_cost = full_cost(best);
+    let steps = &STEPS[..if full_pel.diag { 8 } else { 4 }];
+    for _ in 0..full_pel.range {
+      let mut site = None;
+      for &(r, c) in steps {
+        let m = MotionVector { row: best.row + r, col: best.col + c };
+        if in_range(m) {
+          let cost = full_cost(m);
+          if cost < best_cost {
+            best_cost = cost;
+            site = Some(m);
+          }
         }
       }
+      match site {
+        Some(m) => best = m,
+        None => break,
+      }
     }
-    match site {
-      Some(m) => best = m,
-      None => break,
-    }
-  }
+    best
+  } else {
+    // SAH: single_motion_search without the full-pel search.
+    MotionVector { row: (mv.row >> 3) * 8, col: (mv.col >> 3) * 8 }
+  };
   if fi.force_integer_mv != 0 {
     return best;
   }
