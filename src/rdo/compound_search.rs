@@ -213,6 +213,7 @@ struct Model {
   qstep: u64,
   bsize: BlockSize,
   qidx: u8,
+  bit_depth: usize,
 }
 
 impl Model {
@@ -225,11 +226,19 @@ impl Model {
     // dequant_QTX[1] >> (bd - 5)
     let qstep =
       u64::from(crate::quantize::ac_q(qidx, 0, depth).get()) >> (depth - 5);
-    Model { rdmult: rdmult(fi), qstep, bsize, qidx }
+    Model { rdmult: rdmult(fi), qstep, bsize, qidx, bit_depth: depth }
   }
 
   fn rdcost(&self, rate: u32, dist: u64) -> i64 {
     (((u64::from(rate) * self.rdmult + 256) >> 9) + (dist << 7)) as i64
+  }
+
+  /// The luma skip RD of a prediction whose SSE at the coded bit depth is
+  /// `sse`, rounded to eight-bit scale as the variance functions do.
+  // libaom: RDCOST(rdmult, rate, sse_y << 4), sse_y from the highbd vf
+  // (ROUND_POWER_OF_TWO by 2 * (bd - 8))
+  fn skip_rd(&self, rate: u32, sse: u64) -> i64 {
+    self.rdcost(rate, round_sse(sse, self.bit_depth) << 4)
   }
 
   /// The model RD cost of an SSE over `n` samples, plus `rate`.
@@ -560,7 +569,7 @@ impl BlockSearch {
   /// prediction.
   // libaom: motion_mode_rd, ref_skip_rd[1] = RDCOST(rate, sse_y << 4)
   pub(super) fn set_best_mode(&mut self, rate: u32, sse: u64) {
-    self.skip_rd = self.model.rdcost(rate, sse << 4);
+    self.skip_rd = self.model.skip_rd(rate, sse);
   }
 
   /// Records the type NEW_NEWMV chose for its pair.
@@ -766,19 +775,18 @@ pub(super) fn search_compound_type<T: Pixel>(
         predict(ts, blend, mvs);
         let (raw, n) = visible_sse_raw(fi, ts, tile_bo, bsize);
         // libaom: prune_mode_by_skip_rd
-        let found = if st
-          .txfm_gate(bsize, model.rdcost(type_rate + rate_mv, raw << 4))
-        {
-          let sse = round_sse(raw, bit_depth);
-          let model_rd = model.cost(sse, n, type_rate + tmp_rate_mv);
-          estimate_luma(fi, ts, cw, bsize, tile_bo, mode, f64::MAX).map(
-            |(r, d)| {
-              (blend, rd(fi, type_rate + tmp_rate_mv + r, d), mvs, model_rd)
-            },
-          )
-        } else {
-          None
-        };
+        let found =
+          if st.txfm_gate(bsize, model.skip_rd(type_rate + rate_mv, raw)) {
+            let sse = round_sse(raw, bit_depth);
+            let model_rd = model.cost(sse, n, type_rate + tmp_rate_mv);
+            estimate_luma(fi, ts, cw, bsize, tile_bo, mode, f64::MAX).map(
+              |(r, d)| {
+                (blend, rd(fi, type_rate + tmp_rate_mv + r, d), mvs, model_rd)
+              },
+            )
+          } else {
+            None
+          };
         // push_comp_avg_est_rd, prune_comp_eval_using_comp_avg_est_rd
         let est = found.map_or(f64::MAX, |f| f.1);
         let top = &mut st.top_comp_avg;
@@ -806,7 +814,7 @@ pub(super) fn search_compound_type<T: Pixel>(
         predict(ts, blend, mvs);
         let (raw, n) = visible_sse_raw(fi, ts, tile_bo, bsize);
         // libaom: prune_mode_by_skip_rd
-        if st.txfm_gate(bsize, model.rdcost(type_rate + rate_mv, raw << 4)) {
+        if st.txfm_gate(bsize, model.skip_rd(type_rate + rate_mv, raw)) {
           let sse = round_sse(raw, bit_depth);
           let model_rd = model.cost(sse, n, type_rate + tmp_rate_mv);
           estimate_luma(fi, ts, cw, bsize, tile_bo, mode, f64::MAX).map(
@@ -1285,6 +1293,19 @@ mod tests {
     assert!(!check_txfm_eval(b64, 8192, 0, 1, 9, 1, true));
   }
 
+  // libaom: the highbd variance functions round the SSE by 2 * (bd - 8)
+  // before RDCOST(rdmult, rate, sse_y << 4).
+  #[test]
+  fn skip_rd_rounds_high_bit_depth_sse() {
+    let bsize = BlockSize::BLOCK_8X8;
+    let model =
+      |bit_depth| Model { rdmult: 3000, qstep: 40, bsize, qidx: 0, bit_depth };
+    // (1000 + 8) >> 4 = 63 at 10 bit, (1000 + 128) >> 8 = 4 at 12 bit.
+    assert_eq!(model(8).skip_rd(512, 1000), 3000 + (1000 << 11));
+    assert_eq!(model(10).skip_rd(512, 1000), 3000 + (63 << 11));
+    assert_eq!(model(12).skip_rd(512, 1000), 3000 + (4 << 11));
+  }
+
   #[test]
   fn txfm_gate_all_planes_thresholds() {
     let b8 = BlockSize::BLOCK_8X8;
@@ -1338,7 +1359,7 @@ mod tests {
   fn pick_seg_returns_model_rd_and_sse() {
     let bsize = BlockSize::BLOCK_8X8;
     for bit_depth in [8, 10] {
-      let model = Model { rdmult: 3000, qstep: 40, bsize, qidx: 0 };
+      let model = Model { rdmult: 3000, qstep: 40, bsize, qidx: 0, bit_depth };
       let (src, p0, p1) = fixture(bit_depth);
       let (r1, d10) = residuals(&src, &p0, &p1);
       let each = [false, true].map(|inverse| {
@@ -1364,7 +1385,7 @@ mod tests {
     let bsize = BlockSize::BLOCK_8X8;
     let idx_cost = |index: u8| 300 + 40 * u32::from(index);
     for bit_depth in [8, 10] {
-      let model = Model { rdmult: 3000, qstep: 40, bsize, qidx: 0 };
+      let model = Model { rdmult: 3000, qstep: 40, bsize, qidx: 0, bit_depth };
       let (src, p0, p1) = fixture(bit_depth);
       let (r1, d10) = residuals(&src, &p0, &p1);
       let (index, sign, rd, sse) =
