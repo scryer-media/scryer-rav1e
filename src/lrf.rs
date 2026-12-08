@@ -633,6 +633,65 @@ pub fn sgrproj_stripe_filter<T: Pixel, U: Pixel>(
   cdeffed: &PlaneSlice<U>, out: &mut PlaneRegionMut<U>,
 ) {
   let &Rect { width: stripe_w, height: stripe_h, .. } = out.rect();
+  let w0 = xqd[0] as i32;
+  let w1 = xqd[1] as i32;
+  let w2 = (1 << SGRPROJ_PRJ_BITS) - w0 - w1;
+  let bit_depth = fi.sequence.bit_depth;
+
+  #[inline(always)]
+  fn apply_filter<U: Pixel>(
+    out: &mut [U], line: &[U], f_r1: &[u32], f_r2_ab: &[u32], stripe_w: usize,
+    bit_depth: usize, w0: i32, w1: i32, w2: i32,
+  ) {
+    let line_it = line[..stripe_w].iter();
+    let f_r2_ab_it = f_r2_ab[..stripe_w].iter();
+    let f_r1_it = f_r1[..stripe_w].iter();
+    let out_it = out[..stripe_w].iter_mut();
+
+    for ((o, &u), (&f_r2_ab, &f_r1)) in
+      out_it.zip(line_it).zip(f_r2_ab_it.zip(f_r1_it))
+    {
+      let u = i32::cast_from(u) << SGRPROJ_RST_BITS;
+      let v = w0 * f_r2_ab as i32 + w1 * u + w2 * f_r1 as i32;
+      let s = (v + (1 << (SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS) >> 1))
+        >> (SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS);
+      *o = U::cast_from(clamp(s, 0, (1 << bit_depth) - 1));
+    }
+  }
+
+  sgrproj_stripe_rows(
+    set,
+    fi,
+    integral_image_buffer,
+    integral_image_stride,
+    cdeffed,
+    stripe_w,
+    stripe_h,
+    |y, f_r1, f_r2_ab| {
+      apply_filter(
+        &mut out[y],
+        &cdeffed[y],
+        f_r1,
+        f_r2_ab,
+        stripe_w,
+        bit_depth,
+        w0,
+        w1,
+        w2,
+      );
+    },
+  );
+}
+
+/// Computes the self-guided box filter outputs of a stripe row by row and
+/// hands each row's radius-1 and radius-2 outputs to `row`.
+#[inline(always)]
+pub(crate) fn sgrproj_stripe_rows<T: Pixel, U: Pixel>(
+  set: u8, fi: &FrameInvariants<T>,
+  integral_image_buffer: &IntegralImageBuffer, integral_image_stride: usize,
+  cdeffed: &PlaneSlice<U>, stripe_w: usize, stripe_h: usize,
+  mut row: impl FnMut(usize, &[u32], &[u32]),
+) {
   let mut a_r2: [[u32; IMAGE_WIDTH_MAX + 2]; 2] =
     [[0; IMAGE_WIDTH_MAX + 2]; 2];
   let mut b_r2: [[u32; IMAGE_WIDTH_MAX + 2]; 2] =
@@ -786,45 +845,7 @@ pub fn sgrproj_stripe_filter<T: Pixel, U: Pixel>(
         );
       }
 
-      /* apply filter */
-      let w0 = xqd[0] as i32;
-      let w1 = xqd[1] as i32;
-      let w2 = (1 << SGRPROJ_PRJ_BITS) - w0 - w1;
-
-      let line = &cdeffed[y];
-
-      #[inline(always)]
-      fn apply_filter<U: Pixel>(
-        out: &mut [U], line: &[U], f_r1: &[u32], f_r2_ab: &[u32],
-        stripe_w: usize, bit_depth: usize, w0: i32, w1: i32, w2: i32,
-      ) {
-        let line_it = line[..stripe_w].iter();
-        let f_r2_ab_it = f_r2_ab[..stripe_w].iter();
-        let f_r1_it = f_r1[..stripe_w].iter();
-        let out_it = out[..stripe_w].iter_mut();
-
-        for ((o, &u), (&f_r2_ab, &f_r1)) in
-          out_it.zip(line_it).zip(f_r2_ab_it.zip(f_r1_it))
-        {
-          let u = i32::cast_from(u) << SGRPROJ_RST_BITS;
-          let v = w0 * f_r2_ab as i32 + w1 * u + w2 * f_r1 as i32;
-          let s = (v + (1 << (SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS) >> 1))
-            >> (SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS);
-          *o = U::cast_from(clamp(s, 0, (1 << bit_depth) - 1));
-        }
-      }
-
-      apply_filter(
-        &mut out[y],
-        line,
-        &f_r1,
-        f_r2_ab[dy],
-        stripe_w,
-        fi.sequence.bit_depth,
-        w0,
-        w1,
-        w2,
-      );
+      row(y, &f_r1, f_r2_ab[dy]);
     }
   }
 }
@@ -1048,8 +1069,17 @@ pub fn sgrproj_solve<T: Pixel>(
     }
   }
 
+  sgrproj_xqd(set, h, c, cdef_w as f64 * cdef_h as f64)
+}
+
+/// Solves the self-guided projection weights from the accumulated
+/// correlation sums of `n` pixels.
+pub(crate) fn sgrproj_xqd(
+  set: u8, mut h: [[f64; 2]; 2], mut c: [f64; 2], n: f64,
+) -> (i8, i8) {
+  let s_r2: u32 = SGRPROJ_PARAMS_S[set as usize][0];
+  let s_r1: u32 = SGRPROJ_PARAMS_S[set as usize][1];
   // this is lifted almost in-tact from libaom
-  let n = cdef_w as f64 * cdef_h as f64;
   h[0][0] /= n;
   h[0][1] /= n;
   h[1][1] /= n;
@@ -1096,7 +1126,7 @@ pub fn sgrproj_solve<T: Pixel>(
 }
 
 #[profiling::function]
-fn wiener_stripe_filter<T: Pixel>(
+pub(crate) fn wiener_stripe_filter<T: Pixel>(
   coeffs: [[i8; 3]; 2], fi: &FrameInvariants<T>, crop_w: usize, crop_h: usize,
   stripe_w: usize, stripe_h: usize, stripe_x: usize, stripe_y: isize,
   cdeffed: &Plane<T>, deblocked: &Plane<T>, out: &mut Plane<T>, out_y: isize,
@@ -1155,18 +1185,15 @@ fn wiener_stripe_filter<T: Pixel>(
     let n = cmp::min(7, crop_w as isize + 3 - xi as isize);
     for yi in stripe_y - 3..stripe_y + stripe_h as isize + 4 {
       let mut acc = 0;
-      let src = if yi < stripe_y {
-        let ly = cmp::max(clamp(yi, 0, crop_h as isize - 1), stripe_y - 2);
-        deblocked.row(ly)
-      } else if yi < stripe_y + stripe_h as isize {
-        let ly = clamp(yi, 0, crop_h as isize - 1);
-        cdeffed.row(ly)
+      // AV1 get_source_sample: clamp to the plane before choosing the
+      // source, so rows past the frame edge repeat the CDEF output.
+      let y = clamp(yi, 0, crop_h as isize - 1);
+      let src = if y < stripe_y {
+        deblocked.row(cmp::max(y, stripe_y - 2))
+      } else if y < stripe_y + stripe_h as isize {
+        cdeffed.row(y)
       } else {
-        let ly = cmp::min(
-          clamp(yi, 0, crop_h as isize - 1),
-          stripe_y + stripe_h as isize + 1,
-        );
-        deblocked.row(ly)
+        deblocked.row(cmp::min(y, stripe_y + stripe_h as isize + 1))
       };
       let start = i32::cast_from(src[0]);
       let end = i32::cast_from(src[crop_w - 1]);
@@ -1426,9 +1453,23 @@ impl RestorationState {
       uv_unit_size = y_unit_size;
     }
 
+    Self::with_unit_sizes(fi, xdec, ydec, y_unit_size, uv_unit_size)
+  }
+
+  /// Builds the restoration state for the given luma and chroma unit
+  /// sizes, with every plane switchable and every unit unfiltered.
+  pub fn with_unit_sizes<T: Pixel>(
+    fi: &FrameInvariants<T>, xdec: usize, ydec: usize, y_unit_size: usize,
+    uv_unit_size: usize,
+  ) -> Self {
+    let stripe_uv_decimate = usize::from(xdec > 0 && ydec > 0);
+    let y_sb_log2 = if fi.sequence.use_128x128_superblock { 7 } else { 6 };
+    let uv_sb_h_log2 = y_sb_log2 - xdec;
+    let uv_sb_v_log2 = y_sb_log2 - ydec;
+
     // derive the rest
-    let y_unit_log2 = y_unit_size.ilog() - 1;
-    let uv_unit_log2 = uv_unit_size.ilog() - 1;
+    let y_unit_log2 = ILog::ilog(y_unit_size) - 1;
+    let uv_unit_log2 = ILog::ilog(uv_unit_size) - 1;
     let y_cols = ((fi.width + (y_unit_size >> 1)) / y_unit_size).max(1);
     let y_rows = ((fi.height + (y_unit_size >> 1)) / y_unit_size).max(1);
     let uv_cols = ((((fi.width + (1 << xdec >> 1)) >> xdec)
@@ -1562,7 +1603,7 @@ impl RestorationState {
               ));
             }
             RestorationFilter::Sgrproj { set, xqd } => {
-              if !fi.sequence.enable_cdef {
+              if !fi.sequence.enable_cdef && fi.config.restoration_search.is_none() {
                 continue;
               }
 

@@ -102,6 +102,7 @@ mod encoder;
 mod entropymode;
 mod levels;
 mod lrf;
+mod lrf_search;
 mod mc;
 mod me;
 mod rate;
@@ -120,7 +121,7 @@ mod header;
 /// Commonly used types and traits.
 pub mod prelude {
   pub use crate::api::*;
-  pub use crate::encoder::{Sequence, Tune};
+  pub use crate::encoder::{RestorationSearch, Sequence, Tune};
   pub use crate::frame::{
     Frame, FrameParameters, FrameTypeOverride, Plane, PlaneConfig,
   };

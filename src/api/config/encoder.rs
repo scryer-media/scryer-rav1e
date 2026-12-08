@@ -12,7 +12,7 @@ use itertools::*;
 use crate::api::color::*;
 use crate::api::config::GrainTableSegment;
 use crate::api::{Rational, SpeedSettings};
-use crate::encoder::Tune;
+use crate::encoder::{RestorationSearch, Tune};
 use crate::serialize::{Deserialize, Serialize};
 
 use std::fmt;
@@ -96,6 +96,10 @@ pub struct EncoderConfig {
   /// Search frame-level CDEF strengths and damping on the deblocked picture.
   #[cfg_attr(feature = "serialize", serde(default))]
   pub cdef_search: bool,
+  /// Search Wiener and self-guided loop restoration per unit and choose the
+  /// restoration type per frame, with the given search shape.
+  #[cfg_attr(feature = "serialize", serde(default))]
+  pub restoration_search: Option<RestorationSearch>,
   /// Search and signal separate vertical and horizontal interpolation filters.
   #[cfg_attr(feature = "serialize", serde(default))]
   pub switchable_filters: bool,
@@ -185,6 +189,7 @@ impl EncoderConfig {
       forced_partition: None,
       quantizer: 100,
       cdef_search: false,
+      restoration_search: None,
       switchable_filters: false,
       bitrate: 0,
       tune: Tune::default(),

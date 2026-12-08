@@ -60,6 +60,10 @@ pub struct EncoderStats {
   #[cfg(test)]
   #[serde(skip)]
   pub(crate) perceptual_distortion: u64,
+  /// Restoration units coded with no filter, Wiener and self-guided
+  #[cfg(test)]
+  #[serde(skip)]
+  pub(crate) lrf_units: [usize; 3],
 }
 
 impl Default for EncoderStats {
@@ -87,6 +91,8 @@ impl Default for EncoderStats {
       cdef_indices_used: 0,
       #[cfg(test)]
       perceptual_distortion: 0,
+      #[cfg(test)]
+      lrf_units: [0; 3],
     }
   }
 }
@@ -161,6 +167,9 @@ impl AddAssign<&Self> for EncoderStats {
       for (total, added) in
         self.temporal_counts.iter_mut().zip(rhs.temporal_counts)
       {
+        *total += added;
+      }
+      for (total, added) in self.lrf_units.iter_mut().zip(rhs.lrf_units) {
         *total += added;
       }
     }

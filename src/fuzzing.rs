@@ -228,6 +228,7 @@ impl Arbitrary<'_> for ArbitraryEncoder {
       low_latency: Arbitrary::arbitrary(u)?,
       quantizer: Arbitrary::arbitrary(u)?,
       cdef_search: false,
+      restoration_search: None,
       switchable_filters: false,
       min_quantizer: Arbitrary::arbitrary(u)?,
       bitrate: Arbitrary::arbitrary(u)?,
