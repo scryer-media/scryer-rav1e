@@ -293,14 +293,17 @@ unsafe fn forward_transform_avx2<T: Coefficient>(
     let shift = cfg.shift[0] as u8;
     #[target_feature(enable = "avx2")]
     #[inline]
-    unsafe fn load_columns(input_ptr: *const i16, shift: u8) -> I32X8 {
-      // TODO: load 64-bits for x4 wide columns
-      shift_left(
-        I32X8::new(_mm256_cvtepi16_epi32(_mm_loadu_si128(
-          input_ptr as *const _,
-        ))),
-        shift,
-      )
+    unsafe fn load_columns(in_slice: &[i16], shift: u8) -> I32X8 {
+      // Load only the columns the row holds: a 4 wide transform reads 64
+      // bits, so the last row never reads past the input.
+      let ptr = in_slice.as_ptr() as *const _;
+      let row = if in_slice.len() >= 8 {
+        _mm_loadu_si128(ptr)
+      } else {
+        debug_assert!(in_slice.len() >= 4);
+        _mm_loadl_epi64(ptr)
+      };
+      shift_left(I32X8::new(_mm256_cvtepi16_epi32(row)), shift)
     }
 
     // Avoid zero initialization
@@ -311,13 +314,13 @@ unsafe fn forward_transform_avx2<T: Coefficient>(
       for (in_slice, out_reg) in
         input[cg..].chunks(stride).zip(tx_in.iter_mut().rev())
       {
-        *out_reg = MaybeUninit::new(load_columns(in_slice.as_ptr(), shift));
+        *out_reg = MaybeUninit::new(load_columns(in_slice, shift));
       }
     } else {
       for (in_slice, out_reg) in
         input[cg..].chunks(stride).zip(tx_in.iter_mut())
       {
-        *out_reg = MaybeUninit::new(load_columns(in_slice.as_ptr(), shift));
+        *out_reg = MaybeUninit::new(load_columns(in_slice, shift));
       }
     }
 
@@ -425,9 +428,12 @@ unsafe fn forward_transform_avx2<T: Coefficient>(
               );
             }
             PixelType::U16 => {
-              _mm256_storeu_si256(
-                output[c * txfm_size_row + rg..].as_mut_ptr() as *mut _,
-                row_coeffs[c].vec(),
+              // Four coefficients: the low half. A full store would write
+              // four past the last column.
+              let out = &mut output[c * txfm_size_row + rg..][..4];
+              _mm_storeu_si128(
+                out.as_mut_ptr() as *mut _,
+                _mm256_castsi256_si128(row_coeffs[c].vec()),
               );
             }
           }
