@@ -15,7 +15,8 @@ use crate::api::InterConfig;
 
 use crossbeam::channel::*;
 
-use crate::frame::*;
+use crate::api::internal::{prepare_source, PreparedSource};
+use crate::grain_analysis::GrainAnalysis;
 use crate::util::Pixel;
 use av_scenechange::SceneChangeDetector;
 
@@ -23,7 +24,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 struct SubGop<T: Pixel> {
-  frames: Vec<Arc<Frame<T>>>,
+  frames: Vec<PreparedSource<T>>,
   end_gop: bool,
 }
 
@@ -78,10 +79,13 @@ impl<T: Pixel> SceneChange<T> {
 
   // Tell where to split the lookahead
   //
-  fn split(&mut self, lookahead: &[Arc<Frame<T>>]) -> Option<(usize, bool)> {
+  fn split(
+    &mut self, lookahead: &[PreparedSource<T>],
+  ) -> Option<(usize, bool)> {
     self.processed += 1;
 
-    let lookahead_ref: Vec<_> = lookahead[self.frames..].iter().collect();
+    let lookahead_ref: Vec<_> =
+      lookahead[self.frames..].iter().map(|s| &s.frame).collect();
 
     let new_gop = self.detector.analyze_next_frame(
       &lookahead_ref,
@@ -183,7 +187,7 @@ fn workerpool<T: Pixel>(
                     _ => todo!("Error management {:?}", r),
                   }
                 }
-                let _ = inner.send_frame(Some(f), None);
+                let _ = inner.send_prepared_frame(Some(f), None);
               }
             }
 
@@ -266,13 +270,15 @@ impl Config {
     let (send, recv) = bounded(lookahead_distance * 2);
 
     let mut sc = SceneChange::new(pyramid_size, &self.enc);
+    let config = self.enc.clone();
 
     s.spawn_fifo(move |_| {
       let mut lookahead = Vec::new();
+      let mut analysis = GrainAnalysis::default();
       for f in r.iter() {
         let (frame, _params) = f;
-
-        lookahead.push(frame.unwrap());
+        let frame = frame.unwrap();
+        lookahead.push(prepare_source(&mut analysis, &config, frame));
 
         // we need at least lookahead_distance frames to reason
         if lookahead.len() < lookahead_distance {

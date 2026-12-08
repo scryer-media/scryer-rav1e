@@ -13,8 +13,9 @@ use super::*;
 
 #[cfg(test)]
 use crate::ec::WriterCounter;
+use crate::global_motion::global_mvs;
 use crate::mc::FilterMode;
-use crate::predict::PredictionMode;
+use crate::predict::{MotionMode, PredictionMode};
 
 pub const MAX_PLANES: usize = 3;
 
@@ -179,6 +180,8 @@ pub struct Block {
   pub ref_frames: [RefType; 2],
   /// Interpolation filters in AV1 syntax order, vertical then horizontal.
   pub interp_filters: [FilterMode; 2],
+  /// The coded motion mode, or `None` where the block codes none.
+  pub(crate) motion_mode: Option<MotionMode>,
   pub mv: [MotionVector; 2],
   // note: indexes are reflist index, NOT the same as libaom
   pub neighbors_ref_counts: [u8; INTER_REFS_PER_FRAME],
@@ -214,6 +217,7 @@ impl Default for Block {
       temporal_candidate: false,
       ref_frames: [INTRA_FRAME; 2],
       interp_filters: [FilterMode::REGULAR; 2],
+      motion_mode: None,
       mv: [MotionVector::default(); 2],
       neighbors_ref_counts: [0; INTER_REFS_PER_FRAME],
       cdef_index: 0,
@@ -888,11 +892,23 @@ impl ContextWriter<'_> {
     false
   }
 
+  /// `global` holds, per list, the global motion vector of the block when the
+  /// reference's model is more than a translation.
+  ///
+  /// libaom: add_ref_mv_candidate, is_global_mv_block
   fn add_ref_mv_candidate(
     ref_frames: [RefType; 2], blk: &Block,
     mv_stack: &mut ArrayVec<CandidateMV, 9>, weight: u32,
     newmv_count: &mut usize, is_compound: bool,
+    global: [Option<MotionVector>; 2],
   ) -> bool {
+    let is_global_block = matches!(
+      blk.mode,
+      PredictionMode::GLOBALMV | PredictionMode::GLOBAL_GLOBALMV
+    ) && blk.n4_w.min(blk.n4_h) >= 2;
+    let cand_mv = |list: usize, i: usize| {
+      global[list].filter(|_| is_global_block).unwrap_or(blk.mv[i])
+    };
     if !blk.is_inter() {
       /* For intrabc */
       false
@@ -900,13 +916,13 @@ impl ContextWriter<'_> {
       if blk.ref_frames[0] == ref_frames[0]
         && blk.ref_frames[1] == ref_frames[1]
       {
-        let found_match = Self::find_matching_comp_mv_and_update_weight(
-          blk.mv, mv_stack, weight,
-        );
+        let mvs = [cand_mv(0, 0), cand_mv(1, 1)];
+        let found_match =
+          Self::find_matching_comp_mv_and_update_weight(mvs, mv_stack, weight);
 
         if !found_match && mv_stack.len() < MAX_REF_MV_STACK_SIZE {
           let mv_cand =
-            CandidateMV { this_mv: blk.mv[0], comp_mv: blk.mv[1], weight };
+            CandidateMV { this_mv: mvs[0], comp_mv: mvs[1], weight };
 
           mv_stack.push(mv_cand);
         }
@@ -923,13 +939,13 @@ impl ContextWriter<'_> {
       let mut found = false;
       for i in 0..2 {
         if blk.ref_frames[i] == ref_frames[0] {
-          let found_match = Self::find_matching_mv_and_update_weight(
-            blk.mv[i], mv_stack, weight,
-          );
+          let mv = cand_mv(0, i);
+          let found_match =
+            Self::find_matching_mv_and_update_weight(mv, mv_stack, weight);
 
           if !found_match && mv_stack.len() < MAX_REF_MV_STACK_SIZE {
             let mv_cand = CandidateMV {
-              this_mv: blk.mv[i],
+              this_mv: mv,
               comp_mv: MotionVector::default(),
               weight,
             };
@@ -1006,7 +1022,7 @@ impl ContextWriter<'_> {
     &self, bo: TileBlockOffset, row_offset: isize, max_row_offs: isize,
     processed_rows: &mut isize, ref_frames: [RefType; 2],
     mv_stack: &mut ArrayVec<CandidateMV, 9>, newmv_count: &mut usize,
-    bsize: BlockSize, is_compound: bool,
+    bsize: BlockSize, is_compound: bool, global: [Option<MotionVector>; 2],
   ) -> bool {
     let bc = &self.bc;
     let target_n4_w = bsize.width_mi();
@@ -1058,6 +1074,7 @@ impl ContextWriter<'_> {
         len as u32 * weight,
         newmv_count,
         is_compound,
+        global,
       ) {
         found_match = true;
       }
@@ -1072,7 +1089,7 @@ impl ContextWriter<'_> {
     &self, bo: TileBlockOffset, col_offset: isize, max_col_offs: isize,
     processed_cols: &mut isize, ref_frames: [RefType; 2],
     mv_stack: &mut ArrayVec<CandidateMV, 9>, newmv_count: &mut usize,
-    bsize: BlockSize, is_compound: bool,
+    bsize: BlockSize, is_compound: bool, global: [Option<MotionVector>; 2],
   ) -> bool {
     let bc = &self.bc;
 
@@ -1124,6 +1141,7 @@ impl ContextWriter<'_> {
         len as u32 * weight,
         newmv_count,
         is_compound,
+        global,
       ) {
         found_match = true;
       }
@@ -1137,7 +1155,7 @@ impl ContextWriter<'_> {
   fn scan_blk_mbmi(
     &self, bo: TileBlockOffset, ref_frames: [RefType; 2],
     mv_stack: &mut ArrayVec<CandidateMV, 9>, newmv_count: &mut usize,
-    is_compound: bool,
+    is_compound: bool, global: [Option<MotionVector>; 2],
   ) -> bool {
     if bo.0.x >= self.bc.blocks.cols() || bo.0.y >= self.bc.blocks.rows() {
       return false;
@@ -1152,6 +1170,7 @@ impl ContextWriter<'_> {
       weight,
       newmv_count,
       is_compound,
+      global,
     )
   }
 
@@ -1165,7 +1184,7 @@ impl ContextWriter<'_> {
   fn temporal_candidates<T: Pixel>(
     &self, bo: TileBlockOffset, refs: [RefType; 2],
     stack: &mut ArrayVec<CandidateMV, 9>, size: BlockSize,
-    fi: &FrameInvariants<T>,
+    fi: &FrameInvariants<T>, tgmv: [MotionVector; 2],
   ) -> usize {
     let Some(field) = &fi.projected_field else {
       return 0;
@@ -1193,9 +1212,12 @@ impl ContextWriter<'_> {
         blocks.y() + y as usize,
       ) {
         if dx == 0 && dy == 0 {
-          global_context = usize::from(
-            mvs.iter().any(|mv| mv.row.abs() >= 16 || mv.col.abs() >= 16),
-          ) << GLOBALMV_OFFSET;
+          // libaom: add_tpl_ref_mv compares against gm_mv_candidates
+          global_context = usize::from(mvs.iter().zip(tgmv).any(|(mv, g)| {
+            (i32::from(mv.row) - i32::from(g.row)).abs() >= 16
+              || (i32::from(mv.col) - i32::from(g.col)).abs() >= 16
+          }))
+            << GLOBALMV_OFFSET;
         }
         let matched = if refs[1] == NONE_FRAME {
           Self::find_matching_mv_and_update_weight(mvs[0], stack, 2)
@@ -1247,6 +1269,20 @@ impl ContextWriter<'_> {
     fi: &FrameInvariants<T>, is_compound: bool,
   ) -> usize {
     let (_rf, _rf_num) = (INTRA_FRAME, 1);
+
+    let frame_bo = PlaneBlockOffset(BlockOffset {
+      x: self.bc.blocks.x() + bo.0.x,
+      y: self.bc.blocks.y() + bo.0.y,
+    });
+    // libaom: av1_find_mv_refs (gm_mv_candidates)
+    let tgmv = global_mvs(fi, ref_frames, bsize, frame_bo.0);
+    let global: [Option<MotionVector>; 2] = std::array::from_fn(|list| {
+      let r = ref_frames[list];
+      (r != NONE_FRAME
+        && r != INTRA_FRAME
+        && fi.global_motion[r.to_index()].wmtype > GlobalMVMode::TRANSLATION)
+        .then_some(tgmv[list])
+    });
 
     let target_n4_h = bsize.height_mi();
     let target_n4_w = bsize.width_mi();
@@ -1304,6 +1340,7 @@ impl ContextWriter<'_> {
         &mut newmv_count,
         bsize,
         is_compound,
+        global,
       );
       row_match |= found_match;
     }
@@ -1318,6 +1355,7 @@ impl ContextWriter<'_> {
         &mut newmv_count,
         bsize,
         is_compound,
+        global,
       );
       col_match |= found_match;
     }
@@ -1328,6 +1366,7 @@ impl ContextWriter<'_> {
         mv_stack,
         &mut newmv_count,
         is_compound,
+        global,
       );
       row_match |= found_match;
     }
@@ -1338,7 +1377,7 @@ impl ContextWriter<'_> {
     let nearest_count = mv_stack.len();
     Self::add_offset(mv_stack);
     let global_context =
-      self.temporal_candidates(bo, ref_frames, mv_stack, bsize, fi);
+      self.temporal_candidates(bo, ref_frames, mv_stack, bsize, fi, tgmv);
 
     /* Scan the second outer area. */
     let mut far_newmv_count: usize = 0; // won't be used
@@ -1351,6 +1390,7 @@ impl ContextWriter<'_> {
         mv_stack,
         &mut far_newmv_count,
         is_compound,
+        global,
       );
     row_match |= found_match;
 
@@ -1371,6 +1411,7 @@ impl ContextWriter<'_> {
           &mut far_newmv_count,
           bsize,
           is_compound,
+          global,
         );
         row_match |= found_match;
       }
@@ -1388,6 +1429,7 @@ impl ContextWriter<'_> {
           &mut far_newmv_count,
           bsize,
           is_compound,
+          global,
         );
         col_match |= found_match;
       }
@@ -1457,7 +1499,8 @@ impl ContextWriter<'_> {
       }
 
       if is_compound {
-        let mut combined_mvs = [[MotionVector::default(); 2]; 2];
+        // libaom: setup_ref_mv_list fills missing entries with gm_mv_candidates
+        let mut combined_mvs = [tgmv; 2];
 
         for list in 0..2 {
           let mut comp_count = 0;
@@ -1509,12 +1552,12 @@ impl ContextWriter<'_> {
 
     /* TODO: Handle single reference frame extension */
 
-    let frame_bo = PlaneBlockOffset(BlockOffset {
-      x: self.bc.blocks.x() + bo.0.x,
-      y: self.bc.blocks.y() + bo.0.y,
-    });
     // clamp mvs
+    // libaom: setup_ref_mv_list, lower_mv_precision.
+    let precision = fi.mv_precision();
     for mv in mv_stack {
+      mv.this_mv = precision.lower(mv.this_mv);
+      mv.comp_mv = precision.lower(mv.comp_mv);
       let blk_w = bsize.width();
       let blk_h = bsize.height();
       let border_w = 128 + blk_w as isize * 8;
@@ -1914,7 +1957,7 @@ impl ContextWriter<'_> {
     &mut self, w: &mut W, mv: MotionVector, ref_mv: MotionVector,
     mv_precision: MvSubpelPrecision,
   ) {
-    // <https://aomediacodec.github.io/av1-spec/#assign-mv-semantics>
+    // SAH: svt_av1_encode_mv.
     assert!(mv.is_valid());
 
     let diff =

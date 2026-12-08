@@ -34,6 +34,7 @@ pub struct CDFContext {
   pub lrf_sgrproj_cdf: [u16; 2],
   pub lrf_wiener_cdf: [u16; 2],
   pub newmv_cdf: [[u16; 2]; NEWMV_MODE_CONTEXTS],
+  pub obmc_cdf: [[u16; 2]; BlockSize::BLOCK_SIZES_ALL],
   pub palette_uv_mode_cdfs: [[u16; 2]; PALETTE_UV_MODE_CONTEXTS],
   pub palette_y_mode_cdfs:
     [[[u16; 2]; PALETTE_Y_MODE_CONTEXTS]; PALETTE_BSIZE_CTXS],
@@ -50,6 +51,7 @@ pub struct CDFContext {
   pub coeff_base_eob_cdf:
     [[[[u16; 3]; SIG_COEF_CONTEXTS_EOB]; PLANE_TYPES]; TxSize::TX_SIZES],
   pub lrf_switchable_cdf: [u16; 3],
+  pub motion_mode_cdf: [[u16; 3]; BlockSize::BLOCK_SIZES_ALL],
   pub switchable_interp_cdf:
     [[u16; SWITCHABLE_FILTERS]; SWITCHABLE_FILTER_CONTEXTS],
   pub tx_size_cdf: [[[u16; MAX_TX_DEPTH + 1]; TX_SIZE_CONTEXTS]; BIG_TX_CATS],
@@ -125,6 +127,8 @@ impl CDFContext {
       cfl_sign_cdf: default_cfl_sign_cdf,
       cfl_alpha_cdf: default_cfl_alpha_cdf,
       newmv_cdf: default_newmv_cdf,
+      obmc_cdf: default_obmc_cdf,
+      motion_mode_cdf: default_motion_mode_cdf,
       zeromv_cdf: default_zeromv_cdf,
       refmv_cdf: default_refmv_cdf,
       intra_tx_2_cdf: default_intra_tx_2_cdf,
@@ -219,6 +223,8 @@ impl CDFContext {
     reset_1d!(self.cfl_sign_cdf);
     reset_2d!(self.cfl_alpha_cdf);
     reset_2d!(self.newmv_cdf);
+    reset_2d!(self.obmc_cdf);
+    reset_2d!(self.motion_mode_cdf);
     reset_2d!(self.zeromv_cdf);
     reset_2d!(self.refmv_cdf);
 
@@ -405,6 +411,11 @@ impl CDFContext {
       single_ref_cdfs_start + size_of_val(&self.single_ref_cdfs);
     let drl_cdfs_start = self.drl_cdfs.first().unwrap().as_ptr() as usize;
     let drl_cdfs_end = drl_cdfs_start + size_of_val(&self.drl_cdfs);
+    let obmc_start = self.obmc_cdf.as_ptr() as usize;
+    let obmc_end = obmc_start + size_of_val(&self.obmc_cdf);
+    let motion_mode_start = self.motion_mode_cdf.as_ptr() as usize;
+    let motion_mode_end =
+      motion_mode_start + size_of_val(&self.motion_mode_cdf);
     let interp_start = self.switchable_interp_cdf.as_ptr() as usize;
     let interp_end = interp_start + size_of_val(&self.switchable_interp_cdf);
     let compound_mode_cdf_start =
@@ -530,6 +541,8 @@ impl CDFContext {
       ("single_ref_cdfs", single_ref_cdfs_start, single_ref_cdfs_end),
       ("drl_cdfs", drl_cdfs_start, drl_cdfs_end),
       ("switchable_interp_cdf", interp_start, interp_end),
+      ("obmc_cdf", obmc_start, obmc_end),
+      ("motion_mode_cdf", motion_mode_start, motion_mode_end),
       ("compound_mode_cdf", compound_mode_cdf_start, compound_mode_cdf_end),
       ("nmv_context", nmv_context_start, nmv_context_end),
       (
@@ -759,5 +772,191 @@ impl<'a> ContextWriter<'a> {
         self.fc_map = Some(FieldMap { map: self.fc.build_map() });
       }
     }
+  }
+}
+
+#[cfg(test)]
+mod test {
+  use super::*;
+  use std::mem::size_of;
+
+  /// Every CDF in the context as (name, offset in u16, length).
+  fn cdf_layout(fc: &CDFContext) -> Vec<(&'static str, usize, usize)> {
+    fn add<const N: usize>(
+      out: &mut Vec<(&'static str, usize, usize)>, fc: &CDFContext,
+      name: &'static str, cdfs: &[[u16; N]],
+    ) {
+      let base = fc as *const CDFContext as usize;
+      for cdf in cdfs {
+        out.push((name, (cdf.as_ptr() as usize - base) / 2, N));
+      }
+    }
+    let mut out = Vec::new();
+    let o = &mut out;
+    add(o, fc, "comp_bwd_ref_cdf", fc.comp_bwd_ref_cdf.as_flattened());
+    add(o, fc, "comp_mode_cdf", &fc.comp_mode_cdf);
+    add(o, fc, "comp_ref_cdf", fc.comp_ref_cdf.as_flattened());
+    add(o, fc, "comp_ref_type_cdf", &fc.comp_ref_type_cdf);
+    add(o, fc, "dc_sign_cdf", fc.dc_sign_cdf.as_flattened());
+    add(o, fc, "drl_cdfs", &fc.drl_cdfs);
+    add(
+      o,
+      fc,
+      "eob_extra_cdf",
+      fc.eob_extra_cdf.as_flattened().as_flattened(),
+    );
+    add(o, fc, "filter_intra_cdfs", &fc.filter_intra_cdfs);
+    add(o, fc, "intra_inter_cdfs", &fc.intra_inter_cdfs);
+    add(o, fc, "lrf_sgrproj_cdf", std::slice::from_ref(&fc.lrf_sgrproj_cdf));
+    add(o, fc, "lrf_wiener_cdf", std::slice::from_ref(&fc.lrf_wiener_cdf));
+    add(o, fc, "newmv_cdf", &fc.newmv_cdf);
+    add(o, fc, "obmc_cdf", &fc.obmc_cdf);
+    add(o, fc, "palette_uv_mode_cdfs", &fc.palette_uv_mode_cdfs);
+    add(o, fc, "palette_y_mode_cdfs", fc.palette_y_mode_cdfs.as_flattened());
+    add(o, fc, "refmv_cdf", &fc.refmv_cdf);
+    add(o, fc, "single_ref_cdfs", fc.single_ref_cdfs.as_flattened());
+    add(o, fc, "skip_mode_cdfs", &fc.skip_mode_cdfs);
+    add(o, fc, "skip_cdfs", &fc.skip_cdfs);
+    add(o, fc, "txb_skip_cdf", fc.txb_skip_cdf.as_flattened());
+    add(o, fc, "txfm_partition_cdf", &fc.txfm_partition_cdf);
+    add(o, fc, "zeromv_cdf", &fc.zeromv_cdf);
+    add(o, fc, "tx_size_8x8_cdf", &fc.tx_size_8x8_cdf);
+    add(o, fc, "inter_tx_3_cdf", &fc.inter_tx_3_cdf);
+    add(
+      o,
+      fc,
+      "coeff_base_eob_cdf",
+      fc.coeff_base_eob_cdf.as_flattened().as_flattened(),
+    );
+    add(
+      o,
+      fc,
+      "lrf_switchable_cdf",
+      std::slice::from_ref(&fc.lrf_switchable_cdf),
+    );
+    add(o, fc, "motion_mode_cdf", &fc.motion_mode_cdf);
+    add(o, fc, "switchable_interp_cdf", &fc.switchable_interp_cdf);
+    add(o, fc, "tx_size_cdf", fc.tx_size_cdf.as_flattened());
+    add(
+      o,
+      fc,
+      "coeff_base_cdf",
+      fc.coeff_base_cdf.as_flattened().as_flattened(),
+    );
+    add(o, fc, "coeff_br_cdf", fc.coeff_br_cdf.as_flattened().as_flattened());
+    add(
+      o,
+      fc,
+      "deblock_delta_cdf",
+      std::slice::from_ref(&fc.deblock_delta_cdf),
+    );
+    add(o, fc, "deblock_delta_multi_cdf", &fc.deblock_delta_multi_cdf);
+    add(o, fc, "partition_w8_cdf", &fc.partition_w8_cdf);
+    add(o, fc, "eob_flag_cdf16", fc.eob_flag_cdf16.as_flattened());
+    add(o, fc, "intra_tx_2_cdf", fc.intra_tx_2_cdf.as_flattened());
+    add(o, fc, "eob_flag_cdf32", fc.eob_flag_cdf32.as_flattened());
+    add(o, fc, "angle_delta_cdf", &fc.angle_delta_cdf);
+    add(o, fc, "eob_flag_cdf64", fc.eob_flag_cdf64.as_flattened());
+    add(o, fc, "intra_tx_1_cdf", fc.intra_tx_1_cdf.as_flattened());
+    add(o, fc, "cfl_sign_cdf", std::slice::from_ref(&fc.cfl_sign_cdf));
+    add(o, fc, "compound_mode_cdf", &fc.compound_mode_cdf);
+    add(o, fc, "eob_flag_cdf128", fc.eob_flag_cdf128.as_flattened());
+    add(o, fc, "spatial_segmentation_cdfs", &fc.spatial_segmentation_cdfs);
+    add(o, fc, "partition_w128_cdf", &fc.partition_w128_cdf);
+    add(o, fc, "eob_flag_cdf256", fc.eob_flag_cdf256.as_flattened());
+    add(o, fc, "eob_flag_cdf512", fc.eob_flag_cdf512.as_flattened());
+    add(o, fc, "partition_cdf", &fc.partition_cdf);
+    add(o, fc, "eob_flag_cdf1024", fc.eob_flag_cdf1024.as_flattened());
+    add(o, fc, "inter_tx_2_cdf", &fc.inter_tx_2_cdf);
+    add(o, fc, "kf_y_cdf", fc.kf_y_cdf.as_flattened());
+    add(o, fc, "y_mode_cdf", &fc.y_mode_cdf);
+    add(o, fc, "uv_mode_cdf", &fc.uv_mode_cdf);
+    add(o, fc, "uv_mode_cfl_cdf", &fc.uv_mode_cfl_cdf);
+    add(o, fc, "cfl_alpha_cdf", &fc.cfl_alpha_cdf);
+    add(o, fc, "inter_tx_1_cdf", &fc.inter_tx_1_cdf);
+    let nmv = &fc.nmv_context;
+    add(o, fc, "nmv.joints_cdf", std::slice::from_ref(&nmv.joints_cdf));
+    for c in &nmv.comps {
+      add(o, fc, "nmv.sign_cdf", std::slice::from_ref(&c.sign_cdf));
+      add(o, fc, "nmv.class0_hp_cdf", std::slice::from_ref(&c.class0_hp_cdf));
+      add(o, fc, "nmv.hp_cdf", std::slice::from_ref(&c.hp_cdf));
+      add(o, fc, "nmv.class0_cdf", std::slice::from_ref(&c.class0_cdf));
+      add(o, fc, "nmv.bits_cdf", &c.bits_cdf);
+      add(o, fc, "nmv.class0_fp_cdf", &c.class0_fp_cdf);
+      add(o, fc, "nmv.fp_cdf", std::slice::from_ref(&c.fp_cdf));
+      add(o, fc, "nmv.classes_cdf", std::slice::from_ref(&c.classes_cdf));
+    }
+    add(o, fc, "delta_q_cdf", std::slice::from_ref(&fc.delta_q_cdf));
+    out.sort_by_key(|&(_, offset, _)| offset);
+    out
+  }
+
+  // The small log restores before the large one, so a large CDF's
+  // CDF_LEN_MAX window must never cover a small CDF: the large restore
+  // would put back that small CDF's value from the large CDF's log time.
+  #[test]
+  fn cdf_rollback_windows() {
+    let fc = CDFContext::new(0);
+    let layout = cdf_layout(&fc);
+    let total = size_of::<CDFContext>() / 2;
+    // The NMV padding keeps the last window of each classes_cdf and of
+    // joints_cdf inside the context.
+    let padding = (CDF_LEN_MAX - MV_JOINTS) + 2 * (CDF_LEN_MAX - MV_CLASSES);
+    let listed: usize = layout.iter().map(|&(_, _, len)| len).sum();
+    assert!(listed + padding == total, "a CDF is missing from the layout");
+    for pair in layout.windows(2) {
+      let ((a, ao, al), (b, bo, _)) = (pair[0], pair[1]);
+      assert!(ao + al <= bo, "{a} overlaps {b}");
+    }
+    for &(name, offset, len) in &layout {
+      let window =
+        if len <= CDF_LEN_SMALL { CDF_LEN_SMALL } else { CDF_LEN_MAX };
+      assert!(offset + window <= total, "{name} window passes the end");
+      if len > CDF_LEN_SMALL {
+        for &(small, s, _) in layout.iter().filter(|&&(_, s, l)| {
+          l <= CDF_LEN_SMALL && s > offset && s < offset + CDF_LEN_MAX
+        }) {
+          panic!(
+            "small {small} at {s} lies in the window of {name} at {offset}"
+          );
+        }
+      }
+    }
+  }
+
+  // A small CDF next to a large one returns to its checkpoint value after
+  // both are updated in either order and rolled back.
+  #[test]
+  fn cdf_rollback_restores_mixed_sizes() {
+    let mut fc = CDFContext::new(0);
+    let before = fc;
+    let mut log = CDFContextLog::default();
+    let checkpoint = log.checkpoint();
+    let nmv = &fc.nmv_context as *const NMVContext as usize;
+    let base = &fc as *const CDFContext as usize;
+    let classes = CDFOffset::<MV_CLASSES> {
+      offset: nmv - base
+        + std::mem::offset_of!(NMVContext, comps)
+        + std::mem::offset_of!(NMVComponent, classes_cdf),
+      phantom: PhantomData,
+    };
+    let sign = || CDFOffset::<2> {
+      offset: nmv - base
+        + std::mem::offset_of!(NMVContext, comps)
+        + size_of::<NMVComponent>(),
+      phantom: PhantomData,
+    };
+    log.push(&mut fc, sign())[0] ^= 0x55;
+    log.push(&mut fc, classes)[0] ^= 0x55;
+    log.push(&mut fc, sign())[0] ^= 0x2a;
+    log.rollback(&mut fc, &checkpoint);
+    let as_u16 = |c: &CDFContext| unsafe {
+      std::slice::from_raw_parts(
+        c as *const CDFContext as *const u16,
+        size_of::<CDFContext>() / 2,
+      )
+      .to_vec()
+    };
+    assert!(as_u16(&fc) == as_u16(&before));
   }
 }

@@ -133,7 +133,8 @@ impl QuantizationContext {
     } else {
       100
     };
-    let rdmult = (lambda * plane_mult * weight / 100 + 2) >> tune.rshift.max(2);
+    let rdmult =
+      (lambda * plane_mult * weight / 100 + 2) >> tune.rshift.max(2);
     let steps =
       [u32::from(self.dc_quant.get()), u32::from(self.ac_quant.get())];
     let mut model = create_model();
@@ -490,12 +491,11 @@ mod tests {
         let err = |q: i32| (c - q * step).abs();
         let lower = q - q.signum();
         let last = eob > 0 && usize::from(scan[usize::from(eob) - 1]) == pos;
-        let want =
-          if q != 0 && !(last && lower == 0) && err(lower) < err(q) {
-            lower
-          } else {
-            q
-          };
+        let want = if q != 0 && !(last && lower == 0) && err(lower) < err(q) {
+          lower
+        } else {
+          q
+        };
         assert_eq!(levels[pos], want, "round {round} pos {pos}");
       }
     }

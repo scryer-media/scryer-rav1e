@@ -25,6 +25,7 @@ use crate::context::*;
 use crate::deblock::*;
 use crate::ec::*;
 use crate::frame::*;
+use crate::global_motion::{global_warp, GlobalMotion};
 use crate::header::*;
 use crate::lrf::*;
 use crate::mc::{FilterMode, MotionVector};
@@ -32,6 +33,7 @@ use crate::me::*;
 use crate::partition::PartitionType::*;
 use crate::partition::RefType::*;
 use crate::partition::*;
+use crate::predict::MotionMode;
 use crate::predict::{
   luma_ac, AngleDelta, InterCompoundBuffers, IntraEdgeFilterParameters,
   IntraParam, PredictionMode,
@@ -46,7 +48,11 @@ use crate::serialize::{Deserialize, Serialize};
 use crate::stats::EncoderStats;
 use crate::tiling::*;
 use crate::transform::*;
+use crate::tx_search::{uv_inter_tx_type, TxTypes, MAX_TXB};
 use crate::util::*;
+use crate::warp::{
+  find_samples, local_warp_model, warp_plane, warps_chroma, WarpModel,
+};
 use crate::wasm_bindgen::*;
 
 mod partition_search;
@@ -95,6 +101,9 @@ pub struct ReferenceFrame<T: Pixel> {
   /// Percentage of an inter frame's area coded intra, when coefficient
   /// optimisation measured it.
   pub(crate) intra_coded_area: Option<u8>,
+  /// The estimated film grain the decoder holds for this reference.
+  pub(crate) film_grain: Option<Arc<GrainTableSegment>>,
+  pub global_motion: [GlobalMotion; INTER_REFS_PER_FRAME],
 }
 
 #[derive(Debug, Clone, Default)]
@@ -316,7 +325,7 @@ impl Sequence {
       enable_order_hint: !config.still_picture,
       enable_jnt_comp: false,
       enable_ref_frame_mvs: config.temporal_mv && !config.still_picture,
-      enable_warped_motion: false,
+      enable_warped_motion: config.motion_modes && !config.still_picture,
       enable_superres: false,
       enable_cdef: config.speed_settings.cdef && enable_restoration_filters,
       enable_restoration: config.speed_settings.lrf
@@ -329,11 +338,12 @@ impl Sequence {
       decoder_model_info_present_flag: false,
       level_idx,
       tier,
-      film_grain_params_present: config
-        .film_grain_params
-        .as_ref()
-        .map(|entries| !entries.is_empty())
-        .unwrap_or(false),
+      film_grain_params_present: config.film_grain > 0
+        || config
+          .film_grain_params
+          .as_ref()
+          .map(|entries| !entries.is_empty())
+          .unwrap_or(false),
       timing_info_present: config.enable_timing_info,
       time_base: config.time_base,
     }
@@ -486,7 +496,7 @@ impl<T: Pixel> FrameState<T> {
       self.sb_size_log2,
       width,
       height,
-      frame_me_stats,
+      &mut frame_me_stats[..],
     );
 
     f(ts)
@@ -614,6 +624,7 @@ pub struct FrameInvariants<T: Pixel> {
   pub use_prev_frame_mvs: bool,
   pub partition_range: PartitionRange,
   pub globalmv_transformation_type: [GlobalMVMode; INTER_REFS_PER_FRAME],
+  pub global_motion: [GlobalMotion; INTER_REFS_PER_FRAME],
   pub num_tg: usize,
   pub large_scale_tile: bool,
   pub disable_cdf_update: bool,
@@ -662,6 +673,7 @@ pub struct FrameInvariants<T: Pixel> {
   pub default_filter: FilterMode,
   pub enable_segmentation: bool,
   pub t35_metadata: Box<[T35]>,
+  pub(crate) source_grain: Option<Arc<GrainTableSegment>>,
   /// Target CPU feature level.
   pub cpu_feature_level: crate::cpu_features::CpuFeatureLevel,
 
@@ -826,6 +838,26 @@ pub(crate) const fn pos_to_lvl(pos: u64, pyramid_depth: u64) -> u64 {
   pyramid_depth - (pos | (1 << pyramid_depth)).trailing_zeros() as u64
 }
 
+fn allows_eighth_pel(
+  qidx: u8, pixels: u64, reference_areas: impl FnOnce() -> [Option<u8>; 2],
+) -> bool {
+  // SAH: svt_aom_derive_input_resolution, svt_aom_sig_deriv_mode_decision_config_default.
+  const INPUT_SIZE_480P_THRESHOLD: u64 = 0xa1400;
+  const HIGH_PRECISION_Q0: u8 = 128;
+  const HIGH_PRECISION_Q1: u8 = 196;
+  const HIGH_PRECISION_REF_PERCENT: u8 = 50;
+  pixels < INPUT_SIZE_480P_THRESHOLD
+    && (qidx < HIGH_PRECISION_Q0
+      || qidx < HIGH_PRECISION_Q1 && {
+        // SAH: get_ref_hp_percentage. Omit intra references from the rounded-down mean.
+        let percentage = match reference_areas() {
+          [Some(a), Some(b)] => (a + b) / 2,
+          [a, b] => a.or(b).unwrap_or(0),
+        };
+        percentage > HIGH_PRECISION_REF_PERCENT
+      })
+}
+
 impl<T: Pixel> FrameInvariants<T> {
   #[allow(clippy::erasing_op, clippy::identity_op)]
   /// # Panics
@@ -845,7 +877,9 @@ impl<T: Pixel> FrameInvariants<T> {
     let render_and_frame_size_different =
       render_width != width || render_height != height;
 
-    let use_reduced_tx_set = config.speed_settings.transform.reduced_tx_set;
+    // libaom: av1_get_ext_tx_set_type with reduced_tx_set_used = 0
+    let use_reduced_tx_set =
+      config.speed_settings.transform.reduced_tx_set && !config.tx_search;
     // The psychovisual term needs the reconstruction in the pixel domain.
     let use_tx_domain_distortion = config.tune == Tune::Psnr
       && config.speed_settings.transform.tx_domain_distortion
@@ -881,6 +915,7 @@ impl<T: Pixel> FrameInvariants<T> {
       partition_range: config.speed_settings.partition.partition_range,
       globalmv_transformation_type: [GlobalMVMode::IDENTITY;
         INTER_REFS_PER_FRAME],
+      global_motion: [GlobalMotion::IDENTITY; INTER_REFS_PER_FRAME],
       num_tg: 1,
       large_scale_tile: false,
       disable_cdf_update: false,
@@ -893,7 +928,8 @@ impl<T: Pixel> FrameInvariants<T> {
       projected_field: None,
       skip_mode_refs: None,
       is_filter_switchable: sequence.enable_dual_filter,
-      is_motion_mode_switchable: false, // 0: only the SIMPLE motion mode will be used.
+      // Lets each inter block signal its motion mode.
+      is_motion_mode_switchable: config.motion_modes && !config.still_picture,
       disable_frame_end_update_cdf: sequence.reduced_still_picture_hdr,
       allow_warped_motion: false,
       cdef_search_method: if config.cdef_search && sequence.enable_cdef {
@@ -914,6 +950,7 @@ impl<T: Pixel> FrameInvariants<T> {
       base_q_idx: config.quantizer as u8,
       qm_levels: quant_matrix_levels(
         config.quantizer as u8,
+        [0; 3],
         config.quant_matrices,
       ),
       dc_delta_q: [0; 3],
@@ -940,6 +977,7 @@ impl<T: Pixel> FrameInvariants<T> {
         .transform
         .enable_inter_tx_split,
       t35_metadata: Box::new([]),
+      source_grain: None,
       sequence,
       config,
       coded_frame_data: None,
@@ -950,7 +988,8 @@ impl<T: Pixel> FrameInvariants<T> {
     config: Arc<EncoderConfig>, sequence: Arc<Sequence>,
     gop_input_frameno_start: u64, t35_metadata: Box<[T35]>,
   ) -> Self {
-    let tx_mode_select = config.speed_settings.transform.rdo_tx_decision;
+    let tx_mode_select =
+      config.speed_settings.transform.rdo_tx_decision || config.tx_search;
     let mut fi = Self::new(config, sequence);
     fi.input_frameno = gop_input_frameno_start;
     fi.tx_mode_select = tx_mode_select;
@@ -981,7 +1020,9 @@ impl<T: Pixel> FrameInvariants<T> {
     fi.force_integer_mv = 0; // note: should be 1 if fi.intra_only is true
     fi.idx_in_group_output =
       inter_cfg.get_idx_in_group_output(output_frameno_in_gop);
-    fi.tx_mode_select = fi.enable_inter_txfm_split;
+    // SAH: svt_aom_sig_deriv_mode_decision_config, TX_MODE_SELECT when
+    // txs_level is set
+    fi.tx_mode_select = fi.enable_inter_txfm_split || fi.config.tx_search;
 
     let show_existing_frame =
       inter_cfg.get_show_existing_frame(fi.idx_in_group_output);
@@ -1007,6 +1048,9 @@ impl<T: Pixel> FrameInvariants<T> {
 
     fi.use_ref_frame_mvs =
       fi.sequence.enable_ref_frame_mvs && !fi.error_resilient;
+    // AV1: allow_warped_motion is coded only without error resilience.
+    fi.allow_warped_motion =
+      fi.sequence.enable_warped_motion && !fi.error_resilient;
     fi.frame_size_override_flag = if fi.frame_type == FrameType::SWITCH {
       true
     } else if fi.sequence.reduced_still_picture_hdr {
@@ -1103,7 +1147,7 @@ impl<T: Pixel> FrameInvariants<T> {
     fi.input_frameno = input_frameno;
     fi.me_range_scale = (inter_cfg.group_input_len >> fi.pyramid_level) as u8;
 
-    if fi.show_frame || fi.showable_frame {
+    if fi.config.film_grain == 0 && (fi.show_frame || fi.showable_frame) {
       let cur_frame_time = fi.frame_timestamp();
       // Increment the film grain seed for the next frame
       if let Some(params) =
@@ -1164,6 +1208,7 @@ impl<T: Pixel> FrameInvariants<T> {
       use_prev_frame_mvs: self.use_prev_frame_mvs,
       partition_range: self.partition_range,
       globalmv_transformation_type: self.globalmv_transformation_type,
+      global_motion: self.global_motion,
       num_tg: self.num_tg,
       large_scale_tile: self.large_scale_tile,
       disable_cdf_update: self.disable_cdf_update,
@@ -1208,8 +1253,35 @@ impl<T: Pixel> FrameInvariants<T> {
       default_filter: self.default_filter,
       enable_segmentation: self.enable_segmentation,
       t35_metadata: self.t35_metadata.clone(),
+      source_grain: self.source_grain.clone(),
       cpu_feature_level: self.cpu_feature_level,
     }
+  }
+
+  /// The reference slot whose film grain this frame can reuse instead of
+  /// signalling its own.
+  // SAH: write_film_grain_params
+  pub(crate) fn film_grain_ref_slot(&self) -> Option<u8> {
+    if self.config.film_grain == 0 || self.frame_type != FrameType::INTER {
+      return None;
+    }
+    let grain = self.source_grain.as_deref()?;
+    let equal = |slot: u8| {
+      self.rec_buffer.frames[slot as usize]
+        .as_ref()
+        .and_then(|r| r.film_grain.as_deref())
+        .is_some_and(|held| film_grain_params_equal(held, grain))
+    };
+    let last = self.ref_frames[LAST_FRAME.to_index()];
+    if equal(last) {
+      return Some(last);
+    }
+    // SAH compares the first backward reference of a B slice and names the
+    // ALTREF_FRAME slot; the comparison here uses that slot so that the
+    // decoder loads the parameters that were compared.
+    let alt = ALTREF_FRAME.to_index();
+    let altref = self.ref_frames[alt];
+    (self.ref_frame_sign_bias[alt] && equal(altref)).then_some(altref)
   }
 
   pub fn set_ref_frame_sign_bias(&mut self) {
@@ -1268,10 +1340,53 @@ impl<T: Pixel> FrameInvariants<T> {
     y * self.sb_width + x
   }
 
+  pub(crate) fn mv_precision(&self) -> MvSubpelPrecision {
+    if self.force_integer_mv != 0 {
+      MvSubpelPrecision::MV_SUBPEL_NONE
+    } else if self.allow_high_precision_mv {
+      MvSubpelPrecision::MV_SUBPEL_HIGH_PRECISION
+    } else {
+      MvSubpelPrecision::MV_SUBPEL_LOW_PRECISION
+    }
+  }
+
+  fn reference_hp_areas(&self) -> [Option<u8>; 2] {
+    // SAH: get_ref_hp_percentage. Use the nearest past and future reference pictures.
+    let area = |rf: RefType| {
+      self.rec_buffer.frames[self.ref_frames[rf.to_index()] as usize]
+        .as_ref()
+        .and_then(|r| {
+          r.frame_me_stats
+            .read()
+            .expect("poisoned lock")
+            .high_precision_area_pct
+        })
+    };
+    [
+      area(LAST_FRAME),
+      if self.pyramid_level != 0 { area(ALTREF_FRAME) } else { None },
+    ]
+  }
+
   pub fn set_quantizers(&mut self, qps: &QuantizerParameters) {
     self.base_q_idx = qps.ac_qi[0];
-    self.qm_levels =
-      quant_matrix_levels(self.base_q_idx, self.config.quant_matrices);
+    let fine = self.config.eighth_pel
+      && self.frame_type.has_inter()
+      && allows_eighth_pel(
+        self.base_q_idx,
+        u64::from(self.sequence.max_frame_width)
+          * u64::from(self.sequence.max_frame_height),
+        || self.reference_hp_areas(),
+      );
+    #[cfg(test)]
+    let fine = self
+      .config
+      .forced_eighth_pel
+      .map_or(fine, |p| p[(self.input_frameno & 1) as usize]);
+    self.allow_high_precision_mv = self.config.eighth_pel
+      && self.frame_type.has_inter()
+      && self.force_integer_mv == 0
+      && fine;
     let base_q_idx = self.base_q_idx as i32;
     for pi in 0..3 {
       self.dc_delta_q[pi] = (qps.dc_qi[pi] as i32 - base_q_idx) as i8;
@@ -1299,6 +1414,12 @@ impl<T: Pixel> FrameInvariants<T> {
       dist_scale[2] = dist_scale[0];
     }
     self.dist_scale = dist_scale.map(DistortionScale::from);
+    // libaom: av1_set_quantizer, levels from the final chroma deltas
+    self.qm_levels = quant_matrix_levels(
+      self.base_q_idx,
+      self.ac_delta_q,
+      self.config.quant_matrices,
+    );
 
     match self.cdef_search_method {
       CDEFSearchMethod::PickFromQ => {
@@ -1320,6 +1441,9 @@ impl<T: Pixel> FrameInvariants<T> {
   pub fn film_grain_params(&self) -> Option<&GrainTableSegment> {
     if !(self.show_frame || self.showable_frame) {
       return None;
+    }
+    if self.config.film_grain > 0 {
+      return self.source_grain.as_deref();
     }
     let cur_frame_time = self.frame_timestamp();
     self.config.get_film_grain_at(cur_frame_time)
@@ -1402,7 +1526,7 @@ fn write_key_frame_obus<T: Pixel>(
 }
 
 /// Write into `dst` the difference between the blocks at `src1` and `src2`
-fn diff<T: Pixel>(
+pub(crate) fn pixel_diff<T: Pixel>(
   dst: &mut [MaybeUninit<i16>], src1: &PlaneRegion<'_, T>,
   src2: &PlaneRegion<'_, T>,
 ) {
@@ -1869,7 +1993,7 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
   );
 
   if visible_tx_w != 0 && visible_tx_h != 0 {
-    diff(
+    pixel_diff(
       residual,
       &ts.input_tile.planes[p].subregion(area),
       &rec.subregion(area),
@@ -2095,8 +2219,8 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
 pub fn motion_compensate<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, luma_mode: PredictionMode, ref_frames: [RefType; 2],
-  mvs: [MotionVector; 2], filters: [FilterMode; 2], bsize: BlockSize,
-  tile_bo: TileBlockOffset, luma_only: bool,
+  mvs: [MotionVector; 2], filters: [FilterMode; 2], motion_mode: MotionMode,
+  bsize: BlockSize, tile_bo: TileBlockOffset, luma_only: bool,
 ) {
   debug_assert!(!luma_mode.is_intra());
 
@@ -2118,6 +2242,13 @@ pub fn motion_compensate<T: Pixel>(
       0
     };
 
+  // dav1d: derive_warpmv; a block without a valid model uses translation.
+  let warp = (motion_mode == MotionMode::WARPED_CAUSAL)
+    .then(|| warp_model(ts, cw, bsize, tile_bo, ref_frames[0], mvs[0]))
+    .flatten()
+    // dav1d: mc (gmv_warp_allowed)
+    .or_else(|| global_warp(fi, luma_mode, ref_frames[0], bsize));
+  let frame_bo = ts.to_frame_block_offset(tile_bo).0;
   let luma_tile_rect = ts.tile_rect();
   let compound_buffer = &mut ts.inter_compound_buffers;
   for p in 0..num_planes {
@@ -2133,6 +2264,21 @@ pub fn motion_compensate<T: Pixel>(
     let tile_rect = luma_tile_rect.decimated(xdec, ydec);
 
     let area = Area::BlockStartingAt { bo: tile_bo.0 };
+    if let Some(model) =
+      warp.as_ref().filter(|_| p == 0 || warps_chroma(bsize, xdec, ydec))
+    {
+      warp_plane(
+        fi,
+        p,
+        ref_frames[0],
+        model,
+        (frame_bo.x * MI_SIZE, frame_bo.y * MI_SIZE),
+        &mut rec.subregion_mut(area),
+        plane_bsize.width(),
+        plane_bsize.height(),
+      );
+      continue;
+    }
     predict_inter_plane(
       fi,
       tile_rect,
@@ -2151,6 +2297,38 @@ pub fn motion_compensate<T: Pixel>(
       tile_bo,
       compound_buffer,
     );
+  }
+  if motion_mode == MotionMode::OBMC_CAUSAL {
+    overlap_neighbours(fi, ts, cw, bsize, tile_bo, num_planes);
+  }
+}
+
+/// The local warp model of a block from its neighbours as coded so far.
+///
+/// libaom: av1_findSamples, av1_selectSamples, av1_find_projection
+pub(crate) fn warp_model<T: Pixel>(
+  ts: &TileStateMut<'_, T>, cw: &ContextWriter, bsize: BlockSize,
+  tile_bo: TileBlockOffset, ref_frame: RefType, mv: MotionVector,
+) -> Option<WarpModel> {
+  let samples =
+    find_samples(&cw.bc.blocks.as_const(), tile_bo, bsize, ref_frame);
+  local_warp_model(&samples, bsize, mv, ts.to_frame_block_offset(tile_bo).0)
+}
+
+/// Blend the above and left neighbours' motion into the block's prediction.
+///
+/// libaom: av1_build_obmc_inter_predictors_sb; dav1d: obmc
+fn overlap_neighbours<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>, cw: &ContextWriter,
+  bsize: BlockSize, tile_bo: TileBlockOffset, num_planes: usize,
+) {
+  use crate::obmc::{ObmcPreds, Overlaps};
+  let overlaps = Overlaps::new(&cw.bc.blocks.as_const(), tile_bo, bsize);
+  let preds = ObmcPreds::new(fi, ts, &overlaps, tile_bo, bsize, num_planes);
+  for p in 0..num_planes {
+    let rec = &mut ts.rec.planes[p];
+    let mut dst = rec.subregion_mut(Area::BlockStartingAt { bo: tile_bo.0 });
+    preds.blend(p, &mut dst, &overlaps, bsize, fi.cpu_feature_level);
   }
 }
 
@@ -2295,9 +2473,10 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
   cw: &mut ContextWriter, w: &mut W, luma_mode: PredictionMode,
   chroma_mode: PredictionMode, angle_delta: AngleDelta,
   ref_frames: [RefType; 2], mvs: [MotionVector; 2], filters: [FilterMode; 2],
-  bsize: BlockSize, tile_bo: TileBlockOffset, decision: impl Into<BlockSkip>,
-  cfl: CFLParams, tx_size: TxSize, tx_type: TxType, mode_context: usize,
-  mv_stack: &[CandidateMV], rdo_type: RDOType, need_recon_pixel: bool,
+  motion_mode: MotionMode, bsize: BlockSize, tile_bo: TileBlockOffset,
+  decision: impl Into<BlockSkip>, cfl: CFLParams, tx_size: TxSize,
+  tx_type: TxTypes, mode_context: usize, mv_stack: &[CandidateMV],
+  rdo_type: RDOType, need_recon_pixel: bool,
   enc_stats: Option<&mut EncoderStats>,
 ) -> (bool, ScaledDistortion) {
   let decision = decision.into();
@@ -2319,8 +2498,41 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
   if is_inter {
     assert!(luma_mode == chroma_mode);
   };
+  // AV1: a motion mode is read only where read_motion_mode reads one.
+  let motion_mode_coded = is_inter
+    && !skip_mode
+    && motion_mode_signalled(
+      fi,
+      &cw.bc.blocks.as_const(),
+      tile_bo,
+      bsize,
+      luma_mode,
+      ref_frames,
+    );
+  let motion_mode = if motion_mode_coded {
+    motion_mode
+  } else {
+    MotionMode::SIMPLE_TRANSLATION
+  };
+  // libaom: motion_mode_allowed admits warped motion with at least one
+  // sample; a model the decoder would reject is coded as translation.
+  let warp_allowed = motion_mode_coded
+    && fi.allow_warped_motion
+    && fi.force_integer_mv == 0
+    && !find_samples(&cw.bc.blocks.as_const(), tile_bo, bsize, ref_frames[0])
+      .is_empty();
+  let motion_mode = if motion_mode == MotionMode::WARPED_CAUSAL
+    && (!warp_allowed
+      || warp_model(ts, cw, bsize, tile_bo, ref_frames[0], mvs[0]).is_none())
+  {
+    MotionMode::SIMPLE_TRANSLATION
+  } else {
+    motion_mode
+  };
+  // libaom: av1_is_interp_needed is false for warped motion.
   let signal_filters = fi.is_filter_switchable
     && !skip_mode
+    && motion_mode != MotionMode::WARPED_CAUSAL
     && luma_mode.needs_interp_filter(
       bsize,
       ref_frames,
@@ -2328,6 +2540,8 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
     );
   let filters = if fi.is_filter_switchable && !signal_filters {
     [FilterMode::REGULAR; 2]
+  } else if motion_mode == MotionMode::WARPED_CAUSAL {
+    [fi.default_filter; 2]
   } else {
     filters
   };
@@ -2357,6 +2571,11 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
   cw.bc.blocks.set_ref_frames(tile_bo, bsize, ref_frames);
   cw.bc.blocks.set_motion_vectors(tile_bo, bsize, mvs);
   cw.bc.blocks.set_interp_filters(tile_bo, bsize, filters);
+  cw.bc.blocks.set_motion_mode(
+    tile_bo,
+    bsize,
+    motion_mode_coded.then_some(motion_mode),
+  );
 
   if cw.bc.code_deltas && (bsize < sb_size || !skip) {
     if let Some(sbq) = fi.sb_quantizers.as_deref() {
@@ -2410,19 +2629,20 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
         }
       }
 
+      // libaom: setup_ref_mv_list pads the stack with gm_mv_candidates
+      let tgmv = crate::global_motion::global_mvs(
+        fi,
+        ref_frames,
+        bsize,
+        ts.to_frame_block_offset(tile_bo).0,
+      );
       let ref_mvs = if num_mv_found > 0 {
         [mv_stack[ref_mv_idx].this_mv, mv_stack[ref_mv_idx].comp_mv]
       } else {
-        [MotionVector::default(); 2]
+        tgmv
       };
 
-      let mv_precision = if fi.force_integer_mv != 0 {
-        MvSubpelPrecision::MV_SUBPEL_NONE
-      } else if fi.allow_high_precision_mv {
-        MvSubpelPrecision::MV_SUBPEL_HIGH_PRECISION
-      } else {
-        MvSubpelPrecision::MV_SUBPEL_LOW_PRECISION
-      };
+      let mv_precision = fi.mv_precision();
 
       if luma_mode == PredictionMode::NEWMV
         || luma_mode == PredictionMode::NEW_NEWMV
@@ -2458,17 +2678,18 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
           assert!(mv_stack[ref_mv_idx].this_mv.row == mvs[0].row);
           assert!(mv_stack[ref_mv_idx].this_mv.col == mvs[0].col);
         } else {
-          assert!(0 == mvs[0].row);
-          assert!(0 == mvs[0].col);
+          assert_eq!(mvs[0], tgmv[0]);
         }
       } else if luma_mode == PredictionMode::NEARESTMV {
         if mv_stack.is_empty() {
-          assert_eq!(mvs[0].row, 0);
-          assert_eq!(mvs[0].col, 0);
+          assert_eq!(mvs[0], tgmv[0]);
         } else {
           assert_eq!(mvs[0].row, mv_stack[0].this_mv.row);
           assert_eq!(mvs[0].col, mv_stack[0].this_mv.col);
         }
+      }
+      if motion_mode_coded {
+        cw.write_motion_mode(w, bsize, motion_mode, warp_allowed);
       }
       if signal_filters {
         cw.write_interp_filters(w, tile_bo, ref_frames, filters);
@@ -2540,20 +2761,13 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
         let max_tx_size = max_txsize_rect_lookup[bsize as usize];
         debug_assert!(max_tx_size.block_size() <= BlockSize::BLOCK_64X64);
 
-        //TODO: "&& tx_size.block_size() < bsize" will be replaced with tx-split info for a partition
-        //  once it is available.
-        let txfm_split =
-          fi.enable_inter_txfm_split && tx_size.block_size() < bsize;
-
-        // TODO: Revise write_tx_size_inter() for txfm_split = true
         cw.write_tx_size_inter(
           w,
           tile_bo,
           bsize,
+          tile_bo,
           max_tx_size,
-          txfm_split,
-          0,
-          0,
+          tx_size,
           0,
         );
       }
@@ -2566,7 +2780,7 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
   if let Some(enc_stats) = enc_stats {
     let pixels = tx_size.area();
     enc_stats.block_size_counts[bsize as usize] += pixels;
-    enc_stats.tx_type_counts[tx_type as usize] += pixels;
+    enc_stats.tx_type_counts[tx_type.first() as usize] += pixels;
     enc_stats.luma_pred_mode_counts[luma_mode as usize] += pixels;
     enc_stats.chroma_pred_mode_counts[chroma_mode as usize] += pixels;
     if skip {
@@ -2593,7 +2807,17 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
 
   if is_inter {
     motion_compensate(
-      fi, ts, cw, luma_mode, ref_frames, mvs, filters, bsize, tile_bo, false,
+      fi,
+      ts,
+      cw,
+      luma_mode,
+      ref_frames,
+      mvs,
+      filters,
+      motion_mode,
+      bsize,
+      tile_bo,
+      false,
     );
     write_tx_tree(
       fi,
@@ -2641,7 +2865,7 @@ pub fn write_tx_blocks<T: Pixel, W: Writer>(
   cw: &mut ContextWriter, w: &mut W, luma_mode: PredictionMode,
   chroma_mode: PredictionMode, angle_delta: AngleDelta,
   tile_bo: TileBlockOffset, bsize: BlockSize, tx_size: TxSize,
-  tx_type: TxType, skip: bool, cfl: CFLParams, luma_only: bool,
+  tx_type: TxTypes, skip: bool, cfl: CFLParams, luma_only: bool,
   rdo_type: RDOType, need_recon_pixel: bool,
 ) -> (bool, ScaledDistortion) {
   let bw = bsize.width_mi() / tx_size.width_mi();
@@ -2691,7 +2915,7 @@ pub fn write_tx_blocks<T: Pixel, W: Writer>(
         tx_bo,
         luma_mode,
         tx_size,
-        tx_type,
+        tx_type.get(by * bw + bx),
         bsize,
         po,
         skip,
@@ -2800,7 +3024,7 @@ pub fn write_tx_tree<T: Pixel, W: Writer>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, w: &mut W, luma_mode: PredictionMode,
   angle_delta_y: i8, tile_bo: TileBlockOffset, bsize: BlockSize,
-  tx_size: TxSize, tx_type: TxType, skip: bool, luma_only: bool,
+  tx_size: TxSize, tx_type: TxTypes, skip: bool, luma_only: bool,
   rdo_type: RDOType, need_recon_pixel: bool,
 ) -> (bool, ScaledDistortion) {
   if skip {
@@ -2824,9 +3048,10 @@ pub fn write_tx_tree<T: Pixel, W: Writer>(
     0,
   );
 
-  // TODO: If tx-parition more than only 1-level, this code does not work.
-  // It should recursively traverse the tx block that are split recursivelty by calling write_tx_tree(),
-  // as defined in https://aomediacodec.github.io/av1-spec/#transform-tree-syntax
+  // Transform blocks have one size, so the transform tree is coded in raster
+  // order. `coded` marks the luma transform blocks with coefficients.
+  debug_assert!(bw * bh <= MAX_TXB);
+  let mut coded = 0u16;
   for by in 0..bh {
     for bx in 0..bw {
       let tx_bo = TileBlockOffset(BlockOffset {
@@ -2850,7 +3075,7 @@ pub fn write_tx_tree<T: Pixel, W: Writer>(
         tx_bo,
         luma_mode,
         tx_size,
-        tx_type,
+        tx_type.get(by * bw + bx),
         bsize,
         po,
         skip,
@@ -2861,6 +3086,9 @@ pub fn write_tx_tree<T: Pixel, W: Writer>(
         need_recon_pixel,
       );
       partition_has_coeff |= has_coeff;
+      if by * bw + bx < MAX_TXB {
+        coded |= u16::from(has_coeff) << (by * bw + bx);
+      }
       tx_dist += dist;
     }
   }
@@ -2887,12 +3115,6 @@ pub fn write_tx_tree<T: Pixel, W: Writer>(
   let bh_uv =
     (max_tx_size.height_mi() >> ydec).max(1) / uv_tx_size.height_mi();
 
-  let uv_tx_type = if partition_has_coeff {
-    tx_type.uv_inter(uv_tx_size)
-  } else {
-    TxType::DCT_DCT
-  };
-
   for p in 1..3 {
     ts.qc.update(
       qidx,
@@ -2915,6 +3137,15 @@ pub fn write_tx_tree<T: Pixel, W: Writer>(
         let mut po = tile_bo.plane_offset(&ts.input.planes[p].cfg);
         po.x += (bx * uv_tx_size.width()) as isize;
         po.y += (by * uv_tx_size.height()) as isize;
+        let uv_tx_type = uv_inter_tx_type(
+          &tx_type,
+          coded,
+          bsize,
+          tx_size,
+          uv_tx_size,
+          (bx * uv_tx_size.width_mi()) << xdec,
+          (by * uv_tx_size.height_mi()) << ydec,
+        );
         let (has_coeff, dist) = encode_tx_block(
           fi,
           ts,
@@ -3010,6 +3241,7 @@ pub fn encode_block_with_modes<T: Pixel, W: Writer>(
     ref_frames,
     mvs,
     mode_decision.interp_filters,
+    mode_decision.motion_mode,
     bsize,
     tile_bo,
     skip,
@@ -3506,8 +3738,48 @@ fn encode_partition_topdown<T: Pixel, W: Writer>(
             && mvs[0].col == 0
             && mvs[1].row == 0
             && mvs[1].col == 0
+            && ref_frames.iter().all(|r| {
+              fi.global_motion[r.to_index()].wmtype == GlobalMVMode::IDENTITY
+            })
           {
             mode_luma = PredictionMode::GLOBAL_GLOBALMV;
+          }
+          mode_chroma = mode_luma;
+        } else if !is_compound
+          && mode_luma != PredictionMode::GLOBALMV
+          && fi.global_motion[ref_frames[0].to_index()].wmtype
+            != GlobalMVMode::IDENTITY
+        {
+          // A reference with a model: GLOBALMV would change the prediction,
+          // so only a stack entry, padded with the global vector as the
+          // decoder pads it, can replace NEWMV.
+          // libaom: setup_ref_mv_list (gm_mv_candidates padding)
+          let tgmv = crate::global_motion::global_mvs(
+            fi,
+            ref_frames,
+            bsize,
+            ts.to_frame_block_offset(tile_bo).0,
+          );
+          mode_luma = PredictionMode::NEWMV;
+          for (k, m) in [
+            PredictionMode::NEARESTMV,
+            PredictionMode::NEAR0MV,
+            PredictionMode::NEAR1MV,
+            PredictionMode::NEAR2MV,
+          ]
+          .into_iter()
+          .enumerate()
+          {
+            let cand = if k < mv_stack.len() {
+              mv_stack[k].this_mv
+            } else if k < 2 {
+              tgmv[0]
+            } else {
+              continue;
+            };
+            if cand == mvs[0] {
+              mode_luma = m;
+            }
           }
           mode_chroma = mode_luma;
         } else if !is_compound && mode_luma != PredictionMode::GLOBALMV {
@@ -3570,6 +3842,7 @@ fn encode_partition_topdown<T: Pixel, W: Writer>(
         ref_frames,
         mvs,
         part_decision.interp_filters,
+        part_decision.motion_mode,
         bsize,
         tile_bo,
         skip,
@@ -3832,6 +4105,23 @@ fn encode_tile_group<T: Pixel>(
     fs.intra_coded_area =
       Some((100 * intra / (blocks.rows * blocks.cols)) as u8);
   }
+  // Count each final block once, at its top-left 4x4, after every partition
+  // trial has been rolled back.
+  if fi.is_motion_mode_switchable {
+    for y in 0..blocks.rows {
+      for (x, b) in blocks[y].iter().enumerate() {
+        if b.n4_w > 0
+          && b.n4_h > 0
+          && x % b.n4_w as usize == 0
+          && y % b.n4_h as usize == 0
+        {
+          if let Some(m) = b.motion_mode {
+            fs.enc_stats.motion_mode_counts[m as usize] += 1;
+          }
+        }
+      }
+    }
+  }
   #[cfg(test)]
   for y in 0..blocks.rows {
     for block in &blocks[y] {
@@ -3853,6 +4143,67 @@ fn encode_tile_group<T: Pixel>(
       let [v, h] = block.interp_filters;
       fs.enc_stats.interp_filter_masks[compound] |=
         1 << (3 * v as usize + h as usize);
+    }
+  }
+  if fi.config.eighth_pel && fi.frame_type.has_inter() {
+    // SAH: update_b, svt_aom_rest_kernel_iter. Count the aligned luma area using either reference.
+    let grid = blocks.as_tile_blocks();
+    let mut odd = 0u64;
+    if fi.allow_high_precision_mv {
+      for y in 0..grid.rows() {
+        for b in &grid[y][..grid.cols()] {
+          let odd_mv = |mv: MotionVector| (mv.row | mv.col) & 1 != 0;
+          if !b.mode.is_intra()
+            && (odd_mv(b.mv[0]) || b.mode.is_compound() && odd_mv(b.mv[1]))
+          {
+            odd += 1;
+          }
+        }
+      }
+    }
+    fs.frame_me_stats
+      .write()
+      .expect("poisoned lock")
+      .high_precision_area_pct =
+      Some((100 * odd / (grid.cols() * grid.rows()) as u64) as u8);
+  }
+  #[cfg(test)]
+  if fi.frame_type.has_inter() {
+    fs.enc_stats.high_precision_mv = Some(fi.allow_high_precision_mv);
+    fs.enc_stats.reference_hp_areas = fi.reference_hp_areas();
+    let grid = blocks.as_tile_blocks();
+    for y in 0..grid.rows() {
+      let mut x = 0;
+      while x < grid.cols() {
+        let b = &grid[y][x];
+        if y % b.bsize.height_mi() == 0 && !b.mode.is_intra() {
+          if b.mode.is_compound() {
+            fs.enc_stats.compound_mv_blocks += 1;
+          }
+          for i in 0..if b.mode.is_compound() { 2 } else { 1 } {
+            let mv = b.mv[i];
+            assert_eq!(fi.mv_precision().lower(mv), mv);
+            let coded = if i == 0 {
+              matches!(
+                b.mode,
+                PredictionMode::NEWMV
+                  | PredictionMode::NEW_NEWMV
+                  | PredictionMode::NEW_NEARESTMV
+              )
+            } else {
+              matches!(
+                b.mode,
+                PredictionMode::NEW_NEWMV | PredictionMode::NEAREST_NEWMV
+              )
+            };
+            if coded {
+              fs.enc_stats.coded_mv_counts
+                [((mv.row | mv.col) & 1) as usize] += 1;
+            }
+          }
+        }
+        x += b.bsize.width_mi();
+      }
     }
   }
 
@@ -4618,8 +4969,11 @@ pub fn encode_frame<T: Pixel>(
       fi.me_lambda = fi.lambda.sqrt();
       fi.base_q_idx = base;
       // SAH: svt_av1_qm_init. Matrix levels follow the final base quantizer.
-      fi.qm_levels =
-        quant_matrix_levels(fi.base_q_idx, fi.config.quant_matrices);
+      fi.qm_levels = quant_matrix_levels(
+        fi.base_q_idx,
+        fi.ac_delta_q,
+        fi.config.quant_matrices,
+      );
     }
   }
   if fi.config.psy_rd {
@@ -4632,6 +4986,7 @@ pub fn encode_frame<T: Pixel>(
   if fi.config.coeff_opt {
     prepare_coeff_opt_lambda(fi, fs);
   }
+  crate::global_motion::estimate_global_motion(fi, &fs.input, inter_cfg);
   let (tile_group, fixed_filter) = encode_tile_group(fi, fs, inter_cfg);
   if fi.frame_type.has_inter() {
     fs.enc_stats.interp_frame_counts
@@ -4702,6 +5057,8 @@ pub fn update_rec_buffer<T: Pixel>(
     output_frameno,
     segmentation: fs.segmentation,
     intra_coded_area: fs.intra_coded_area,
+    film_grain: fi.film_grain_params().and(fi.source_grain.clone()),
+    global_motion: fi.global_motion,
   });
   for i in 0..REF_FRAMES {
     if (fi.refresh_frame_flags & (1 << i)) != 0 {
@@ -4748,6 +5105,26 @@ mod test {
           qm_tx_distortion(&c, &r, m, tx, 2 * (3 - get_log_tx_scale(tx))),
           result
         );
+      }
+    }
+  }
+
+  #[test]
+  fn eighth_pel_decision_boundaries() {
+    assert!(allows_eighth_pel(127, 0xa13ff, || panic!("unused references")));
+    assert!(!allows_eighth_pel(127, 0xa1400, || panic!("unused references")));
+    assert!(!allows_eighth_pel(196, 640 * 480, || panic!(
+      "unused references"
+    )));
+    for q in [128, 195] {
+      for (areas, expected) in [
+        ([None, None], false),
+        ([Some(50), None], false),
+        ([None, Some(51)], true),
+        ([Some(40), Some(61)], false),
+        ([Some(60), Some(42)], true),
+      ] {
+        assert_eq!(allows_eighth_pel(q, 640 * 480, || areas), expected);
       }
     }
   }
@@ -4818,7 +5195,10 @@ mod test {
     let data = fi.coded_frame_data.as_mut().unwrap();
     data.sb_lambda_factors = Box::new([128, 150]);
     assert_eq!(coeff_opt_lambda(&fi, bo(15), 8, 8, 0, None), base);
-    assert_eq!(coeff_opt_lambda(&fi, bo(16), 8, 8, 0, None), (base * 150) >> 7);
+    assert_eq!(
+      coeff_opt_lambda(&fi, bo(16), 8, 8, 0, None),
+      (base * 150) >> 7
+    );
     fi.coded_frame_data.as_mut().unwrap().ref_intra_lambda = true;
     assert_eq!(coeff_opt_lambda(&fi, bo(0), 8, 8, 0, None), (base * 138) >> 7);
     assert_eq!(
@@ -4854,10 +5234,82 @@ mod test {
   }
 
   #[test]
+  fn eighth_pel_uses_refreshed_reference_areas() {
+    let config = Arc::new(EncoderConfig {
+      width: 32,
+      height: 32,
+      eighth_pel: true,
+      ..Default::default()
+    });
+    let mut fi = FrameInvariants::<u8>::new(
+      config.clone(),
+      Arc::new(Sequence::new(&config)),
+    );
+    let qps = QuantizerParameters {
+      log_base_q: 0,
+      log_target_q: 0,
+      dc_qi: [170; 3],
+      ac_qi: [170; 3],
+      lambda: 1.0,
+      dist_scale: [1.0; 3],
+    };
+    let past = FrameState::new(&fi);
+    past.frame_me_stats.write().unwrap().high_precision_area_pct = Some(60);
+    let future = FrameState::new(&fi);
+    future.frame_me_stats.write().unwrap().high_precision_area_pct = Some(20);
+    fi.refresh_frame_flags = 1;
+    update_rec_buffer(0, &mut fi, &past);
+    fi.refresh_frame_flags = 2;
+    update_rec_buffer(1, &mut fi, &future);
+    fi.ref_frames[LAST_FRAME.to_index()] = 0;
+    fi.ref_frames[ALTREF_FRAME.to_index()] = 1;
+    fi.frame_type = FrameType::INTER;
+    fi.force_integer_mv = 0;
+    fi.pyramid_level = 0;
+    fi.set_quantizers(&qps);
+    assert!(fi.allow_high_precision_mv);
+    fi.pyramid_level = 1;
+    fi.set_quantizers(&qps);
+    assert!(!fi.allow_high_precision_mv);
+    future.frame_me_stats.write().unwrap().high_precision_area_pct = None;
+    fi.set_quantizers(&qps);
+    assert!(fi.allow_high_precision_mv);
+    fi.force_integer_mv = 1;
+    fi.set_quantizers(&qps);
+    assert!(!fi.allow_high_precision_mv);
+  }
+
+  #[test]
   fn check_partition_types_order() {
     assert_eq!(
       RAV1E_PARTITION_TYPES[RAV1E_PARTITION_TYPES.len() - 1],
       PartitionType::PARTITION_SPLIT
     );
   }
+}
+
+/// Whether two film grain models synthesize the same grain; the seed is
+/// signalled per frame and is not compared.
+// SAH: svt_aom_film_grain_params_equal
+fn film_grain_params_equal(
+  a: &GrainTableSegment, b: &GrainTableSegment,
+) -> bool {
+  a.overlap_flag == b.overlap_flag
+    && a.chroma_scaling_from_luma == b.chroma_scaling_from_luma
+    && a.grain_scale_shift == b.grain_scale_shift
+    && a.ar_coeff_shift == b.ar_coeff_shift
+    && a.cb_mult == b.cb_mult
+    && a.cb_luma_mult == b.cb_luma_mult
+    && a.cb_offset == b.cb_offset
+    && a.cr_mult == b.cr_mult
+    && a.cr_luma_mult == b.cr_luma_mult
+    && a.cr_offset == b.cr_offset
+    && a.scaling_shift == b.scaling_shift
+    && a.ar_coeff_lag == b.ar_coeff_lag
+    && a.scaling_points_y == b.scaling_points_y
+    && a.scaling_points_cb == b.scaling_points_cb
+    && a.scaling_points_cr == b.scaling_points_cr
+    && a.ar_coeffs_y == b.ar_coeffs_y
+    && a.ar_coeffs_cb == b.ar_coeffs_cb
+    && a.ar_coeffs_cr == b.ar_coeffs_cr
 }

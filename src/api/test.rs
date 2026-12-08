@@ -2238,6 +2238,7 @@ fn log_q_exp_overflow() {
     quantizer: 100,
     cdef_search: false,
     temporal_filter: false,
+    tx_search: false,
     switchable_filters: false,
     quant_matrices: false,
     coeff_opt: false,
@@ -2246,10 +2247,13 @@ fn log_q_exp_overflow() {
     sah_tune: false,
     noise_norm_strength: 1,
     sharpness: 1,
+    motion_modes: false,
     min_quantizer: 64,
     bitrate: 1,
     tune: Tune::Psychovisual,
     film_grain_params: None,
+    film_grain: 0,
+    film_grain_denoise: false,
     tile_cols: 0,
     tile_rows: 0,
     tiles: 0,
@@ -2286,6 +2290,7 @@ fn log_q_exp_overflow() {
       },
       ..Default::default()
     },
+    ..Default::default()
   };
   let config = Config::new().with_encoder_config(enc).with_threads(1);
 
@@ -2328,6 +2333,7 @@ fn guess_frame_subtypes_assert() {
     quantizer: 100,
     cdef_search: false,
     temporal_filter: false,
+    tx_search: false,
     switchable_filters: false,
     quant_matrices: false,
     coeff_opt: false,
@@ -2336,10 +2342,13 @@ fn guess_frame_subtypes_assert() {
     sah_tune: false,
     noise_norm_strength: 1,
     sharpness: 1,
+    motion_modes: false,
     min_quantizer: 0,
     bitrate: 16384,
     tune: Tune::Psychovisual,
     film_grain_params: None,
+    film_grain: 0,
+    film_grain_denoise: false,
     tile_cols: 0,
     tile_rows: 0,
     tiles: 0,
@@ -2376,6 +2385,7 @@ fn guess_frame_subtypes_assert() {
       },
       ..Default::default()
     },
+    ..Default::default()
   };
   let config = Config::new().with_encoder_config(enc).with_threads(1);
 

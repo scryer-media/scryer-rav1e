@@ -91,14 +91,24 @@ pub struct EncoderConfig {
   #[cfg_attr(feature = "serialize", serde(skip))]
   pub(crate) forced_partition:
     Option<(crate::partition::BlockSize, crate::partition::PartitionType)>,
+  /// Use eighth-pixel motion vectors on fine-quantizer inter frames.
+  #[serde(default)]
+  pub eighth_pel: bool,
+  #[cfg(test)]
+  #[serde(skip)]
+  pub(crate) forced_eighth_pel: Option<[bool; 2]>,
   /// The base quantizer to use.
   pub quantizer: usize,
-  /// Search frame-level CDEF strengths and damping on the deblocked picture.
+  /// Search frame-level CDEF strengths on the deblocked picture.
   #[cfg_attr(feature = "serialize", serde(default))]
   pub cdef_search: bool,
   /// Apply motion-compensated temporal filtering to reference pictures.
   #[cfg_attr(feature = "serialize", serde(default))]
   pub temporal_filter: bool,
+  /// Search the full transform type sets and transform sizes, including
+  /// inter transform partitioning.
+  #[cfg_attr(feature = "serialize", serde(default))]
+  pub tx_search: bool,
   /// Search and signal separate vertical and horizontal interpolation filters.
   #[cfg_attr(feature = "serialize", serde(default))]
   pub switchable_filters: bool,
@@ -131,6 +141,9 @@ pub struct EncoderConfig {
   /// Deblocking filter sharpness used with `sah_tune` (0-7).
   #[cfg_attr(feature = "serialize", serde(default = "default_sharpness"))]
   pub sharpness: u8,
+  /// Search overlapped block and local warped motion modes.
+  #[cfg_attr(feature = "serialize", serde(default))]
+  pub motion_modes: bool,
   /// The minimum allowed base quantizer to use in bitrate mode.
   pub min_quantizer: u8,
   /// The target bitrate for the bitrate mode.
@@ -139,6 +152,13 @@ pub struct EncoderConfig {
   pub tune: Tune,
   /// Parameters for grain synthesis.
   pub film_grain_params: Option<Vec<GrainTableSegment>>,
+  /// Film grain denoising strength (0 = off, 1..=50). Estimates a grain
+  /// model from each source picture and signals it for grain synthesis.
+  #[serde(default)]
+  pub film_grain: u8,
+  /// Code the denoised picture instead of the source when `film_grain` > 0.
+  #[serde(default)]
+  pub film_grain_denoise: bool,
   /// Number of tiles horizontally. Must be a power of two.
   ///
   /// Overridden by [`tiles`], if present.
@@ -225,9 +245,13 @@ impl EncoderConfig {
       ext_partitions: false,
       #[cfg(test)]
       forced_partition: None,
+      eighth_pel: false,
+      #[cfg(test)]
+      forced_eighth_pel: None,
       quantizer: 100,
       cdef_search: false,
       temporal_filter: false,
+      tx_search: false,
       switchable_filters: false,
       quant_matrices: false,
       coeff_opt: false,
@@ -236,9 +260,12 @@ impl EncoderConfig {
       sah_tune: false,
       noise_norm_strength: default_noise_norm_strength(),
       sharpness: default_sharpness(),
+      motion_modes: false,
       bitrate: 0,
       tune: Tune::default(),
       film_grain_params: None,
+      film_grain: 0,
+      film_grain_denoise: false,
       tile_cols: 0,
       tile_rows: 0,
       tiles: 0,
@@ -341,6 +368,7 @@ impl fmt::Display for EncoderConfig {
       ("min_quantizer", self.min_quantizer.to_string()),
       ("low_latency", self.low_latency.to_string()),
       ("ext_partitions", self.ext_partitions.to_string()),
+      ("eighth_pel", self.eighth_pel.to_string()),
       ("tune", self.tune.to_string()),
       (
         "rdo_lookahead_frames",

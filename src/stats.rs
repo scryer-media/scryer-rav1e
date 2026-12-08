@@ -30,6 +30,10 @@ pub struct EncoderStats {
   /// contributes no new frame header choice.
   #[serde(default)]
   pub interp_frame_counts: [usize; 4],
+  /// Blocks with a coded motion mode choosing simple translation, OBMC or
+  /// local warped motion.
+  #[serde(default)]
+  pub motion_mode_counts: [usize; 3],
   #[cfg(test)]
   #[serde(skip)]
   pub(crate) interp_filter_masks: [u16; 2],
@@ -39,6 +43,18 @@ pub struct EncoderStats {
   #[cfg(test)]
   #[serde(skip)]
   pub(crate) partition_counts: [usize; 10],
+  #[cfg(test)]
+  #[serde(skip)]
+  pub(crate) high_precision_mv: Option<bool>,
+  #[cfg(test)]
+  #[serde(skip)]
+  pub(crate) reference_hp_areas: [Option<u8>; 2],
+  #[cfg(test)]
+  #[serde(skip)]
+  pub(crate) coded_mv_counts: [usize; 2],
+  #[cfg(test)]
+  #[serde(skip)]
+  pub(crate) compound_mv_blocks: usize,
   /// Stores count of pixels belonging to each block size in this frame
   pub block_size_counts: [usize; BlockSize::BLOCK_SIZES_ALL],
   /// Stores count of pixels belonging to skip blocks in this frame
@@ -70,12 +86,21 @@ impl Default for EncoderStats {
       interp_filter_counts: [0; 3],
       interp_motion_counts: [0; 2],
       interp_frame_counts: [0; 4],
+      motion_mode_counts: [0; 3],
       #[cfg(test)]
       interp_filter_masks: [0; 2],
       #[cfg(test)]
       inferred_global_modes: 0,
       #[cfg(test)]
       partition_counts: [0; 10],
+      #[cfg(test)]
+      high_precision_mv: None,
+      #[cfg(test)]
+      reference_hp_areas: [None; 2],
+      #[cfg(test)]
+      coded_mv_counts: [0; 2],
+      #[cfg(test)]
+      compound_mv_blocks: 0,
       block_size_counts: [0; BlockSize::BLOCK_SIZES_ALL],
       skip_block_count: 0,
       #[cfg(test)]
@@ -140,6 +165,11 @@ impl AddAssign<&Self> for EncoderStats {
     }
     for (s, v) in
       self.interp_filter_counts.iter_mut().zip(rhs.interp_filter_counts)
+    {
+      *s += v;
+    }
+    for (s, v) in
+      self.motion_mode_counts.iter_mut().zip(rhs.motion_mode_counts)
     {
       *s += v;
     }

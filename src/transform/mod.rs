@@ -616,4 +616,99 @@ mod test {
   fn roundtrips_u16() {
     roundtrips::<u16>();
   }
+
+  /// Every type a transform set holds, at every size the type search
+  /// uses: the CPU's forward and inverse kernels match the Rust reference
+  /// bit for bit, and the pair round-trips.
+  fn tx_search_kernels<T: Pixel>(bit_depth: usize) {
+    use crate::context::{av1_tx_used, get_tx_set};
+    let cpu = CpuFeatureLevel::default();
+    let max = (1u16 << bit_depth) - 1;
+    let mut checked = 0;
+    for size_idx in 0..TxSize::TX_SIZES_ALL {
+      // SAFETY: TxSize is a fieldless u8 enum with TX_SIZES_ALL variants.
+      let tx_size =
+        unsafe { std::mem::transmute::<u8, TxSize>(size_idx as u8) };
+      if tx_size.sqr_up() > TxSize::TX_32X32 {
+        continue;
+      }
+      for type_idx in 0..TX_TYPES {
+        // SAFETY: TxType is a fieldless u8 enum; 0..TX_TYPES excludes WHT.
+        let tx_type =
+          unsafe { std::mem::transmute::<u8, TxType>(type_idx as u8) };
+        let in_a_set = [true, false].iter().any(|&inter| {
+          av1_tx_used[get_tx_set(tx_size, inter, false) as usize]
+            [tx_type as usize]
+            != 0
+        });
+        if !in_a_set || !valid_av1_transform(tx_size, tx_type) {
+          continue;
+        }
+        let area = tx_size.area();
+        let mut src = [T::cast_from(0); 64 * 64];
+        let mut pred = [T::cast_from(0); 64 * 64];
+        let mut res = [0i16; 64 * 64];
+        for i in 0..area {
+          src[i] = T::cast_from(random::<u16>() & max);
+          pred[i] = T::cast_from(random::<u16>() & max);
+          res[i] = i16::cast_from(src[i]) - i16::cast_from(pred[i]);
+        }
+        let mut fwd = Vec::new();
+        for level in [cpu, CpuFeatureLevel::RUST] {
+          let mut out = vec![MaybeUninit::<T::Coeff>::uninit(); area];
+          forward_transform(
+            &res[..area],
+            &mut out,
+            tx_size.width(),
+            tx_size,
+            tx_type,
+            bit_depth,
+            level,
+          );
+          // SAFETY: forward_transform initialized every value.
+          fwd.push(unsafe { slice_assume_init_mut(&mut out) }.to_vec());
+        }
+        assert!(fwd[0] == fwd[1], "forward {:?} {:?}", tx_size, tx_type);
+
+        let mut rec = Vec::new();
+        for level in [cpu, CpuFeatureLevel::RUST] {
+          let mut dst = Plane::from_slice(&pred[..area], tx_size.width());
+          inverse_transform_add(
+            &fwd[0],
+            &mut dst.as_region_mut(),
+            area as u16,
+            tx_size,
+            tx_type,
+            bit_depth,
+            level,
+          );
+          rec.push(dst);
+        }
+        assert!(
+          rec[0].data == rec[1].data,
+          "inverse {:?} {:?}",
+          tx_size,
+          tx_type
+        );
+        for (s, d) in src[..area].iter().zip(rec[0].data.iter()) {
+          let e = (i32::cast_from(*s) - i32::cast_from(*d)).abs();
+          assert!(e <= 2, "roundtrip {:?} {:?} {}", tx_size, tx_type, e);
+        }
+        checked += 1;
+      }
+    }
+    // Eight sizes below 16x16 hold all 16 types, 16x16 holds 12 (DTT9, IDTX
+    // and the 1D DCTs), and the five sizes up to 32 hold DCT_DCT and IDTX.
+    assert_eq!(checked, 8 * 16 + 12 + 5 * 2);
+  }
+
+  #[test]
+  fn tx_search_kernels_8b() {
+    tx_search_kernels::<u8>(8);
+  }
+
+  #[test]
+  fn tx_search_kernels_10b() {
+    tx_search_kernels::<u16>(10);
+  }
 }

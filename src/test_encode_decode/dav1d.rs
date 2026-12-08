@@ -27,7 +27,7 @@ pub(crate) struct Dav1dDecoder<T: Pixel> {
 }
 
 impl<T: Pixel> TestDecoder<T> for Dav1dDecoder<T> {
-  fn setup_decoder(_w: usize, _h: usize) -> Self {
+  fn setup_decoder(_w: usize, _h: usize, apply_grain: bool) -> Self {
     unsafe {
       let mut settings = MaybeUninit::uninit();
       dav1d_default_settings(settings.as_mut_ptr());
@@ -35,6 +35,7 @@ impl<T: Pixel> TestDecoder<T> for Dav1dDecoder<T> {
       // Was initialized by dav1d_default_settings().
       let mut settings = settings.assume_init();
       settings.n_threads = 1;
+      settings.apply_grain = i32::from(apply_grain);
       settings.max_frame_delay = 1;
 
       let mut dec: Dav1dDecoder<T> =
@@ -49,10 +50,10 @@ impl<T: Pixel> TestDecoder<T> for Dav1dDecoder<T> {
     }
   }
 
-  fn decode_with_score(
+  fn decode_full(
     &mut self, packet: &[u8], rec_fifo: &mut VecDeque<Frame<T>>, w: usize,
     h: usize, chroma_sampling: ChromaSampling, bit_depth: usize, verify: bool,
-    mut score: Option<&mut LumaScore<T>>,
+    mut score: Option<&mut LumaScore<T>>, mut luma: Option<&mut Vec<u16>>,
   ) -> DecodeResult {
     let mut corrupted_count = 0;
     let ret = if packet.is_empty() {
@@ -78,6 +79,18 @@ impl<T: Pixel> TestDecoder<T> for Dav1dDecoder<T> {
           panic!("Decode fail");
         }
 
+        if let Some(dst) = luma.as_deref_mut() {
+          unsafe {
+            copy_luma(
+              dst,
+              pic.0.data[0].cast(),
+              pic.0.stride[0] as usize,
+              w,
+              h,
+              bit_depth > 8,
+            );
+          }
+        }
         if verify {
           let rec = rec_fifo.pop_front().unwrap();
           compare_pic(

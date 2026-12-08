@@ -702,17 +702,18 @@ impl ContextWriter<'_> {
     self.bc.left_tx_context[bo.y_in_sb()] as usize
   }
 
+  /// `first_row` and `first_col` say whether the transform block lies on
+  /// the top row or the left column of the coded block.
   fn txfm_partition_context(
-    &self, bo: TileBlockOffset, bsize: BlockSize, tx_size: TxSize, tbx: usize,
-    tby: usize,
+    &self, bo: TileBlockOffset, bsize: BlockSize, tx_size: TxSize,
+    first_col: bool, first_row: bool,
   ) -> usize {
     debug_assert!(tx_size > TX_4X4);
     debug_assert!(bsize > BlockSize::BLOCK_4X4);
 
-    // TODO: from 2nd level partition, must know whether the tx block is the topmost(or leftmost) within a partition
-    let above = (self.get_above_tx_width(bo, bsize, tx_size, tby == 0)
+    let above = (self.get_above_tx_width(bo, bsize, tx_size, first_row)
       < tx_size.width()) as usize;
-    let left = (self.get_left_tx_height(bo, bsize, tx_size, tbx == 0)
+    let left = (self.get_left_tx_height(bo, bsize, tx_size, first_col)
       < tx_size.height()) as usize;
 
     let max_tx_size: TxSize = bsize.tx_size().sqr_up();
@@ -724,19 +725,32 @@ impl ContextWriter<'_> {
     category * 3 + above + left
   }
 
+  /// Write the `txfm_split` tree of an inter block whose transform blocks
+  /// all have size `leaf`, starting from the transform block at `tx_bo` of
+  /// size `tx_size`.
+  // libaom: write_tx_size_vartx
+  #[allow(clippy::too_many_arguments)]
   pub fn write_tx_size_inter<W: Writer>(
     &mut self, w: &mut W, bo: TileBlockOffset, bsize: BlockSize,
-    tx_size: TxSize, txfm_split: bool, tbx: usize, tby: usize, depth: usize,
+    tx_bo: TileBlockOffset, tx_size: TxSize, leaf: TxSize, depth: usize,
   ) {
-    if bo.0.x >= self.bc.blocks.cols() || bo.0.y >= self.bc.blocks.rows() {
+    if tx_bo.0.x >= self.bc.blocks.cols() || tx_bo.0.y >= self.bc.blocks.rows()
+    {
       return;
     }
     debug_assert!(self.bc.blocks[bo].is_inter());
     debug_assert!(bsize > BlockSize::BLOCK_4X4);
     debug_assert!(!tx_size.is_rect() || bsize.is_rect_tx_allowed());
 
+    let txfm_split = tx_size != leaf;
     if tx_size != TX_4X4 && depth < MAX_VARTX_DEPTH {
-      let ctx = self.txfm_partition_context(bo, bsize, tx_size, tbx, tby);
+      let ctx = self.txfm_partition_context(
+        tx_bo,
+        bsize,
+        tx_size,
+        tx_bo.0.x == bo.0.x,
+        tx_bo.0.y == bo.0.y,
+      );
       let cdf = &self.fc.txfm_partition_cdf[ctx];
       symbol_with_update!(self, w, txfm_split as u32, cdf);
     } else {
@@ -744,27 +758,31 @@ impl ContextWriter<'_> {
     }
 
     if !txfm_split {
-      self.bc.update_tx_size_context(bo, tx_size.block_size(), tx_size, false);
+      self.bc.update_tx_size_context(
+        tx_bo,
+        tx_size.block_size(),
+        tx_size,
+        false,
+      );
     } else {
-      // if txfm_split == true, split one level only
+      // AV1 read_var_tx_size: the children cover the parent transform block
       let split_tx_size = sub_tx_size_map[tx_size as usize];
-      let bw = bsize.width_mi() / split_tx_size.width_mi();
-      let bh = bsize.height_mi() / split_tx_size.height_mi();
+      let bw = tx_size.width_mi() / split_tx_size.width_mi();
+      let bh = tx_size.height_mi() / split_tx_size.height_mi();
 
       for by in 0..bh {
         for bx in 0..bw {
-          let tx_bo = TileBlockOffset(BlockOffset {
-            x: bo.0.x + bx * split_tx_size.width_mi(),
-            y: bo.0.y + by * split_tx_size.height_mi(),
+          let child_bo = TileBlockOffset(BlockOffset {
+            x: tx_bo.0.x + bx * split_tx_size.width_mi(),
+            y: tx_bo.0.y + by * split_tx_size.height_mi(),
           });
           self.write_tx_size_inter(
             w,
-            tx_bo,
+            bo,
             bsize,
+            child_bo,
             split_tx_size,
-            false,
-            bx,
-            by,
+            leaf,
             depth + 1,
           );
         }

@@ -93,6 +93,7 @@ mod rdo;
 mod rdo_tables;
 mod sah_tune;
 mod temporal_mv;
+mod tx_search;
 #[macro_use]
 mod util;
 mod ac_bias;
@@ -106,6 +107,7 @@ mod levels;
 mod lrf;
 mod mc;
 mod me;
+mod obmc;
 mod rate;
 mod recon_intra;
 mod scan_order;
@@ -116,9 +118,13 @@ mod temporal_filter;
 pub mod tiling;
 mod token_cdfs;
 mod variance_boost;
+mod warp;
+
+mod global_motion;
 
 mod api;
 mod frame;
+mod grain_analysis;
 mod header;
 
 /// Commonly used types and traits.

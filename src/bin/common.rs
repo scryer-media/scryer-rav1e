@@ -113,12 +113,15 @@ pub struct CliOptions {
   /// Quantizer (0-255), smaller values are higher quality [default: 100]
   #[clap(long, value_parser, help_heading = "ENCODE SETTINGS")]
   pub quantizer: Option<u8>,
-  /// Search frame-level CDEF strengths and damping
+  /// Search frame-level CDEF strengths
   #[clap(long, help_heading = "ENCODE SETTINGS")]
   pub cdef_search: bool,
   /// Apply motion-compensated temporal filtering to reference pictures
   #[clap(long, help_heading = "ENCODE SETTINGS")]
   pub temporal_filter: bool,
+  /// Search all transform types and sizes, with inter transform partitioning
+  #[clap(long, help_heading = "ENCODE SETTINGS")]
+  pub tx_search: bool,
   /// Search vertical and horizontal interpolation filters per inter block
   #[clap(long, help_heading = "ENCODE SETTINGS")]
   pub switchable_filters: bool,
@@ -143,6 +146,9 @@ pub struct CliOptions {
   /// Deblocking sharpness with --sah-tune (0-7) [default: 1]
   #[clap(long, value_parser = clap::value_parser!(u8).range(0..=7), help_heading = "ENCODE SETTINGS")]
   pub sharpness: Option<u8>,
+  /// Search overlapped block and local warped motion modes
+  #[clap(long, help_heading = "ENCODE SETTINGS")]
+  pub motion_modes: bool,
   /// Minimum quantizer (0-255) to use in bitrate mode [default: 0]
   #[clap(long, value_parser, help_heading = "ENCODE SETTINGS")]
   pub min_quantizer: Option<u8>,
@@ -199,6 +205,9 @@ pub struct CliOptions {
   /// Search extended AV1 partition shapes.
   #[clap(long, help_heading = "ENCODE SETTINGS")]
   pub ext_partitions: bool,
+  /// Use eighth-pixel motion vectors on fine-quantizer inter frames.
+  #[clap(long, help_heading = "ENCODE SETTINGS")]
+  pub eighth_pel: bool,
   /// Disables scene detection entirely.
   /// Has a significant speed-to-quality trade-off in full encodes.
   /// Useful for chunked encoding.
@@ -233,6 +242,13 @@ pub struct CliOptions {
     help_heading = "ENCODE SETTINGS"
   )]
   pub film_grain_table: Option<PathBuf>,
+  /// Film grain denoising strength (1..=50; 0 = off). Estimates the grain
+  /// of each source picture and signals it for grain synthesis.
+  #[clap(long, default_value = "0", value_parser = clap::value_parser!(u8).range(0..=50), conflicts_with_all = ["photon_noise", "film_grain_table"], help_heading = "ENCODE SETTINGS")]
+  pub film_grain: u8,
+  /// Encode the denoised picture instead of the source (needs --film-grain).
+  #[clap(long, help_heading = "ENCODE SETTINGS")]
+  pub film_grain_denoise: bool,
   /// Force the high bitdepth codepath even for 8bit content.
   /// Mainly for debugging purposes.
   #[clap(long, help_heading = "ENCODE SETTINGS")]
@@ -503,7 +519,9 @@ pub fn parse_cli() -> Result<ParsedCliOptions, CliError> {
   let mut enc = enc.map_or_else(|| parse_config(&matches), Ok)?;
   enc.cdef_search |= matches.cdef_search;
   enc.temporal_filter |= matches.temporal_filter;
+  enc.tx_search |= matches.tx_search;
   enc.switchable_filters |= matches.switchable_filters;
+  enc.motion_modes |= matches.motion_modes;
   enc.ext_partitions |= matches.ext_partitions;
   enc.quant_matrices |= matches.quant_matrices;
   enc.coeff_opt |= matches.coeff_opt;
@@ -734,6 +752,8 @@ fn parse_config(matches: &CliOptions) -> Result<EncoderConfig, CliError> {
   }
 
   cfg.tune = matches.tune;
+  cfg.film_grain = matches.film_grain;
+  cfg.film_grain_denoise = matches.film_grain_denoise;
 
   if cfg.tune == Tune::Psychovisual {
     cfg.speed_settings.transform.tx_domain_distortion = false;
@@ -764,6 +784,7 @@ fn parse_config(matches: &CliOptions) -> Result<EncoderConfig, CliError> {
 
   cfg.low_latency = matches.low_latency;
   cfg.temporal_mv = matches.temporal_mv;
+  cfg.eighth_pel = matches.eighth_pel;
   // Disables scene_detection
   if matches.no_scene_detection {
     cfg.speed_settings.scene_detection_mode = SceneDetectionSpeed::None;

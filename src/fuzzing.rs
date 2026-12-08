@@ -226,9 +226,13 @@ impl Arbitrary<'_> for ArbitraryEncoder {
       min_key_frame_interval: u.int_in_range(0..=3)?,
       max_key_frame_interval: u.int_in_range(1..=4)?,
       low_latency: Arbitrary::arbitrary(u)?,
+      eighth_pel: false,
+      #[cfg(test)]
+      forced_eighth_pel: None,
       quantizer: Arbitrary::arbitrary(u)?,
       cdef_search: false,
       temporal_filter: false,
+      tx_search: false,
       switchable_filters: false,
       quant_matrices: false,
       coeff_opt: false,
@@ -237,6 +241,7 @@ impl Arbitrary<'_> for ArbitraryEncoder {
       sah_tune: false,
       noise_norm_strength: 1,
       sharpness: 1,
+      motion_modes: false,
       min_quantizer: Arbitrary::arbitrary(u)?,
       bitrate: Arbitrary::arbitrary(u)?,
       tile_cols: u.int_in_range(0..=2)?,
@@ -271,6 +276,8 @@ impl Arbitrary<'_> for ArbitraryEncoder {
       switch_frame_interval: u.int_in_range(0..=3)?,
       tune: *u.choose(&[Tune::Psnr, Tune::Psychovisual])?,
       film_grain_params: None,
+      film_grain: 0,
+      film_grain_denoise: false,
     };
 
     let frame_count =
