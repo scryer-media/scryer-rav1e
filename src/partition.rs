@@ -739,7 +739,7 @@ impl<'a, T: Pixel> IntraEdge<'a, T> {
     };
     let (left, top_left) = left.split_at(init_left);
     let (top_left, above) = top_left.split_at(1);
-    Self(left, top_left, above)
+    Self(left, top_left, above).aligned()
   }
 
   /// Builds an edge from a buffer laid out as left samples (bottom to top),
@@ -747,7 +747,14 @@ impl<'a, T: Pixel> IntraEdge<'a, T> {
   pub(crate) fn from_contiguous(buf: &'a [T], n_left: usize) -> Self {
     let (left, rest) = buf.split_at(n_left);
     let (top_left, above) = rest.split_at(1);
-    Self(left, top_left, above)
+    Self(left, top_left, above).aligned()
+  }
+
+  /// The x86 intra kernels load the edge in 64-byte vectors aligned at the
+  /// top-left sample (dav1d's edge buffer), so it must be 64-byte aligned.
+  fn aligned(self) -> Self {
+    debug_assert_eq!(self.top_left_ptr() as usize % 64, 0);
+    self
   }
 
   pub const fn as_slices(&self) -> (&'a [T], &'a [T], &'a [T]) {
@@ -763,7 +770,7 @@ impl<'a, T: Pixel> IntraEdge<'a, T> {
     let left = &edge_buf.data[..];
     let (left, top_left) = left.split_at(2 * MAX_TX_SIZE);
     let (top_left, above) = top_left.split_at(1);
-    Self(left, top_left, above)
+    Self(left, top_left, above).aligned()
   }
 }
 

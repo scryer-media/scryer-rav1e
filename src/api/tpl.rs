@@ -851,6 +851,23 @@ fn filter_intra_edge<T: Pixel>(
   }
 }
 
+/// The intra edge in dav1d's layout: left samples bottom to top, the
+/// top-left sample, then above samples, with `EDGE_HALF` samples either
+/// side of a 64-byte aligned top-left, as the x86 kernels load it.
+fn edge_buffer<T: Pixel>(
+  above: &[i32; 33], left: &[i32; 33],
+) -> Aligned<[T; EDGE_LEN]> {
+  let mut buf = Aligned::new([T::cast_from(0); EDGE_LEN]);
+  for r in 0..EDGE_HALF {
+    buf.data[EDGE_HALF - 1 - r] = T::cast_from(left[(r + 1).min(2 * BS)]);
+  }
+  buf.data[EDGE_HALF] = T::cast_from(above[0]);
+  for i in 0..EDGE_HALF {
+    buf.data[EDGE_HALF + 1 + i] = T::cast_from(above[(i + 1).min(2 * BS)]);
+  }
+  buf
+}
+
 // SAH: svt_aom_intra_prediction_open_loop_mb
 #[allow(clippy::too_many_arguments)]
 fn predict_intra<T: Pixel>(
@@ -864,15 +881,8 @@ fn predict_intra<T: Pixel>(
   if is_directional(mode) {
     filter_intra_edge::<T>(angle, x, y, &mut above, &mut left);
   }
-  let mut buf = [T::cast_from(0); EDGE_LEN];
-  for r in 0..EDGE_HALF {
-    buf[EDGE_HALF - 1 - r] = T::cast_from(left[(r + 1).min(2 * BS)]);
-  }
-  buf[EDGE_HALF] = T::cast_from(above[0]);
-  for i in 0..EDGE_HALF {
-    buf[EDGE_HALF + 1 + i] = T::cast_from(above[(i + 1).min(2 * BS)]);
-  }
-  let edge = IntraEdge::from_contiguous(&buf, EDGE_HALF);
+  let buf = edge_buffer::<T>(&above, &left);
+  let edge = IntraEdge::from_contiguous(&buf.data, EDGE_HALF);
   let variant = match (x > 0, y > 0) {
     (false, false) => PredictionVariant::NONE,
     (true, false) => PredictionVariant::LEFT,
@@ -1520,5 +1530,61 @@ mod test {
       q,
       q_index_from_qstep_ratio(120, (0.5f64.sqrt() * 0.9 * 1.125).min(0.9), 8)
     );
+  }
+
+  fn intra_edge_is_aligned<T: Pixel>() {
+    let above = std::array::from_fn(|i| i as i32);
+    let left = std::array::from_fn(|i| 100 + i as i32);
+    let buf = edge_buffer::<T>(&above, &left);
+    let edge = IntraEdge::from_contiguous(&buf.data, EDGE_HALF);
+    // dav1d's edge: 128 samples either side of a 64-byte aligned top-left.
+    assert_eq!(edge.top_left_ptr() as usize % 64, 0);
+    let (l, tl, a) = edge.as_slices();
+    assert_eq!((l.len(), a.len()), (EDGE_HALF, EDGE_HALF));
+    assert_eq!(i32::cast_from(tl[0]), 0);
+    assert_eq!(i32::cast_from(a[0]), 1);
+    assert_eq!(i32::cast_from(l[EDGE_HALF - 1]), 101);
+  }
+
+  #[test]
+  fn tpl_intra_edge_is_aligned() {
+    intra_edge_is_aligned::<u8>();
+    intra_edge_is_aligned::<u16>();
+  }
+
+  #[test]
+  #[cfg(debug_assertions)]
+  #[should_panic]
+  fn misaligned_intra_edge_fails() {
+    let buf = Aligned::new([0u8; EDGE_LEN + 1]);
+    let _ = IntraEdge::from_contiguous(&buf.data[1..], EDGE_HALF);
+  }
+
+  /// Every mode the propagation statistics try, at every edge variant: the
+  /// CPU's intra kernels match the Rust predictor.
+  fn intra_kernels_match<T: Pixel>(bd: usize) {
+    let (w, h) = (3 * BS, 3 * BS);
+    let mut nbr = Plane::<T>::new(w, h, 0, 0, 0, 0);
+    let max = (1u16 << bd) - 1;
+    for (i, p) in nbr.data.iter_mut().enumerate() {
+      *p = T::cast_from((i as u16).wrapping_mul(2654) & max);
+    }
+    for &mode in TPL_INTRA_MODES.iter() {
+      for (x, y) in [(0, 0), (BS, 0), (0, BS), (BS, BS)] {
+        let out =
+          [CpuFeatureLevel::default(), CpuFeatureLevel::RUST].map(|cpu| {
+            let mut pred = Plane::<T>::new(BS, BS, 0, 0, 0, 0);
+            predict_intra(mode, &nbr, x, y, w, h, bd, &mut pred, cpu);
+            pred
+          });
+        assert!(out[0].data[..] == out[1].data[..], "{mode:?} at {x}, {y}");
+      }
+    }
+  }
+
+  #[test]
+  fn tpl_intra_kernels_match_rust() {
+    intra_kernels_match::<u8>(8);
+    intra_kernels_match::<u16>(10);
   }
 }
