@@ -128,6 +128,21 @@ pub struct CliOptions {
   /// Optimize transform coefficients for rate and distortion
   #[clap(long, help_heading = "ENCODE SETTINGS")]
   pub coeff_opt: bool,
+  /// Lower the quantizer of flat, dark and gradient superblocks
+  #[clap(long, help_heading = "ENCODE SETTINGS")]
+  pub variance_boost: bool,
+  /// Preserve texture and grain in rate-distortion decisions
+  #[clap(long, help_heading = "ENCODE SETTINGS")]
+  pub psy_rd: bool,
+  /// Apply the reference encoder's default perceptual tuning
+  #[clap(long, help_heading = "ENCODE SETTINGS")]
+  pub sah_tune: bool,
+  /// Noise normalization strength with --sah-tune (0-4, 0 is off) [default: 1]
+  #[clap(long, value_parser = clap::value_parser!(u8).range(0..=4), help_heading = "ENCODE SETTINGS")]
+  pub noise_norm_strength: Option<u8>,
+  /// Deblocking sharpness with --sah-tune (0-7) [default: 1]
+  #[clap(long, value_parser = clap::value_parser!(u8).range(0..=7), help_heading = "ENCODE SETTINGS")]
+  pub sharpness: Option<u8>,
   /// Minimum quantizer (0-255) to use in bitrate mode [default: 0]
   #[clap(long, value_parser, help_heading = "ENCODE SETTINGS")]
   pub min_quantizer: Option<u8>,
@@ -492,6 +507,15 @@ pub fn parse_cli() -> Result<ParsedCliOptions, CliError> {
   enc.ext_partitions |= matches.ext_partitions;
   enc.quant_matrices |= matches.quant_matrices;
   enc.coeff_opt |= matches.coeff_opt;
+  enc.variance_boost |= matches.variance_boost;
+  enc.psy_rd |= matches.psy_rd;
+  enc.sah_tune |= matches.sah_tune;
+  if let Some(strength) = matches.noise_norm_strength {
+    enc.noise_norm_strength = strength;
+  }
+  if let Some(sharpness) = matches.sharpness {
+    enc.sharpness = sharpness;
+  }
 
   let verbose = if matches.quiet {
     Verboseness::Quiet

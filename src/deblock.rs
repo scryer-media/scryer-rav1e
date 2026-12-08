@@ -360,24 +360,114 @@ const fn thresh_to_level(thresh: i32, shift: usize) -> i32 {
   (thresh + (1 << shift) - 1) >> shift << 4
 }
 
+// SAH: svt_aom_update_sharpness
+const fn sharp_limit(level: usize, sharpness: usize) -> i32 {
+  let shift = (sharpness > 0) as usize + (sharpness > 4) as usize;
+  let mut limit = (level >> shift) as i32;
+  if sharpness > 0 && limit > 9 - sharpness as i32 {
+    limit = 9 - sharpness as i32;
+  }
+  if limit < 1 {
+    limit = 1;
+  }
+  limit
+}
+
+// SAH: svt_aom_update_sharpness
+const fn sharp_blimit(level: usize, sharpness: usize) -> i32 {
+  2 * (level as i32 + 2) + sharp_limit(level, sharpness)
+}
+
+/// Lowest filter level whose limits, at a nonzero sharpness, admit an edge
+/// with inner difference `limit` and edge difference `blimit` (at 8 bits);
+/// `MAX_LOOP_FILTER + 1` when no level does. Both limits grow with the level.
+fn sharp_mask_level(limit: i32, blimit: i32, sharpness: usize) -> usize {
+  struct Tables {
+    limit: [[u8; 10]; 8],
+    blimit: [[u8; 200]; 8],
+  }
+  const fn lowest_level(value: i32, sharpness: usize, blimit: bool) -> u8 {
+    let mut level = 0;
+    while level <= MAX_LOOP_FILTER {
+      let bound = if blimit {
+        sharp_blimit(level, sharpness)
+      } else {
+        sharp_limit(level, sharpness)
+      };
+      if bound >= value {
+        return level as u8;
+      }
+      level += 1;
+    }
+    MAX_LOOP_FILTER as u8 + 1
+  }
+  const TABLES: Tables = {
+    let mut t = Tables { limit: [[0; 10]; 8], blimit: [[0; 200]; 8] };
+    let mut s = 1;
+    while s < 8 {
+      let mut v = 0;
+      while v < 10 {
+        t.limit[s][v] = lowest_level(v as i32, s, false);
+        v += 1;
+      }
+      let mut v = 0;
+      while v < 200 {
+        t.blimit[s][v] = lowest_level(v as i32, s, true);
+        v += 1;
+      }
+      s += 1;
+    }
+    t
+  };
+  let none = MAX_LOOP_FILTER + 1;
+  let l =
+    TABLES.limit[sharpness].get(limit as usize).map_or(none, |&l| l as usize);
+  let b = TABLES.blimit[sharpness]
+    .get(blimit as usize)
+    .map_or(none, |&b| b as usize);
+  cmp::max(l, b)
+}
+
+/// Lowest filter level that filters an edge with inner difference `limit`
+/// and edge difference `blimit`.
+#[inline]
+fn mask_level(
+  limit: i32, blimit: i32, shift: usize, sharpness: usize,
+) -> usize {
+  if sharpness == 0 {
+    cmp::max(limit_to_level(limit, shift), blimit_to_level(blimit, shift))
+      as usize
+  } else {
+    sharp_mask_level(
+      limit_to_level(limit, shift),
+      limit_to_level(blimit, shift),
+      sharpness,
+    )
+  }
+}
+
 #[inline]
 fn nhev4(p1: i32, p0: i32, q0: i32, q1: i32, shift: usize) -> usize {
   thresh_to_level(cmp::max((p1 - p0).abs(), (q1 - q0).abs()), shift) as usize
 }
 
 #[inline]
-fn mask4(p1: i32, p0: i32, q0: i32, q1: i32, shift: usize) -> usize {
-  cmp::max(
-    limit_to_level(cmp::max((p1 - p0).abs(), (q1 - q0).abs()), shift),
-    blimit_to_level((p0 - q0).abs() * 2 + (p1 - q1).abs() / 2, shift),
-  ) as usize
+fn mask4(
+  p1: i32, p0: i32, q0: i32, q1: i32, shift: usize, sharpness: usize,
+) -> usize {
+  mask_level(
+    cmp::max((p1 - p0).abs(), (q1 - q0).abs()),
+    (p0 - q0).abs() * 2 + (p1 - q1).abs() / 2,
+    shift,
+    sharpness,
+  )
 }
 
 #[inline]
 fn deblock_size4_inner(
-  [p1, p0, q0, q1]: [i32; 4], level: usize, bd: usize,
+  [p1, p0, q0, q1]: [i32; 4], level: usize, bd: usize, sharpness: usize,
 ) -> Option<[i32; 4]> {
-  if mask4(p1, p0, q0, q1, bd - 8) <= level {
+  if mask4(p1, p0, q0, q1, bd - 8, sharpness) <= level {
     let x = if nhev4(p1, p0, q0, q1, bd - 8) <= level {
       filter_narrow4_4(p1, p0, q0, q1, bd - 8)
     } else {
@@ -391,12 +481,12 @@ fn deblock_size4_inner(
 
 // Assumes rec[0] is set 2 taps back from the edge
 fn deblock_v_size4<T: Pixel>(
-  rec: &mut PlaneRegionMut<'_, T>, level: usize, bd: usize,
+  rec: &mut PlaneRegionMut<'_, T>, level: usize, bd: usize, sharpness: usize,
 ) {
   for y in 0..4 {
     let p = &rec[y];
     let vals = [p[0].as_(), p[1].as_(), p[2].as_(), p[3].as_()];
-    if let Some(data) = deblock_size4_inner(vals, level, bd) {
+    if let Some(data) = deblock_size4_inner(vals, level, bd, sharpness) {
       copy_horizontal(rec, 0, y, &data);
     }
   }
@@ -404,12 +494,12 @@ fn deblock_v_size4<T: Pixel>(
 
 // Assumes rec[0] is set 2 taps back from the edge
 fn deblock_h_size4<T: Pixel>(
-  rec: &mut PlaneRegionMut<'_, T>, level: usize, bd: usize,
+  rec: &mut PlaneRegionMut<'_, T>, level: usize, bd: usize, sharpness: usize,
 ) {
   for x in 0..4 {
     let vals =
       [rec[0][x].as_(), rec[1][x].as_(), rec[2][x].as_(), rec[3][x].as_()];
-    if let Some(data) = deblock_size4_inner(vals, level, bd) {
+    if let Some(data) = deblock_size4_inner(vals, level, bd, sharpness) {
       copy_vertical(rec, x, 0, &data);
     }
   }
@@ -420,6 +510,7 @@ fn deblock_h_size4<T: Pixel>(
 fn sse_size4<T: Pixel>(
   rec: &PlaneRegion<'_, T>, src: &PlaneRegion<'_, T>,
   tally: &mut [i64; MAX_LOOP_FILTER + 2], horizontal_p: bool, bd: usize,
+  sharpness: usize,
 ) {
   for i in 0..4 {
     let (p1, p0, q0, q1, a) = if horizontal_p {
@@ -448,7 +539,8 @@ fn sse_size4<T: Pixel>(
 
     // mask4 sets the dividing line for filter vs no filter
     // nhev4 sets the dividing line between narrow2 and narrow4
-    let mask = clamp(mask4(p1, p0, q0, q1, bd - 8), 1, MAX_LOOP_FILTER + 1);
+    let mask =
+      clamp(mask4(p1, p0, q0, q1, bd - 8, sharpness), 1, MAX_LOOP_FILTER + 1);
     let nhev = clamp(nhev4(p1, p0, q0, q1, bd - 8), mask, MAX_LOOP_FILTER + 1);
 
     // sse for each; short-circuit the 'special' no-op cases.
@@ -474,17 +566,17 @@ fn sse_size4<T: Pixel>(
 #[inline]
 fn mask6(
   p2: i32, p1: i32, p0: i32, q0: i32, q1: i32, q2: i32, shift: usize,
+  sharpness: usize,
 ) -> usize {
-  cmp::max(
-    limit_to_level(
-      cmp::max(
-        (p2 - p1).abs(),
-        cmp::max((p1 - p0).abs(), cmp::max((q2 - q1).abs(), (q1 - q0).abs())),
-      ),
-      shift,
+  mask_level(
+    cmp::max(
+      (p2 - p1).abs(),
+      cmp::max((p1 - p0).abs(), cmp::max((q2 - q1).abs(), (q1 - q0).abs())),
     ),
-    blimit_to_level((p0 - q0).abs() * 2 + (p1 - q1).abs() / 2, shift),
-  ) as usize
+    (p0 - q0).abs() * 2 + (p1 - q1).abs() / 2,
+    shift,
+    sharpness,
+  )
 }
 
 #[inline]
@@ -498,8 +590,9 @@ fn flat6(p2: i32, p1: i32, p0: i32, q0: i32, q1: i32, q2: i32) -> usize {
 #[inline]
 fn deblock_size6_inner(
   [p2, p1, p0, q0, q1, q2]: [i32; 6], level: usize, bd: usize,
+  sharpness: usize,
 ) -> Option<[i32; 4]> {
-  if mask6(p2, p1, p0, q0, q1, q2, bd - 8) <= level {
+  if mask6(p2, p1, p0, q0, q1, q2, bd - 8, sharpness) <= level {
     let flat = 1 << (bd - 8);
     let x = if flat6(p2, p1, p0, q0, q1, q2) <= flat {
       filter_wide6_4(p2, p1, p0, q0, q1, q2)
@@ -516,13 +609,13 @@ fn deblock_size6_inner(
 
 // Assumes slice[0] is set 3 taps back from the edge
 fn deblock_v_size6<T: Pixel>(
-  rec: &mut PlaneRegionMut<'_, T>, level: usize, bd: usize,
+  rec: &mut PlaneRegionMut<'_, T>, level: usize, bd: usize, sharpness: usize,
 ) {
   for y in 0..4 {
     let p = &rec[y];
     let vals =
       [p[0].as_(), p[1].as_(), p[2].as_(), p[3].as_(), p[4].as_(), p[5].as_()];
-    if let Some(data) = deblock_size6_inner(vals, level, bd) {
+    if let Some(data) = deblock_size6_inner(vals, level, bd, sharpness) {
       copy_horizontal(rec, 1, y, &data);
     }
   }
@@ -530,7 +623,7 @@ fn deblock_v_size6<T: Pixel>(
 
 // Assumes slice[0] is set 3 taps back from the edge
 fn deblock_h_size6<T: Pixel>(
-  rec: &mut PlaneRegionMut<'_, T>, level: usize, bd: usize,
+  rec: &mut PlaneRegionMut<'_, T>, level: usize, bd: usize, sharpness: usize,
 ) {
   for x in 0..4 {
     let vals = [
@@ -541,7 +634,7 @@ fn deblock_h_size6<T: Pixel>(
       rec[4][x].as_(),
       rec[5][x].as_(),
     ];
-    if let Some(data) = deblock_size6_inner(vals, level, bd) {
+    if let Some(data) = deblock_size6_inner(vals, level, bd, sharpness) {
       copy_vertical(rec, x, 1, &data);
     }
   }
@@ -552,6 +645,7 @@ fn deblock_h_size6<T: Pixel>(
 fn sse_size6<T: Pixel>(
   rec: &PlaneRegion<'_, T>, src: &PlaneRegion<'_, T>,
   tally: &mut [i64; MAX_LOOP_FILTER + 2], horizontal_p: bool, bd: usize,
+  sharpness: usize,
 ) {
   let flat = 1 << (bd - 8);
   for i in 0..4 {
@@ -591,8 +685,11 @@ fn sse_size6<T: Pixel>(
     // mask6 sets the dividing line for filter vs no filter
     // flat6 decides between wide and narrow filters (unrelated to level)
     // nhev4 sets the dividing line between narrow2 and narrow4
-    let mask =
-      clamp(mask6(p2, p1, p0, q0, q1, q2, bd - 8), 1, MAX_LOOP_FILTER + 1);
+    let mask = clamp(
+      mask6(p2, p1, p0, q0, q1, q2, bd - 8, sharpness),
+      1,
+      MAX_LOOP_FILTER + 1,
+    );
     let flatp = flat6(p2, p1, p0, q0, q1, q2) <= flat;
     let nhev = clamp(nhev4(p1, p0, q0, q1, bd - 8), mask, MAX_LOOP_FILTER + 1);
 
@@ -627,27 +724,26 @@ fn sse_size6<T: Pixel>(
 #[inline]
 fn mask8(
   p3: i32, p2: i32, p1: i32, p0: i32, q0: i32, q1: i32, q2: i32, q3: i32,
-  shift: usize,
+  shift: usize, sharpness: usize,
 ) -> usize {
-  cmp::max(
-    limit_to_level(
+  mask_level(
+    cmp::max(
+      (p3 - p2).abs(),
       cmp::max(
-        (p3 - p2).abs(),
+        (p2 - p1).abs(),
         cmp::max(
-          (p2 - p1).abs(),
+          (p1 - p0).abs(),
           cmp::max(
-            (p1 - p0).abs(),
-            cmp::max(
-              (q3 - q2).abs(),
-              cmp::max((q2 - q1).abs(), (q1 - q0).abs()),
-            ),
+            (q3 - q2).abs(),
+            cmp::max((q2 - q1).abs(), (q1 - q0).abs()),
           ),
         ),
       ),
-      shift,
     ),
-    blimit_to_level((p0 - q0).abs() * 2 + (p1 - q1).abs() / 2, shift),
-  ) as usize
+    (p0 - q0).abs() * 2 + (p1 - q1).abs() / 2,
+    shift,
+    sharpness,
+  )
 }
 
 #[inline]
@@ -669,8 +765,9 @@ fn flat8(
 #[inline]
 fn deblock_size8_inner(
   [p3, p2, p1, p0, q0, q1, q2, q3]: [i32; 8], level: usize, bd: usize,
+  sharpness: usize,
 ) -> Option<[i32; 6]> {
-  if mask8(p3, p2, p1, p0, q0, q1, q2, q3, bd - 8) <= level {
+  if mask8(p3, p2, p1, p0, q0, q1, q2, q3, bd - 8, sharpness) <= level {
     let flat = 1 << (bd - 8);
     let x = if flat8(p3, p2, p1, p0, q0, q1, q2, q3) <= flat {
       filter_wide8_6(p3, p2, p1, p0, q0, q1, q2, q3)
@@ -687,7 +784,7 @@ fn deblock_size8_inner(
 
 // Assumes rec[0] is set 4 taps back from the edge
 fn deblock_v_size8<T: Pixel>(
-  rec: &mut PlaneRegionMut<'_, T>, level: usize, bd: usize,
+  rec: &mut PlaneRegionMut<'_, T>, level: usize, bd: usize, sharpness: usize,
 ) {
   for y in 0..4 {
     let p = &rec[y];
@@ -701,7 +798,7 @@ fn deblock_v_size8<T: Pixel>(
       p[6].as_(),
       p[7].as_(),
     ];
-    if let Some(data) = deblock_size8_inner(vals, level, bd) {
+    if let Some(data) = deblock_size8_inner(vals, level, bd, sharpness) {
       copy_horizontal(rec, 1, y, &data);
     }
   }
@@ -709,7 +806,7 @@ fn deblock_v_size8<T: Pixel>(
 
 // Assumes rec[0] is set 4 taps back from the edge
 fn deblock_h_size8<T: Pixel>(
-  rec: &mut PlaneRegionMut<'_, T>, level: usize, bd: usize,
+  rec: &mut PlaneRegionMut<'_, T>, level: usize, bd: usize, sharpness: usize,
 ) {
   for x in 0..4 {
     let vals = [
@@ -722,7 +819,7 @@ fn deblock_h_size8<T: Pixel>(
       rec[6][x].as_(),
       rec[7][x].as_(),
     ];
-    if let Some(data) = deblock_size8_inner(vals, level, bd) {
+    if let Some(data) = deblock_size8_inner(vals, level, bd, sharpness) {
       copy_vertical(rec, x, 1, &data);
     }
   }
@@ -733,6 +830,7 @@ fn deblock_h_size8<T: Pixel>(
 fn sse_size8<T: Pixel>(
   rec: &PlaneRegion<'_, T>, src: &PlaneRegion<'_, T>,
   tally: &mut [i64; MAX_LOOP_FILTER + 2], horizontal_p: bool, bd: usize,
+  sharpness: usize,
 ) {
   let flat = 1 << (bd - 8);
 
@@ -791,7 +889,7 @@ fn sse_size8<T: Pixel>(
     // flat8 decides between wide and narrow filters (unrelated to level)
     // nhev4 sets the dividing line between narrow2 and narrow4
     let mask = clamp(
-      mask8(p3, p2, p1, p0, q0, q1, q2, q3, bd - 8),
+      mask8(p3, p2, p1, p0, q0, q1, q2, q3, bd - 8, sharpness),
       1,
       MAX_LOOP_FILTER + 1,
     );
@@ -845,10 +943,10 @@ fn flat14_outer(
 #[inline]
 fn deblock_size14_inner(
   [p6, p5, p4, p3, p2, p1, p0, q0, q1, q2, q3, q4, q5, q6]: [i32; 14],
-  level: usize, bd: usize,
+  level: usize, bd: usize, sharpness: usize,
 ) -> Option<[i32; 12]> {
   // 'mask' test
-  if mask8(p3, p2, p1, p0, q0, q1, q2, q3, bd - 8) <= level {
+  if mask8(p3, p2, p1, p0, q0, q1, q2, q3, bd - 8, sharpness) <= level {
     let flat = 1 << (bd - 8);
     // inner flatness test
     let x = if flat8(p3, p2, p1, p0, q0, q1, q2, q3) <= flat {
@@ -876,7 +974,7 @@ fn deblock_size14_inner(
 
 // Assumes rec[0] is set 7 taps back from the edge
 fn deblock_v_size14<T: Pixel>(
-  rec: &mut PlaneRegionMut<'_, T>, level: usize, bd: usize,
+  rec: &mut PlaneRegionMut<'_, T>, level: usize, bd: usize, sharpness: usize,
 ) {
   for y in 0..4 {
     let p = &rec[y];
@@ -896,7 +994,7 @@ fn deblock_v_size14<T: Pixel>(
       p[12].as_(),
       p[13].as_(),
     ];
-    if let Some(data) = deblock_size14_inner(vals, level, bd) {
+    if let Some(data) = deblock_size14_inner(vals, level, bd, sharpness) {
       copy_horizontal(rec, 1, y, &data);
     }
   }
@@ -904,7 +1002,7 @@ fn deblock_v_size14<T: Pixel>(
 
 // Assumes rec[0] is set 7 taps back from the edge
 fn deblock_h_size14<T: Pixel>(
-  rec: &mut PlaneRegionMut<'_, T>, level: usize, bd: usize,
+  rec: &mut PlaneRegionMut<'_, T>, level: usize, bd: usize, sharpness: usize,
 ) {
   for x in 0..4 {
     let vals = [
@@ -923,7 +1021,7 @@ fn deblock_h_size14<T: Pixel>(
       rec[12][x].as_(),
       rec[13][x].as_(),
     ];
-    if let Some(data) = deblock_size14_inner(vals, level, bd) {
+    if let Some(data) = deblock_size14_inner(vals, level, bd, sharpness) {
       copy_vertical(rec, x, 1, &data);
     }
   }
@@ -934,6 +1032,7 @@ fn deblock_h_size14<T: Pixel>(
 fn sse_size14<T: Pixel>(
   rec: &PlaneRegion<'_, T>, src: &PlaneRegion<'_, T>,
   tally: &mut [i64; MAX_LOOP_FILTER + 2], horizontal_p: bool, bd: usize,
+  sharpness: usize,
 ) {
   let flat = 1 << (bd - 8);
   for i in 0..4 {
@@ -1048,7 +1147,7 @@ fn sse_size14<T: Pixel>(
     // flat14 decides between wide14 and wide8 filters
     // nhev4 sets the dividing line between narrow2 and narrow4
     let mask = clamp(
-      mask8(p3, p2, p1, p0, q0, q1, q2, q3, bd - 8),
+      mask8(p3, p2, p1, p0, q0, q1, q2, q3, bd - 8, sharpness),
       1,
       MAX_LOOP_FILTER + 1,
     );
@@ -1100,6 +1199,7 @@ fn filter_v_edge<T: Pixel>(
   deblock: &DeblockState, blocks: &TileBlocks, bo: TileBlockOffset,
   p: &mut PlaneRegionMut<T>, pli: usize, bd: usize, xdec: usize, ydec: usize,
 ) {
+  let sharpness = deblock.sharpness as usize;
   let block = &blocks[bo];
   let txsize = if pli == 0 {
     block.txsize
@@ -1124,16 +1224,16 @@ fn filter_v_edge<T: Pixel>(
         });
         match filter_size {
           4 => {
-            deblock_v_size4(&mut plane_region, level, bd);
+            deblock_v_size4(&mut plane_region, level, bd, sharpness);
           }
           6 => {
-            deblock_v_size6(&mut plane_region, level, bd);
+            deblock_v_size6(&mut plane_region, level, bd, sharpness);
           }
           8 => {
-            deblock_v_size8(&mut plane_region, level, bd);
+            deblock_v_size8(&mut plane_region, level, bd, sharpness);
           }
           14 => {
-            deblock_v_size14(&mut plane_region, level, bd);
+            deblock_v_size14(&mut plane_region, level, bd, sharpness);
           }
           _ => unreachable!(),
         }
@@ -1145,7 +1245,7 @@ fn filter_v_edge<T: Pixel>(
 fn sse_v_edge<T: Pixel>(
   blocks: &TileBlocks, bo: TileBlockOffset, rec_plane: &PlaneRegion<T>,
   src_plane: &PlaneRegion<T>, tally: &mut [i64; MAX_LOOP_FILTER + 2],
-  pli: usize, bd: usize, xdec: usize, ydec: usize,
+  pli: usize, bd: usize, xdec: usize, ydec: usize, sharpness: usize,
 ) {
   let block = &blocks[bo];
   let txsize = if pli == 0 {
@@ -1175,16 +1275,16 @@ fn sse_v_edge<T: Pixel>(
       });
       match filter_size {
         4 => {
-          sse_size4(&rec_region, &src_region, tally, false, bd);
+          sse_size4(&rec_region, &src_region, tally, false, bd, sharpness);
         }
         6 => {
-          sse_size6(&rec_region, &src_region, tally, false, bd);
+          sse_size6(&rec_region, &src_region, tally, false, bd, sharpness);
         }
         8 => {
-          sse_size8(&rec_region, &src_region, tally, false, bd);
+          sse_size8(&rec_region, &src_region, tally, false, bd, sharpness);
         }
         14 => {
-          sse_size14(&rec_region, &src_region, tally, false, bd);
+          sse_size14(&rec_region, &src_region, tally, false, bd, sharpness);
         }
         _ => unreachable!(),
       }
@@ -1196,6 +1296,7 @@ fn filter_h_edge<T: Pixel>(
   deblock: &DeblockState, blocks: &TileBlocks, bo: TileBlockOffset,
   p: &mut PlaneRegionMut<T>, pli: usize, bd: usize, xdec: usize, ydec: usize,
 ) {
+  let sharpness = deblock.sharpness as usize;
   let block = &blocks[bo];
   let txsize = if pli == 0 {
     block.txsize
@@ -1220,16 +1321,16 @@ fn filter_h_edge<T: Pixel>(
         });
         match filter_size {
           4 => {
-            deblock_h_size4(&mut plane_region, level, bd);
+            deblock_h_size4(&mut plane_region, level, bd, sharpness);
           }
           6 => {
-            deblock_h_size6(&mut plane_region, level, bd);
+            deblock_h_size6(&mut plane_region, level, bd, sharpness);
           }
           8 => {
-            deblock_h_size8(&mut plane_region, level, bd);
+            deblock_h_size8(&mut plane_region, level, bd, sharpness);
           }
           14 => {
-            deblock_h_size14(&mut plane_region, level, bd);
+            deblock_h_size14(&mut plane_region, level, bd, sharpness);
           }
           _ => unreachable!(),
         }
@@ -1242,6 +1343,7 @@ fn sse_h_edge<T: Pixel>(
   blocks: &TileBlocks, bo: TileBlockOffset, rec_plane: &PlaneRegion<T>,
   src_plane: &PlaneRegion<T>, tally: &mut [i64; MAX_LOOP_FILTER + 2],
   pli: usize, bd: usize, xdec: usize, ydec: usize, ext_partitions: bool,
+  sharpness: usize,
 ) {
   let block = &blocks[bo];
   let txsize = if pli == 0 {
@@ -1280,16 +1382,16 @@ fn sse_h_edge<T: Pixel>(
 
       match filter_size {
         4 => {
-          sse_size4(&rec_region, &src_region, tally, true, bd);
+          sse_size4(&rec_region, &src_region, tally, true, bd, sharpness);
         }
         6 => {
-          sse_size6(&rec_region, &src_region, tally, true, bd);
+          sse_size6(&rec_region, &src_region, tally, true, bd, sharpness);
         }
         8 => {
-          sse_size8(&rec_region, &src_region, tally, true, bd);
+          sse_size8(&rec_region, &src_region, tally, true, bd, sharpness);
         }
         14 => {
-          sse_size14(&rec_region, &src_region, tally, true, bd);
+          sse_size14(&rec_region, &src_region, tally, true, bd, sharpness);
         }
         _ => unreachable!(),
       }
@@ -1471,6 +1573,7 @@ fn sse_plane<T: Pixel>(
   v_sse: &mut [i64; MAX_LOOP_FILTER + 2],
   h_sse: &mut [i64; MAX_LOOP_FILTER + 2], pli: usize, blocks: &TileBlocks,
   crop_w: usize, crop_h: usize, bd: usize, ext_partitions: bool,
+  sharpness: usize,
 ) {
   let xdec = rec.plane_cfg.xdec;
   let ydec = rec.plane_cfg.ydec;
@@ -1501,6 +1604,7 @@ fn sse_plane<T: Pixel>(
       bd,
       xdec,
       ydec,
+      sharpness,
     );
   }
 
@@ -1520,6 +1624,7 @@ fn sse_plane<T: Pixel>(
       xdec,
       ydec,
       ext_partitions,
+      sharpness,
     );
     for x in (1 << xdec..cols).step_by(1 << xdec) {
       sse_v_edge(
@@ -1532,6 +1637,7 @@ fn sse_plane<T: Pixel>(
         bd,
         xdec,
         ydec,
+        sharpness,
       );
       sse_h_edge(
         blocks,
@@ -1544,6 +1650,7 @@ fn sse_plane<T: Pixel>(
         xdec,
         ydec,
         ext_partitions,
+        sharpness,
       );
     }
   }
@@ -1563,6 +1670,7 @@ pub fn deblock_filter_frame<T: Pixel>(
 fn sse_optimize<T: Pixel>(
   rec: &Tile<T>, input: &Tile<T>, blocks: &TileBlocks, crop_w: usize,
   crop_h: usize, bd: usize, monochrome: bool, ext_partitions: bool,
+  sharpness: usize,
 ) -> [u8; 4] {
   // i64 allows us to accumulate a total of ~ 35 bits worth of pixels
   assert!(
@@ -1588,6 +1696,7 @@ fn sse_optimize<T: Pixel>(
       crop_h,
       bd,
       ext_partitions,
+      sharpness,
     );
 
     for i in 1..=MAX_LOOP_FILTER {
@@ -1675,6 +1784,60 @@ pub fn deblock_filter_optimize<T: Pixel, U: Pixel>(
       fi.sequence.bit_depth,
       fi.sequence.chroma_sampling == Cs400,
       fi.config.ext_partitions,
+      crate::sah_tune::deblock_sharpness(&fi.config) as usize,
     )
+  }
+}
+
+#[cfg(test)]
+mod test {
+  use super::*;
+  use crate::sah_tune::oracle::SHARP_LIMITS;
+
+  #[test]
+  fn sharp_limits_match_reference() {
+    for (sharpness, (limit, blimit)) in SHARP_LIMITS.iter().enumerate() {
+      for level in 1..=MAX_LOOP_FILTER {
+        assert_eq!(
+          (sharp_limit(level, sharpness), sharp_blimit(level, sharpness)),
+          (limit[level] as i32, blimit[level] as i32),
+          "sharpness {sharpness} level {level}"
+        );
+      }
+    }
+    // Without sharpness the reference limits are the ones the masks invert.
+    for level in 1..=MAX_LOOP_FILTER {
+      assert_eq!(
+        SHARP_LIMITS[0].0[level] as i32,
+        _level_to_limit(level as i32, 0)
+      );
+      assert_eq!(
+        SHARP_LIMITS[0].1[level] as i32,
+        _level_to_blimit(level as i32, 0)
+      );
+    }
+  }
+
+  #[test]
+  fn sharp_mask_level_is_lowest_filtering_level() {
+    for (sharpness, (limit, blimit)) in SHARP_LIMITS.iter().enumerate().skip(1)
+    {
+      for shift in [0, 2, 4] {
+        for l in 0..(12 << shift) {
+          for b in (0..(160 << shift)).step_by(1 + (1 << shift >> 1)) {
+            let level = mask_level(l, b, shift, sharpness);
+            for lvl in 1..=MAX_LOOP_FILTER {
+              let filters = l <= (limit[lvl] as i32) << shift
+                && b <= (blimit[lvl] as i32) << shift;
+              assert_eq!(
+                filters,
+                lvl >= level,
+                "sharpness {sharpness} shift {shift} limit {l} blimit {b} level {lvl}"
+              );
+            }
+          }
+        }
+      }
+    }
   }
 }

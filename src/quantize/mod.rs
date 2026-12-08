@@ -11,7 +11,7 @@
 
 mod levels;
 mod matrices;
-mod optimize;
+pub(crate) mod optimize;
 pub(crate) use optimize::forward_weight;
 mod tables;
 

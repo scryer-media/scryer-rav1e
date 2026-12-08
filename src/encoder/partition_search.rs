@@ -501,7 +501,9 @@ impl<T: Pixel, W: Writer> PartitionSearch<'_, '_, '_, T, W> {
         cfg.ydec,
         self.fi.sequence.chroma_sampling,
       );
-      compute_distortion(self.fi, self.ts, size, chroma, bo, false)
+      // The coded block's transform size, for the psychovisual term.
+      let tx_size = self.cw.bc.blocks[bo].txsize;
+      compute_distortion(self.fi, self.ts, size, chroma, bo, false, tx_size)
     }
   }
 

@@ -108,6 +108,29 @@ pub struct EncoderConfig {
   /// Optimize quantized transform coefficients against their coded rate.
   #[cfg_attr(feature = "serialize", serde(default))]
   pub coeff_opt: bool,
+  /// Lower the quantizer of low-variance (flat, dark, gradient) superblocks
+  /// with per-superblock delta-q.
+  #[cfg_attr(feature = "serialize", serde(default))]
+  pub variance_boost: bool,
+  /// Add an AC energy-preservation term to rate-distortion decisions so
+  /// texture and grain are kept instead of smoothed.
+  #[cfg_attr(feature = "serialize", serde(default))]
+  pub psy_rd: bool,
+  /// Apply the reference encoder's default perceptual tuning: chroma
+  /// quantizer offsets, deblocking sharpness, noise normalization and its
+  /// quantization rounding.
+  #[cfg_attr(feature = "serialize", serde(default))]
+  pub sah_tune: bool,
+  /// Strength of the noise normalization applied with `sah_tune` (0-4,
+  /// 0 turns it off).
+  #[cfg_attr(
+    feature = "serialize",
+    serde(default = "default_noise_norm_strength")
+  )]
+  pub noise_norm_strength: u8,
+  /// Deblocking filter sharpness used with `sah_tune` (0-7).
+  #[cfg_attr(feature = "serialize", serde(default = "default_sharpness"))]
+  pub sharpness: u8,
   /// The minimum allowed base quantizer to use in bitrate mode.
   pub min_quantizer: u8,
   /// The target bitrate for the bitrate mode.
@@ -139,6 +162,16 @@ pub struct EncoderConfig {
 
   /// Settings which affect the encoding speed vs. quality trade-off.
   pub speed_settings: SpeedSettings,
+}
+
+// SAH: svt_av1_set_default_params (noise_norm_strength)
+const fn default_noise_norm_strength() -> u8 {
+  1
+}
+
+// SAH: svt_av1_set_default_params (sharpness)
+const fn default_sharpness() -> u8 {
+  1
 }
 
 /// Default preset for `EncoderConfig`: it is a balance between quality and
@@ -198,6 +231,11 @@ impl EncoderConfig {
       switchable_filters: false,
       quant_matrices: false,
       coeff_opt: false,
+      variance_boost: false,
+      psy_rd: false,
+      sah_tune: false,
+      noise_norm_strength: default_noise_norm_strength(),
+      sharpness: default_sharpness(),
       bitrate: 0,
       tune: Tune::default(),
       film_grain_params: None,

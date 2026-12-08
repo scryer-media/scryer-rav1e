@@ -766,7 +766,13 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
     self.write_segment_data(fi, &fs.segmentation)?;
 
     // delta_q
-    self.write_bit(false)?; // delta_q_present_flag: no delta q
+    // delta_q_present_flag; delta-q is only used when base_q_idx > 0.
+    debug_assert!(!fi.delta_q_present || fi.base_q_idx > 0);
+    self.write_bit(fi.delta_q_present)?;
+    if fi.delta_q_present {
+      let res_log2 = fi.sb_quantizers.as_deref().map_or(0, |sbq| sbq.res_log2);
+      self.write::<2, u8>(res_log2)?; // delta_q_res
+    }
 
     // delta_lf_params in the spec
     self.write_deblock_filter_a(fi, &fs.deblock)?;

@@ -314,7 +314,13 @@ impl<T: Pixel> ContextInner<T> {
       gop_output_frameno_start: BTreeMap::new(),
       gop_input_frameno_start: BTreeMap::new(),
       keyframe_detector,
-      config: Arc::new(enc.clone()),
+      config: Arc::new({
+        let mut config = enc.clone();
+        // SAH: set_rdoq_controls. The tuning's coefficient decisions run in
+        // the coefficient optimization, which the reference preset enables.
+        config.coeff_opt |= config.sah_tune;
+        config
+      }),
       seq,
       rc_state: RCState::new(
         enc.width as i32,
@@ -1387,7 +1393,10 @@ impl<T: Pixel> ContextInner<T> {
     let mut log_isqrt_mean_scale = 0i64;
 
     if let Some(coded_data) = frame_data.fi.coded_frame_data.as_mut() {
-      if self.config.tune == Tune::Psychovisual {
+      // Variance boost replaces activity masking, which the reference does
+      // not have.
+      if self.config.tune == Tune::Psychovisual && !self.config.variance_boost
+      {
         let frame =
           self.frame_q[&frame_data.fi.input_frameno].as_ref().unwrap();
         coded_data.activity_mask = ActivityMask::from_plane(&frame.planes[0]);

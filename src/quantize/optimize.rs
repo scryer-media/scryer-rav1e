@@ -13,6 +13,23 @@ pub(crate) fn forward_weight(matrix: Option<&[u8]>, pos: usize) -> u32 {
   (1024 + inverse / 2) / inverse
 }
 
+/// Per-transform settings of the coefficient optimization that the
+/// reference encoder's tuning changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OptimizeTune {
+  /// Code luma at zero rate weight and keep the end of block and the skip
+  /// decision as quantized.
+  // SAH: svt_av1_optimize_b (sharp_tx)
+  pub sharp: bool,
+  /// Right shift of the rate multiplier, at least 2.
+  // SAH: svt_av1_optimize_b (rshift)
+  pub rshift: u32,
+}
+
+impl OptimizeTune {
+  pub(crate) const NEUTRAL: Self = Self { sharp: false, rshift: 2 };
+}
+
 /// Per-block constants of the FP quantizer, indexed by `pos != 0`.
 struct FpQuant {
   zbin: [u64; 2],
@@ -23,7 +40,7 @@ struct FpQuant {
 }
 
 impl QuantizationContext {
-  fn step_at(&self, pos: usize, matrix: Option<&[u8]>) -> u32 {
+  pub(crate) fn step_at(&self, pos: usize, matrix: Option<&[u8]>) -> u32 {
     let quant = if pos == 0 { self.dc_quant } else { self.ac_quant };
     matrix
       .map_or_else(|| u32::from(quant.get()), |m| matrix_step(quant, m[pos]))
@@ -73,7 +90,7 @@ impl QuantizationContext {
   pub(crate) fn quantize_optimized<T: Coefficient>(
     &self, coeffs: &[T], qcoeffs: &mut [T], tx_size: TxSize, tx_type: TxType,
     matrix: Option<&[u8]>, bit_depth: usize, lambda: u64, is_inter: bool,
-    chroma: bool, encode_pass: bool,
+    chroma: bool, encode_pass: bool, tune: OptimizeTune,
     create_model: impl FnOnce() -> CoeffRateModel,
   ) -> u16 {
     let scan = av1_scan_orders[tx_size as usize][tx_type as usize].scan;
@@ -105,11 +122,18 @@ impl QuantizationContext {
       && tx_type != TxType::IDTX
       && ((dc_abs <= 1 && usize::from(eob) <= scan.len() / 16)
         || (dc_abs <= 4 && eob == 1));
-    // SAH: svt_av1_optimize_b, neutral sharpness.
+    // SAH: svt_av1_optimize_b. Light RDOQ overrides the sharp weight.
     let plane_mult =
       [[17, 13], [16, 10]][usize::from(is_inter)][usize::from(chroma)];
-    let weight = if light { 10 } else { 100 };
-    let rdmult = (lambda * plane_mult * weight / 100 + 2) >> 2;
+    let sharp = tune.sharp && !chroma;
+    let weight = if light {
+      10
+    } else if sharp {
+      0
+    } else {
+      100
+    };
+    let rdmult = (lambda * plane_mult * weight / 100 + 2) >> tune.rshift.max(2);
     let steps =
       [u32::from(self.dc_quant.get()), u32::from(self.ac_quant.get())];
     let mut model = create_model();
@@ -180,7 +204,8 @@ impl QuantizationContext {
           coeff_dist = low_dist;
         }
       }
-      if search_end && !last {
+      // SAH: update_coeff_eob. Sharpness keeps the end of block.
+      if search_end && !last && !sharp {
         let new_end = (si + 1) as u16;
         let end_rate = model.eob_cost(new_end);
         let mut suffix_rd = best_rd + (i128::from(distortion) << 7);
@@ -215,8 +240,10 @@ impl QuantizationContext {
         nonzero += usize::from(best != 0);
       }
     }
-    // SAH: update_skip. A dense block no longer participates in the skip comparison.
+    // SAH: update_skip. A dense block no longer participates in the skip
+    // comparison, and sharpness keeps the block coded.
     if nonzero <= 4
+      && !sharp
       && rd_cost(model.skip_cost(true), 0, rdmult)
         < rd_cost(rate + model.skip_cost(false), distortion, rdmult)
     {
@@ -300,6 +327,7 @@ mod tests {
       false,
       false,
       false,
+      OptimizeTune::NEUTRAL,
       || panic!("unused rate model"),
     );
     assert_eq!((eob, q), (0, [0; 16]));
@@ -329,6 +357,7 @@ mod tests {
           false,
           false,
           false,
+          OptimizeTune::NEUTRAL,
           || model(tx, ty),
         ),
         62
@@ -346,6 +375,7 @@ mod tests {
           false,
           false,
           false,
+          OptimizeTune::NEUTRAL,
           || model(tx, ty),
         ),
         0
@@ -365,6 +395,7 @@ mod tests {
           false,
           false,
           false,
+          OptimizeTune::NEUTRAL,
           || model(tx, ty),
         ),
         0
@@ -395,6 +426,7 @@ mod tests {
         false,
         chroma,
         encode_pass,
+        OptimizeTune::NEUTRAL,
         || model(tx, ty),
       );
       q[0]
@@ -404,6 +436,140 @@ mod tests {
     for (chroma, ty) in [(false, TxType::DCT_DCT), (true, TxType::IDTX)] {
       assert_eq!(code(chroma, false, ty), code(chroma, true, ty));
     }
+  }
+
+  #[test]
+  fn coeff_opt_sharp_luma_keeps_end_and_rounds_to_nearest() {
+    // SAH: svt_av1_optimize_b (sharp_tx). The rate weight is zero, so a
+    // level is lowered exactly when that lowers the error, and neither the
+    // end of block nor the skip decision changes.
+    let tx = TxSize::TX_8X8;
+    let ty = TxType::DCT_DCT;
+    let mut qc = QuantizationContext::default();
+    qc.update(100, tx, false, 8, 0, 0);
+    let scan = av1_scan_orders[tx as usize][ty as usize].scan;
+    let steps = [i32::from(qc.dc_quant.get()), i32::from(qc.ac_quant.get())];
+    let mut seed = 0x2545_f491u32;
+    let sharp = OptimizeTune { sharp: true, rshift: 2 };
+    for round in 0..200 {
+      let mut coeffs = [0i32; 64];
+      let n = 1 + round % 64;
+      for &p in &scan[..n] {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let step = steps[usize::from(p != 0)];
+        let mag = (seed >> 8) as i32 % (step * 3);
+        coeffs[usize::from(p)] = if seed & 1 != 0 { -mag } else { mag };
+      }
+      let mut plain = [0i32; 64];
+      for (pos, (q, &c)) in plain.iter_mut().zip(&coeffs).enumerate() {
+        *q = qc.fp_level(c, pos, None, 8);
+      }
+      let plain_eob = scan
+        .iter()
+        .rposition(|&p| plain[usize::from(p)] != 0)
+        .map_or(0, |si| si as u16 + 1);
+      let mut levels = [0i32; 64];
+      let eob = qc.quantize_optimized(
+        &coeffs,
+        &mut levels,
+        tx,
+        ty,
+        None,
+        8,
+        1 << 40,
+        false,
+        false,
+        true,
+        sharp,
+        || model(tx, ty),
+      );
+      assert_eq!(eob, plain_eob, "round {round}");
+      for pos in 0..64 {
+        let (q, c) = (plain[pos], coeffs[pos]);
+        let step = steps[usize::from(pos != 0)];
+        let err = |q: i32| (c - q * step).abs();
+        let lower = q - q.signum();
+        let last = eob > 0 && usize::from(scan[usize::from(eob) - 1]) == pos;
+        let want =
+          if q != 0 && !(last && lower == 0) && err(lower) < err(q) {
+            lower
+          } else {
+            q
+          };
+        assert_eq!(levels[pos], want, "round {round} pos {pos}");
+      }
+    }
+  }
+
+  #[test]
+  fn coeff_opt_sharp_leaves_chroma_alone() {
+    let tx = TxSize::TX_8X8;
+    let ty = TxType::DCT_DCT;
+    let mut qc = QuantizationContext::default();
+    qc.update(100, tx, false, 8, 0, 0);
+    let step = i32::from(qc.ac_quant.get());
+    let mut coeffs = [0i32; 64];
+    for (i, c) in coeffs.iter_mut().enumerate() {
+      *c = (i as i32 * 37 % 23 - 11) * step / 7;
+    }
+    let code = |tune| {
+      let mut levels = [0i32; 64];
+      let eob = qc.quantize_optimized(
+        &coeffs,
+        &mut levels,
+        tx,
+        ty,
+        None,
+        8,
+        test_lambda(4.0),
+        false,
+        true,
+        true,
+        tune,
+        || model(tx, ty),
+      );
+      (eob, levels)
+    };
+    assert_eq!(
+      code(OptimizeTune { sharp: true, rshift: 2 }),
+      code(OptimizeTune::NEUTRAL)
+    );
+  }
+
+  #[test]
+  fn coeff_opt_rshift_divides_the_rate_multiplier() {
+    // SAH: svt_av1_optimize_b. rdmult = (lambda * mult + 2) >> rshift, so
+    // shifting one more bit equals halving lambda up to the rounding term.
+    let tx = TxSize::TX_8X8;
+    let ty = TxType::DCT_DCT;
+    let mut qc = QuantizationContext::default();
+    qc.update(100, tx, false, 8, 0, 0);
+    let step = i32::from(qc.ac_quant.get());
+    let mut coeffs = [0i32; 64];
+    for (i, c) in coeffs.iter_mut().enumerate() {
+      *c = (i as i32 * 53 % 29 - 14) * step / 5;
+    }
+    let lambda = test_lambda(8.0) & !7;
+    let code = |lambda, rshift| {
+      let mut levels = [0i32; 64];
+      let eob = qc.quantize_optimized(
+        &coeffs,
+        &mut levels,
+        tx,
+        ty,
+        None,
+        8,
+        lambda,
+        false,
+        false,
+        false,
+        OptimizeTune { sharp: false, rshift },
+        || model(tx, ty),
+      );
+      (eob, levels)
+    };
+    assert_eq!(code(lambda, 3), code(lambda / 2, 2));
+    assert_eq!(code(lambda, 1), code(lambda, 2));
   }
 
   #[test]
@@ -433,6 +599,7 @@ mod tests {
       false,
       false,
       false,
+      OptimizeTune::NEUTRAL,
       || model(tx, ty),
     );
     let mut expected = [0; 16];
@@ -481,6 +648,7 @@ mod tests {
           false,
           false,
           false,
+          OptimizeTune::NEUTRAL,
           || model(tx, ty),
         );
         assert_eq!(eob, end(&q));
