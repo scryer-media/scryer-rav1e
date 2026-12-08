@@ -410,6 +410,8 @@ impl Sequence {
 pub struct FrameState<T: Pixel> {
   pub sb_size_log2: usize,
   pub input: Arc<Frame<T>>,
+  // The packet uses this source after its coded reconstruction is complete.
+  pub(crate) unfiltered_input: Option<Arc<Frame<T>>>,
   pub input_hres: Arc<Plane<T>>, // half-resolution version of input luma
   pub input_qres: Arc<Plane<T>>, // quarter-resolution version of input luma
   pub rec: Arc<Frame<T>>,
@@ -453,6 +455,7 @@ impl<T: Pixel> FrameState<T> {
     Self {
       sb_size_log2: fi.sb_size_log2(),
       input: frame,
+      unfiltered_input: None,
       input_hres: Arc::new(hres),
       input_qres: Arc::new(qres),
       rec,
@@ -487,6 +490,7 @@ impl<T: Pixel> FrameState<T> {
     Self {
       sb_size_log2: fi.sb_size_log2(),
       input: frame,
+      unfiltered_input: None,
       input_hres: Arc::new(hres),
       input_qres: Arc::new(qres),
       rec: Arc::new(Frame::new(
@@ -3939,6 +3943,10 @@ pub fn encode_frame<T: Pixel>(
   buf2.clear();
 
   packet.write_all(&tile_group).unwrap();
+  // libaom: denoise_and_encode keeps the displayed source for quality metrics.
+  if let Some(original) = fs.unfiltered_input.take() {
+    fs.input = original;
+  }
   packet
 }
 

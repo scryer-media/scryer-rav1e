@@ -29,6 +29,8 @@ mod aom;
 mod cdef;
 #[cfg(feature = "decode_test_dav1d")]
 mod dav1d;
+#[cfg(test)]
+mod temporal_filter;
 
 #[cfg(feature = "decode_test")]
 use aom::AomDecoder;
