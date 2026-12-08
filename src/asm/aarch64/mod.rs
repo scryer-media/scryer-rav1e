@@ -15,5 +15,6 @@ pub mod mc;
 pub mod obmc;
 pub mod predict;
 pub mod psy;
+pub mod quantize;
 pub mod transform;
 pub mod warp;

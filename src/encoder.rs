@@ -2387,7 +2387,8 @@ pub(crate) fn encode_tx_block_sse<T: Pixel, W: Writer>(
   // SAFETY: forward_transform initialized coeffs
   let coeffs = unsafe { slice_assume_init_mut(coeffs) };
 
-  let matrix = if fi.qm_levels[p] < 15 && tx_type < TxType::IDTX {
+  let weighted = fi.qm_levels[p] < 15 && tx_type < TxType::IDTX;
+  let matrix = if weighted {
     quant_matrix(fi.qm_levels[p], p != 0, tx_size)
   } else {
     None
@@ -2431,18 +2432,25 @@ pub(crate) fn encode_tx_block_sse<T: Pixel, W: Writer>(
       block_scale,
     );
     let encode_pass = rdo_type == RDOType::Encode;
+    let forward = if weighted {
+      forward_quant_matrix(fi.qm_levels[p], p != 0, tx_size)
+    } else {
+      None
+    };
     let eob = ts.qc.quantize_optimized(
       coeffs,
       qcoeffs,
       tx_size,
       tx_type,
       matrix,
+      forward,
       fi.sequence.bit_depth,
       lambda,
       !mode.is_intra(),
       p != 0,
       encode_pass,
       crate::sah_tune::optimize_tune(fi, p),
+      fi.cpu_feature_level,
       rate,
     );
     // SAH: svt_aom_quantize_inv_quantize. Noise normalization follows the
@@ -2528,9 +2536,10 @@ pub(crate) fn encode_tx_block_sse<T: Pixel, W: Writer>(
       rcoeffs,
       matrix,
       fi.sequence.bit_depth,
+      fi.cpu_feature_level,
     );
   } else if let Some(matrix) = matrix {
-    crate::quantize::rust::dequantize_with_matrix(
+    dequantize_with_matrix(
       qidx,
       qcoeffs,
       eob,

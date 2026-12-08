@@ -976,7 +976,7 @@ mod test {
     let height = av1_get_coded_tx_size(tx).height();
     let mut buf = [0u8; TX_PAD_2D];
     let levels = &mut buf[TX_PAD_TOP * (height + TX_PAD_HOR)..];
-    cw.txb_init_levels(
+    ContextWriter::txb_init_levels(
       q,
       height,
       levels,

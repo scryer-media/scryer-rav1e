@@ -823,8 +823,8 @@ impl ContextWriter<'_> {
   /// columns. The scalar path leaves the pads as they are, so `levels` must
   /// arrive zeroed; the vector kernels also write the pads.
   pub fn txb_init_levels<T: Coefficient>(
-    &self, coeffs: &[T], height: usize, levels: &mut [u8],
-    levels_stride: usize, cpu: CpuFeatureLevel,
+    coeffs: &[T], height: usize, levels: &mut [u8], levels_stride: usize,
+    cpu: CpuFeatureLevel,
   ) {
     debug_assert_eq!(levels_stride, height + TX_PAD_HOR);
     if simd::txb_init_levels(

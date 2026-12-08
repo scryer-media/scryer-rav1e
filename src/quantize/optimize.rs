@@ -1,6 +1,5 @@
 use super::*;
-use crate::context::{CoeffRateModel, TX_PAD_2D, TX_PAD_HOR};
-use std::mem::MaybeUninit;
+use crate::context::{CoeffRateModel, ContextWriter, TX_PAD_2D, TX_PAD_HOR};
 
 // SAH: RDCOST.
 fn rd_cost(rate: u32, distortion: i64, rdmult: u64) -> i128 {
@@ -31,31 +30,28 @@ impl OptimizeTune {
 }
 
 /// Per-block constants of the FP quantizer, indexed by `pos != 0`.
-struct FpQuant {
-  zbin: [u64; 2],
-  round: [u32; 2],
-  inverse: [u64; 2],
-  shift: usize,
-  clamp: u32,
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FpQuant {
+  pub(crate) dequant: [u32; 2],
+  pub(crate) zbin: [u64; 2],
+  pub(crate) round: [u32; 2],
+  pub(crate) inverse: [u64; 2],
+  pub(crate) shift: usize,
+  pub(crate) clamp: u32,
 }
 
 impl QuantizationContext {
   pub(crate) fn step_at(&self, pos: usize, matrix: Option<&[u8]>) -> u32 {
-    let quant = if pos == 0 { self.dc_quant } else { self.ac_quant };
-    matrix
-      .map_or_else(|| u32::from(quant.get()), |m| matrix_step(quant, m[pos]))
+    let quant = u32::from(if pos == 0 { self.dc_quant } else { self.ac_quant }.get());
+    matrix.map_or(quant, |m| matrix_step(quant, m[pos]))
   }
 
-  fn fp_quant(&self, bit_depth: usize) -> FpQuant {
-    let shift = self.log_tx_scale;
-    let raw = [u32::from(self.dc_quant.get()), u32::from(self.ac_quant.get())];
-    FpQuant {
-      zbin: raw.map(|r| u64::from(r << (4 - shift))),
-      round: raw.map(|r| ((r >> 1) + ((1 << shift) >> 1)) >> shift),
-      inverse: raw.map(|r| u64::from(65536 / r)),
-      shift,
-      clamp: if bit_depth == 8 { 32767 } else { u32::MAX },
-    }
+  pub(crate) fn fp_quant(&self, bit_depth: usize) -> FpQuant {
+    FpQuant::new(
+      [u32::from(self.dc_quant.get()), u32::from(self.ac_quant.get())],
+      self.log_tx_scale,
+      bit_depth,
+    )
   }
 
   #[cfg(test)]
@@ -71,6 +67,20 @@ impl QuantizationContext {
 }
 
 impl FpQuant {
+  /// The quantizer for the DC and AC steps `dequant` and the transform
+  /// scale `shift`.
+  // libaom: av1_build_quantizer (quant_fp, round_fp)
+  pub(crate) fn new(dequant: [u32; 2], shift: usize, bit_depth: usize) -> Self {
+    FpQuant {
+      dequant,
+      zbin: dequant.map(|r| u64::from(r << (4 - shift))),
+      round: dequant.map(|r| ((r >> 1) + ((1 << shift) >> 1)) >> shift),
+      inverse: dequant.map(|r| u64::from(65536 / r)),
+      shift,
+      clamp: if bit_depth == 8 { 32767 } else { u32::MAX },
+    }
+  }
+
   #[inline(always)]
   fn level(&self, c: i32, pos: usize, forward: u32) -> i32 {
     // SAH: quantize_fp_helper_c, svt_av1_highbd_quantize_fp_facade.
@@ -84,32 +94,62 @@ impl FpQuant {
       >> (21 - self.shift);
     copysign(level as u32, c)
   }
-}
 
-impl QuantizationContext {
-  pub(crate) fn quantize_optimized<T: Coefficient>(
-    &self, coeffs: &[T], qcoeffs: &mut [T], tx_size: TxSize, tx_type: TxType,
-    matrix: Option<&[u8]>, bit_depth: usize, lambda: u64, is_inter: bool,
-    chroma: bool, encode_pass: bool, tune: OptimizeTune,
-    create_model: impl FnOnce() -> CoeffRateModel,
+  /// Quantizes every coefficient and returns the end of block: one past the
+  /// last nonzero level in scan order. `forward` holds the forward weights
+  /// of a quantization matrix.
+  pub(crate) fn quantize<T: Coefficient>(
+    &self, coeffs: &[T], qcoeffs: &mut [T], iscan: &[u16],
+    forward: Option<&[u8]>,
   ) -> u16 {
-    let scan = av1_scan_orders[tx_size as usize][tx_type as usize].scan;
-    let fp = self.fp_quant(bit_depth);
     let mut eob = 0;
-    // The quantized output is stored by position, so visit positions in
-    // memory order and track the last coded scan index with the inverse scan.
-    let iscan = av1_scan_orders[tx_size as usize][tx_type as usize].iscan;
     for (pos, (q_out, &c)) in qcoeffs.iter_mut().zip(coeffs).enumerate() {
-      let forward = match matrix {
-        None => 32,
-        Some(_) => forward_weight(matrix, pos),
-      };
-      let q = fp.level(i32::cast_from(c), pos, forward);
+      let weight = forward.map_or(32, |f| u32::from(f[pos]));
+      let q = self.level(i32::cast_from(c), pos, weight);
       *q_out = T::cast_from(q);
       if q != 0 {
         eob = eob.max(iscan[pos] + 1);
       }
     }
+    eob
+  }
+
+  /// `quantize` in a vector kernel where the build and the CPU have one.
+  pub(crate) fn quantize_dispatch<T: Coefficient>(
+    &self, coeffs: &[T], qcoeffs: &mut [T], iscan: &[u16],
+    forward: Option<&[u8]>, cpu: CpuFeatureLevel,
+  ) -> u16 {
+    let Some(eob) =
+      super::simd::quantize_fp(self, coeffs, qcoeffs, iscan, forward, cpu)
+    else {
+      return self.quantize(coeffs, qcoeffs, iscan, forward);
+    };
+    #[cfg(any(feature = "check_asm", test))]
+    {
+      let mut want = vec![T::cast_from(0); qcoeffs.len()];
+      let want_eob = self.quantize(coeffs, &mut want, iscan, forward);
+      assert_eq!((eob, &qcoeffs[..]), (want_eob, &want[..]));
+    }
+    eob
+  }
+}
+
+impl QuantizationContext {
+  pub(crate) fn quantize_optimized<T: Coefficient>(
+    &self, coeffs: &[T], qcoeffs: &mut [T], tx_size: TxSize, tx_type: TxType,
+    matrix: Option<&[u8]>, forward: Option<&[u8]>, bit_depth: usize,
+    lambda: u64, is_inter: bool, chroma: bool, encode_pass: bool,
+    tune: OptimizeTune, cpu: CpuFeatureLevel,
+    create_model: impl FnOnce() -> CoeffRateModel,
+  ) -> u16 {
+    debug_assert_eq!(matrix.is_some(), forward.is_some());
+    let scan = av1_scan_orders[tx_size as usize][tx_type as usize].scan;
+    // The quantized output is stored by position, so visit positions in
+    // memory order and track the last coded scan index with the inverse scan.
+    let iscan = av1_scan_orders[tx_size as usize][tx_type as usize].iscan;
+    let mut eob = self.fp_quant(bit_depth).quantize_dispatch(
+      coeffs, qcoeffs, iscan, forward, cpu,
+    );
     // SAH: set_rdoq_controls, svt_aom_quantize_inv_quantize. Level 1 optimizes
     // all nonempty transforms, without the fast EOB pass or scan cutoff.
     if eob == 0 {
@@ -139,13 +179,16 @@ impl QuantizationContext {
       [u32::from(self.dc_quant.get()), u32::from(self.ac_quant.get())];
     let model = create_model();
     let mut levels = [0; TX_PAD_2D];
-    let padded =
-      |pos: usize| pos + pos / tx_size.height().min(32) * TX_PAD_HOR;
-    for &p in &scan[..usize::from(eob)] {
-      let pos = usize::from(p);
-      levels[padded(pos)] =
-        i32::cast_from(qcoeffs[pos]).unsigned_abs().min(127) as u8;
-    }
+    let height = tx_size.height().min(32);
+    let padded = |pos: usize| pos + pos / height * TX_PAD_HOR;
+    // libaom: av1_txb_init_levels. Positions after the end of block are zero.
+    ContextWriter::txb_init_levels(
+      qcoeffs,
+      height,
+      &mut levels,
+      height + TX_PAD_HOR,
+      cpu,
+    );
     const EMPTY: [u8; TX_PAD_2D] = [0; TX_PAD_2D];
     let original_end = usize::from(eob);
     let mut rate = model.eob_cost(eob);
@@ -256,24 +299,17 @@ impl QuantizationContext {
 
   pub(crate) fn dequantize_optimized<T: Coefficient>(
     &self, qcoeffs: &[T], rcoeffs: &mut [MaybeUninit<T>],
-    matrix: Option<&[u8]>, bit_depth: usize,
+    matrix: Option<&[u8]>, bit_depth: usize, cpu: CpuFeatureLevel,
   ) {
-    let limit = 1 << (bit_depth + 7);
-    let steps =
-      [u32::from(self.dc_quant.get()), u32::from(self.ac_quant.get())];
-    for (pos, (&q, r)) in qcoeffs.iter().zip(rcoeffs).enumerate() {
-      let q = i32::cast_from(q);
-      let value = if q == 0 {
-        0
-      } else {
-        let step = match matrix {
-          None => steps[usize::from(pos != 0)],
-          Some(_) => self.step_at(pos, matrix),
-        };
-        reconstruct_level(q, step, self.log_tx_scale, limit)
-      };
-      r.write(T::cast_from(value));
-    }
+    dequantize_levels(
+      qcoeffs,
+      rcoeffs,
+      [u32::from(self.dc_quant.get()), u32::from(self.ac_quant.get())],
+      matrix,
+      self.log_tx_scale,
+      bit_depth,
+      cpu,
+    );
   }
 }
 
@@ -310,6 +346,57 @@ mod tests {
     (pixel_lambda * 64.0 * 128.0 * 4.0 / 17.0).round() as u64
   }
 
+  fn padded_levels_match<T: Coefficient>(max: i32) {
+    use crate::transform::TxSize::*;
+    let mut seed = 0x9e37_79b9u32;
+    for tx in [
+      TX_4X4, TX_8X8, TX_16X16, TX_32X32, TX_64X64, TX_4X8, TX_8X4, TX_8X16,
+      TX_16X8, TX_16X32, TX_32X16, TX_32X64, TX_64X32, TX_4X16, TX_16X4,
+      TX_8X32, TX_32X8, TX_16X64, TX_64X16,
+    ] {
+      let n = av1_get_coded_tx_size(tx).area();
+      let height = tx.height().min(32);
+      let qcoeffs: Vec<T> = (0..n)
+        .map(|i| {
+          seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+          let v = (seed >> 8) as i32 % (max + 1);
+          let v = match i % 7 {
+            0 => 0,
+            1 => max,
+            _ => v,
+          };
+          T::cast_from(if seed & 1 != 0 { -v } else { v })
+        })
+        .collect();
+      // The build the search used before the kernels.
+      let mut want = [0u8; TX_PAD_2D];
+      for (pos, &q) in qcoeffs.iter().enumerate() {
+        want[pos + pos / height * TX_PAD_HOR] =
+          i32::cast_from(q).unsigned_abs().min(127) as u8;
+      }
+      for &cpu in CpuFeatureLevel::all() {
+        if cpu > CpuFeatureLevel::default() {
+          continue;
+        }
+        let mut levels = [0u8; TX_PAD_2D];
+        ContextWriter::txb_init_levels(
+          &qcoeffs,
+          height,
+          &mut levels,
+          height + TX_PAD_HOR,
+          cpu,
+        );
+        assert_eq!(levels, want, "{tx:?} {cpu:?}");
+      }
+    }
+  }
+
+  #[test]
+  fn coeff_opt_padded_levels_match_scalar_build() {
+    padded_levels_match::<i16>(i16::MAX as i32);
+    padded_levels_match::<i32>(1 << 20);
+  }
+
   #[test]
   fn coeff_opt_zero_levels_need_no_rate_model() {
     let tx = TxSize::TX_4X4;
@@ -322,12 +409,14 @@ mod tests {
       tx,
       TxType::DCT_DCT,
       None,
+      None,
       8,
       test_lambda(2.0),
       false,
       false,
       false,
       OptimizeTune::NEUTRAL,
+      CpuFeatureLevel::default(),
       || panic!("unused rate model"),
     );
     assert_eq!((eob, q), (0, [0; 16]));
@@ -352,12 +441,14 @@ mod tests {
           tx,
           ty,
           None,
+          None,
           8,
           test_lambda(0.0),
           false,
           false,
           false,
           OptimizeTune::NEUTRAL,
+          CpuFeatureLevel::default(),
           || model(tx, ty),
         ),
         62
@@ -370,12 +461,14 @@ mod tests {
           tx,
           ty,
           None,
+          None,
           8,
           test_lambda(1e8),
           false,
           false,
           false,
           OptimizeTune::NEUTRAL,
+          CpuFeatureLevel::default(),
           || model(tx, ty),
         ),
         0
@@ -390,12 +483,14 @@ mod tests {
           tx,
           ty,
           None,
+          None,
           8,
           test_lambda(1e8),
           false,
           false,
           false,
           OptimizeTune::NEUTRAL,
+          CpuFeatureLevel::default(),
           || model(tx, ty),
         ),
         0
@@ -421,12 +516,14 @@ mod tests {
         tx,
         ty,
         None,
+        None,
         8,
         lambda,
         false,
         chroma,
         encode_pass,
         OptimizeTune::NEUTRAL,
+        CpuFeatureLevel::default(),
         || model(tx, ty),
       );
       q[0]
@@ -475,12 +572,14 @@ mod tests {
         tx,
         ty,
         None,
+        None,
         8,
         1 << 40,
         false,
         false,
         true,
         sharp,
+        CpuFeatureLevel::default(),
         || model(tx, ty),
       );
       assert_eq!(eob, plain_eob, "round {round}");
@@ -519,12 +618,14 @@ mod tests {
         tx,
         ty,
         None,
+        None,
         8,
         test_lambda(4.0),
         false,
         true,
         true,
         tune,
+        CpuFeatureLevel::default(),
         || model(tx, ty),
       );
       (eob, levels)
@@ -557,12 +658,14 @@ mod tests {
         tx,
         ty,
         None,
+        None,
         8,
         lambda,
         false,
         false,
         false,
         OptimizeTune { sharp: false, rshift },
+        CpuFeatureLevel::default(),
         || model(tx, ty),
       );
       (eob, levels)
@@ -593,12 +696,14 @@ mod tests {
       tx,
       ty,
       None,
+      None,
       8,
       test_lambda(lambda),
       false,
       false,
       false,
       OptimizeTune::NEUTRAL,
+      CpuFeatureLevel::default(),
       || model(tx, ty),
     );
     let mut expected = [0; 16];
@@ -615,6 +720,7 @@ mod tests {
       (TxSize::TX_64X64, TxType::DCT_DCT, 12, 13),
     ] {
       let matrix = quant_matrix(level, false, tx);
+      let forward = forward_quant_matrix(level, false, tx);
       let mut qc = QuantizationContext::default();
       qc.update(73, tx, true, depth, -2, 0);
       let scan = av1_scan_orders[tx as usize][ty as usize].scan;
@@ -642,12 +748,14 @@ mod tests {
           tx,
           ty,
           matrix,
+          forward,
           depth,
           test_lambda(lambda),
           false,
           false,
           false,
           OptimizeTune::NEUTRAL,
+          CpuFeatureLevel::default(),
           || model(tx, ty),
         );
         assert_eq!(eob, end(&q));
@@ -658,7 +766,7 @@ mod tests {
             || a.signum() == b.signum() && a.abs() <= b.abs()));
         let cost = |q: &[i32]| {
           let mut rec = vec![MaybeUninit::new(0); q.len()];
-          qc.dequantize_optimized(q, &mut rec, matrix, depth);
+          qc.dequantize_optimized(q, &mut rec, matrix, depth, CpuFeatureLevel::default());
           // SAFETY: The buffer was initialized before reconstruction.
           let rec = unsafe { slice_assume_init_mut(&mut rec) };
           let sse: i64 = coeffs

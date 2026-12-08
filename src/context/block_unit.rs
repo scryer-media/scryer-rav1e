@@ -2354,7 +2354,7 @@ impl ContextWriter<'_> {
     let levels: &mut [u8] =
       &mut levels_buf[TX_PAD_TOP * (height + TX_PAD_HOR)..];
 
-    self.txb_init_levels(coeffs_in, height, levels, height + TX_PAD_HOR, cpu);
+    Self::txb_init_levels(coeffs_in, height, levels, height + TX_PAD_HOR, cpu);
 
     let tx_class = tx_type_to_class[tx_type as usize];
     let plane_type = usize::from(plane != 0);

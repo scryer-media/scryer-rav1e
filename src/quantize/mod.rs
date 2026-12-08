@@ -14,23 +14,52 @@ mod matrices;
 pub(crate) mod optimize;
 pub(crate) use optimize::forward_weight;
 mod tables;
+#[cfg(all(test, any(nasm_x86_64, asm_neon)))]
+pub(crate) mod simd_tests;
 
 cfg_if::cfg_if! {
   if #[cfg(nasm_x86_64)] {
-    pub use crate::asm::x86::quantize::*;
+    use crate::asm::x86::quantize as simd;
+  } else if #[cfg(asm_neon)] {
+    use crate::asm::aarch64::quantize as simd;
   } else {
-    pub use self::rust::*;
+    /// No vector kernels: the scalar code runs.
+    mod simd {
+      use super::*;
+
+      pub use super::rust::dequantize;
+
+      #[inline(always)]
+      pub(crate) fn quantize_fp<T: Coefficient>(
+        _: &optimize::FpQuant, _: &[T], _: &mut [T], _: &[u16],
+        _: Option<&[u8]>, _: CpuFeatureLevel,
+      ) -> Option<u16> {
+        None
+      }
+
+      #[inline(always)]
+      pub(crate) fn dequantize_levels<T: Coefficient>(
+        _: &[T], _: &mut [MaybeUninit<T>], _: [u32; 2], _: Option<&[u8]>,
+        _: usize, _: usize, _: CpuFeatureLevel,
+      ) -> bool {
+        false
+      }
+    }
   }
 }
 
+pub use simd::dequantize;
+
 pub(crate) use levels::quant_matrix_levels;
-pub(crate) use matrices::quant_matrix;
+pub(crate) use matrices::{forward_quant_matrix, quant_matrix};
 pub use tables::*;
 
+use crate::cpu_features::CpuFeatureLevel;
 use crate::scan_order::av1_scan_orders;
 use crate::transform::{TxSize, TxType};
 use crate::util::*;
 use std::mem;
+use std::mem::MaybeUninit;
 use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 
 pub fn get_log_tx_scale(tx_size: TxSize) -> usize {
@@ -102,8 +131,8 @@ pub fn select_ac_qi(quantizer: i64, bit_depth: usize) -> u8 {
   select_qi(quantizer, qlookup)
 }
 
-fn matrix_step(quant: NonZeroU16, weight: u8) -> u32 {
-  (u32::from(quant.get()) * u32::from(weight) + 16) >> 5
+fn matrix_step(quant: u32, weight: u8) -> u32 {
+  (quant * u32::from(weight) + 16) >> 5
 }
 
 fn reconstruct_level(
@@ -269,7 +298,7 @@ mod test {
             Some(matrix),
           );
           let mut recon = vec![MaybeUninit::new(i32::MAX); len];
-          rust::dequantize_with_matrix(
+          dequantize_with_matrix(
             qindex,
             &qcoeffs,
             eob,
@@ -342,7 +371,7 @@ mod test {
         assert_eq!(eob, 1);
         assert_eq!(i32::cast_from(quantized[0]), sign * token);
         let mut recon = [MaybeUninit::new(T::cast_from(0)); 256];
-        rust::dequantize_with_matrix(
+        dequantize_with_matrix(
           qindex,
           &quantized,
           eob,
@@ -372,7 +401,7 @@ mod test {
     coeffs[1] = 1695;
     coeffs[2] = -1695;
     let mut recon = [MaybeUninit::new(0); 1024];
-    rust::dequantize_with_matrix(
+    dequantize_with_matrix(
       200,
       &coeffs,
       1024,
@@ -468,7 +497,7 @@ mod test {
           assert_eq!(eob, expected_eob);
           assert_eq!(quantized, reference);
           let mut actual = vec![MaybeUninit::new(i32::MIN); scan.len()];
-          rust::dequantize_with_matrix(
+          dequantize_with_matrix(
             97,
             &quantized,
             eob,
@@ -652,7 +681,7 @@ mod test {
         Some(matrix),
       );
       let mut recon = vec![MaybeUninit::new(0i32); len];
-      rust::dequantize_with_matrix(
+      dequantize_with_matrix(
         qindex,
         &quantized,
         eob,
@@ -829,7 +858,7 @@ impl QuantizationContext {
     debug_assert_eq!(scan.len(), matrix.len());
     let scaled = |pos: usize| i32::cast_from(coeffs[pos]) << self.log_tx_scale;
     let dc = scaled(0);
-    let step = matrix_step(self.dc_quant, matrix[0]);
+    let step = matrix_step(u32::from(self.dc_quant.get()), matrix[0]);
     qcoeffs[0] = T::cast_from(copysign(
       (dc.unsigned_abs() + step * self.bias.large / 256) / step,
       dc,
@@ -838,7 +867,7 @@ impl QuantizationContext {
     // Each position has its own threshold for extending the coded block.
     let last_ac = scan[1..].iter().rposition(|&pos| {
       let pos = usize::from(pos);
-      let step = matrix_step(self.ac_quant, matrix[pos]);
+      let step = matrix_step(u32::from(self.ac_quant.get()), matrix[pos]);
       scaled(pos).unsigned_abs() >= step - step * self.bias.eob / 256
     });
     let eob = last_ac
@@ -849,7 +878,7 @@ impl QuantizationContext {
       let pos = usize::from(pos);
       let coeff = scaled(pos);
       let magnitude = coeff.unsigned_abs();
-      let step = matrix_step(self.ac_quant, matrix[pos]);
+      let step = matrix_step(u32::from(self.ac_quant.get()), matrix[pos]);
       let level0 = magnitude / step;
       let bias = if level0 > 1 - level_mode {
         self.bias.large
@@ -878,31 +907,102 @@ impl QuantizationContext {
   }
 }
 
+pub(crate) fn dequantize_with_matrix<T: Coefficient>(
+  qindex: u8, coeffs: &[T], eob: u16, rcoeffs: &mut [MaybeUninit<T>],
+  tx_size: TxSize, bit_depth: usize, dc_delta_q: i8, ac_delta_q: i8,
+  cpu: CpuFeatureLevel, matrix: Option<&[u8]>,
+) {
+  if matrix.is_none() {
+    return dequantize(
+      qindex, coeffs, eob, rcoeffs, tx_size, bit_depth, dc_delta_q,
+      ac_delta_q, cpu,
+    );
+  }
+  let quants = [
+    u32::from(dc_q(qindex, dc_delta_q, bit_depth).get()),
+    u32::from(ac_q(qindex, ac_delta_q, bit_depth).get()),
+  ];
+  dequantize_levels(
+    coeffs,
+    rcoeffs,
+    quants,
+    matrix,
+    get_log_tx_scale(tx_size),
+    bit_depth,
+    cpu,
+  );
+}
+
+/// The decoder's reconstruction of every level: the low 24 bits of the
+/// magnitude times the step, shifted down by the transform scale and
+/// clipped to `bit_depth + 8` signed bits. `quants` holds the DC and AC
+/// quantizers, which a matrix weights per position.
+pub(crate) fn dequantize_levels<T: Coefficient>(
+  qcoeffs: &[T], rcoeffs: &mut [MaybeUninit<T>], quants: [u32; 2],
+  matrix: Option<&[u8]>, log_tx_scale: usize, bit_depth: usize,
+  cpu: CpuFeatureLevel,
+) {
+  if !simd::dequantize_levels(
+    qcoeffs,
+    rcoeffs,
+    quants,
+    matrix,
+    log_tx_scale,
+    bit_depth,
+    cpu,
+  ) {
+    rust::dequantize_levels(
+      qcoeffs,
+      rcoeffs,
+      quants,
+      matrix,
+      log_tx_scale,
+      bit_depth,
+    );
+    return;
+  }
+  #[cfg(any(feature = "check_asm", test))]
+  {
+    let mut want = vec![MaybeUninit::new(T::cast_from(0)); qcoeffs.len()];
+    rust::dequantize_levels(
+      qcoeffs,
+      &mut want,
+      quants,
+      matrix,
+      log_tx_scale,
+      bit_depth,
+    );
+    // SAFETY: both buffers were initialized above.
+    unsafe {
+      assert_eq!(
+        slice_assume_init_mut(&mut rcoeffs[..qcoeffs.len()]),
+        slice_assume_init_mut(&mut want)
+      );
+    }
+  }
+}
+
 pub mod rust {
   use super::*;
   use crate::cpu_features::CpuFeatureLevel;
   use std::mem::MaybeUninit;
 
-  pub(crate) fn dequantize_with_matrix<T: Coefficient>(
-    qindex: u8, coeffs: &[T], eob: u16, rcoeffs: &mut [MaybeUninit<T>],
-    tx_size: TxSize, bit_depth: usize, dc_delta_q: i8, ac_delta_q: i8,
-    cpu: CpuFeatureLevel, matrix: Option<&[u8]>,
+  pub(crate) fn dequantize_levels<T: Coefficient>(
+    qcoeffs: &[T], rcoeffs: &mut [MaybeUninit<T>], quants: [u32; 2],
+    matrix: Option<&[u8]>, log_tx_scale: usize, bit_depth: usize,
   ) {
-    let Some(matrix) = matrix else {
-      return dequantize(
-        qindex, coeffs, eob, rcoeffs, tx_size, bit_depth, dc_delta_q,
-        ac_delta_q, cpu,
-      );
-    };
-    let log_tx_scale = get_log_tx_scale(tx_size);
     let limit = 1 << (bit_depth + 7);
-    let dc_quant = dc_q(qindex, dc_delta_q, bit_depth);
-    let ac_quant = ac_q(qindex, ac_delta_q, bit_depth);
-    for (i, (r, &c)) in rcoeffs.iter_mut().zip(coeffs).enumerate() {
-      let c = i32::cast_from(c);
-      let quant = if i == 0 { dc_quant } else { ac_quant };
-      let step = matrix_step(quant, matrix[i]);
-      r.write(T::cast_from(reconstruct_level(c, step, log_tx_scale, limit)));
+    for (pos, (r, &q)) in rcoeffs.iter_mut().zip(qcoeffs).enumerate() {
+      let quant = quants[usize::from(pos != 0)];
+      let step = matrix.map_or(quant, |m| {
+        matrix_step(quant, m[pos])
+      });
+      r.write(T::cast_from(reconstruct_level(
+        i32::cast_from(q),
+        step,
+        log_tx_scale,
+        limit,
+      )));
     }
   }
 
