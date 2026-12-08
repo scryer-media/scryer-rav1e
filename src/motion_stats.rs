@@ -20,9 +20,9 @@ const BLOCK_SIZES_ALL: usize = BlockSize::BLOCK_SIZES_ALL;
 
 /// libaom: FRAME_UPDATE_TYPES
 const FRAME_UPDATE_TYPES: usize = 7;
-const KF_UPDATE: usize = 0;
-const LF_UPDATE: usize = 1;
-const ARF_UPDATE: usize = 3;
+pub(crate) const KF_UPDATE: usize = 0;
+pub(crate) const LF_UPDATE: usize = 1;
+pub(crate) const ARF_UPDATE: usize = 3;
 const INTNL_ARF_UPDATE: usize = 6;
 
 /// The libaom frame update type of a frame of the pyramid: the anchor of a
@@ -30,7 +30,7 @@ const INTNL_ARF_UPDATE: usize = 6;
 /// altref, and a frame shown when it is coded is a leaf.
 ///
 /// libaom: get_frame_update_type, set_multi_layer_params
-fn update_type<T: Pixel>(fi: &FrameInvariants<T>) -> usize {
+pub(crate) fn update_type<T: Pixel>(fi: &FrameInvariants<T>) -> usize {
   if fi.frame_type == FrameType::KEY {
     KF_UPDATE
   } else if fi.pyramid_level == 0 {
@@ -47,6 +47,14 @@ fn update_type<T: Pixel>(fi: &FrameInvariants<T>) -> usize {
 /// libaom: frame_is_kf_gf_arf
 pub fn is_boosted<T: Pixel>(fi: &FrameInvariants<T>) -> bool {
   matches!(update_type(fi), KF_UPDATE | ARF_UPDATE)
+}
+
+/// Whether a frame is boosted or an internal altref.
+///
+/// libaom: is_boosted_arf2_bwd_type in
+/// set_good_speed_features_framesize_independent
+pub(crate) fn is_boosted_arf2<T: Pixel>(fi: &FrameInvariants<T>) -> bool {
+  is_boosted(fi) || update_type(fi) == INTNL_ARF_UPDATE
 }
 
 // libaom: default_obmc_probs
@@ -263,7 +271,7 @@ pub fn sequence_qp<T: Pixel>(fi: &FrameInvariants<T>) -> u32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
   use super::*;
 
   #[test]
@@ -319,6 +327,81 @@ mod tests {
     assert_eq!(update_type(&deep(5, true)), LF_UPDATE);
     assert_eq!(hierarchical_levels(&deep(5, true)), 5);
     assert_eq!(hierarchical_levels(&frame(FrameType::INTER, 2)), 2);
+  }
+
+  /// The frames of a deep group of `len` frames, in coding order, without
+  /// the Show Existing Frame entries.
+  pub(crate) fn deep_group(len: u64) -> Vec<FrameInvariants<u8>> {
+    crate::api::deep::plan_group(len)
+      .into_iter()
+      .filter(|gf| !gf.show_existing_frame)
+      .map(|gf| {
+        let mut fi = frame(FrameType::INTER, gf.level);
+        fi.intra_only = false;
+        fi.show_frame = gf.show_frame;
+        fi.deep_group = Some((len, gf.offset));
+        fi
+      })
+      .collect()
+  }
+
+  // libaom: frame_is_kf_gf_arf and is_boosted_arf2_bwd_type follow the
+  // update type, so a group shallower than the deepest pyramid keeps its
+  // leaves apart from its internal altrefs.
+  #[test]
+  fn shallow_deep_group_classifies_by_update_type() {
+    use crate::api::deep::MAX_PYRAMID_DEPTH;
+    let group = deep_group(4);
+    let classes: Vec<_> = group
+      .iter()
+      .map(|fi| {
+        (
+          fi.pyramid_level,
+          update_type(fi),
+          is_boosted(fi),
+          is_boosted_arf2(fi),
+        )
+      })
+      .collect();
+    assert_eq!(
+      classes,
+      [
+        (0, ARF_UPDATE, true, true),
+        (1, INTNL_ARF_UPDATE, false, true),
+        (2, LF_UPDATE, false, false),
+        (2, LF_UPDATE, false, false),
+      ]
+    );
+    assert!(group.iter().all(|fi| fi.pyramid_level < MAX_PYRAMID_DEPTH));
+    // A two-frame group: the shown frame at level 1 is a leaf.
+    let pair = deep_group(2);
+    assert_eq!(pair.len(), 2);
+    assert_eq!(update_type(&pair[1]), LF_UPDATE);
+    assert!(!is_boosted_arf2(&pair[1]));
+  }
+
+  // libaom: frame_is_kf_gf_arf boosts key frames without a pyramid.
+  #[test]
+  fn key_frames_are_boosted_without_a_pyramid() {
+    use crate::api::internal::InterConfig;
+    use crate::api::EncoderConfig;
+    use crate::encoder::Sequence;
+    use std::sync::Arc;
+    let config = Arc::new(EncoderConfig {
+      width: 64,
+      height: 64,
+      low_latency: true,
+      ..Default::default()
+    });
+    assert_eq!(InterConfig::new(&config).pyramid_depth, 0);
+    let sequence = Arc::new(Sequence::new(&config));
+    let mut fi = FrameInvariants::<u8>::new(config, sequence);
+    fi.frame_type = FrameType::KEY;
+    fi.pyramid_level = 0;
+    fi.show_frame = true;
+    assert_eq!(update_type(&fi), KF_UPDATE);
+    assert!(is_boosted(&fi));
+    assert!(is_boosted_arf2(&fi));
   }
 
   // libaom: motion_mode_for_winner_cand is off on boosted frames, 1 on

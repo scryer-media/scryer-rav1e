@@ -1854,7 +1854,7 @@ fn prepare_lambda_modulation<T: Pixel>(
 
 /// The picture's rate-distortion multiplier at its base quantizer, with
 /// the frame type factor, in the reference encoder's units.
-fn picture_rd_mult<T: Pixel>(fi: &FrameInvariants<T>) -> u64 {
+pub(crate) fn picture_rd_mult<T: Pixel>(fi: &FrameInvariants<T>) -> u64 {
   // SAH: svt_aom_compute_rd_mult_based_on_qindex.
   let depth = fi.sequence.bit_depth;
   // SAH: reset_enc_dec. Segmentation alters quantization but not the picture lambda.
@@ -1870,7 +1870,8 @@ fn picture_rd_mult<T: Pixel>(fi: &FrameInvariants<T>) -> u64 {
   let shift = 2 * (depth - 8);
   lambda = ((lambda + ((1 << shift) >> 1)) >> shift).clamp(1, i32::MAX as u64);
   // SAH: update_lambda, svt_aom_lambda_assign. Shown leaf pictures use LF_UPDATE.
-  let leaf = !fi.intra_only && fi.pyramid_level != 0 && fi.show_frame;
+  let leaf =
+    crate::motion_stats::update_type(fi) == crate::motion_stats::LF_UPDATE;
   let factor =
     [[150, 180], [128, 144]][usize::from(depth != 8)][usize::from(leaf)];
   (lambda * factor) >> 7
