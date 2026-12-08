@@ -2862,7 +2862,7 @@ pub(crate) fn frame_loop_plane_error<T: Pixel>(
 pub fn rdo_loop_decision<T: Pixel, W: Writer>(
   base_sbo: TileSuperBlockOffset, fi: &FrameInvariants<T>,
   ts: &mut TileStateMut<'_, T>, cw: &mut ContextWriter, w: &mut W,
-  deblock_p: bool,
+  deblock_p: bool, search_lrf: bool,
 ) {
   let planes = if fi.sequence.chroma_sampling == ChromaSampling::Cs400 {
     1
@@ -2971,7 +2971,7 @@ pub fn rdo_loop_decision<T: Pixel, W: Writer>(
   // This should be the same as `cdef_skip_all`, except when cdef is disabled.
   let mut lru_skip_all = true;
   let mut lru_skip = [[true; MAX_PLANES]; MAX_LRU_SIZE * MAX_LRU_SIZE];
-  if fi.sequence.enable_restoration {
+  if fi.sequence.enable_restoration && search_lrf {
     if fi.config.speed_settings.lru_on_skip {
       lru_skip_all = false;
       lru_skip = [[false; MAX_PLANES]; MAX_LRU_SIZE * MAX_LRU_SIZE];

@@ -122,6 +122,9 @@ pub struct CliOptions {
   /// Search all transform types and sizes, with inter transform partitioning
   #[clap(long, help_heading = "ENCODE SETTINGS")]
   pub tx_search: bool,
+  /// Search Wiener and self-guided loop restoration with the given shape
+  #[clap(long, value_parser, help_heading = "ENCODE SETTINGS")]
+  pub restoration_search: Option<RestorationSearch>,
   /// Search vertical and horizontal interpolation filters per inter block
   #[clap(long, help_heading = "ENCODE SETTINGS")]
   pub switchable_filters: bool,
@@ -520,6 +523,9 @@ pub fn parse_cli() -> Result<ParsedCliOptions, CliError> {
   enc.cdef_search |= matches.cdef_search;
   enc.temporal_filter |= matches.temporal_filter;
   enc.tx_search |= matches.tx_search;
+  if matches.restoration_search.is_some() {
+    enc.restoration_search = matches.restoration_search;
+  }
   enc.switchable_filters |= matches.switchable_filters;
   enc.motion_modes |= matches.motion_modes;
   enc.ext_partitions |= matches.ext_partitions;

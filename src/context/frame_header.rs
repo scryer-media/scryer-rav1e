@@ -17,8 +17,23 @@ impl CDFContext {
   ) -> u32 {
     match filter {
       RestorationFilter::None => w.symbol_bits(0, &self.lrf_switchable_cdf),
-      RestorationFilter::Wiener { .. } => {
-        unreachable!() // for now, not permanently
+      RestorationFilter::Wiener { coeffs } => {
+        // Does *not* use 'RESTORE_WIENER' but rather just '1'
+        let rp = &rs.planes[pli];
+        let mut bits = w.symbol_bits(1, &self.lrf_switchable_cdf);
+        let first_coeff = if pli == 0 { 0 } else { 1 };
+        for pass in 0..2 {
+          for i in first_coeff..3 {
+            bits += w.count_signed_subexp_with_ref(
+              coeffs[pass][i] as i32,
+              WIENER_TAPS_MIN[i] as i32,
+              WIENER_TAPS_MAX[i] as i32 + 1,
+              WIENER_TAPS_K[i] as u8,
+              rp.wiener_ref[pass][i] as i32,
+            );
+          }
+        }
+        bits
       }
       RestorationFilter::Sgrproj { set, xqd } => {
         // Does *not* use 'RESTORE_SGRPROJ' but rather just '2'
@@ -271,5 +286,158 @@ impl ContextWriter<'_> {
     &mut self, w: &mut W, strength_index: u8, bits: u8,
   ) {
     w.literal(bits, strength_index as u32);
+  }
+}
+
+#[cfg(test)]
+mod test {
+  use super::*;
+  use crate::ec::{WriterCounter, WriterEncoder};
+
+  // Vertical taps then horizontal taps per unit; `None` codes no filter.
+  const UNITS: [Option<[i8; 6]>; 6] = [
+    Some([3, -7, 15, 3, -7, 15]),
+    Some([10, -23, 46, -5, 8, -17]),
+    None,
+    Some([0, 2, 30, 1, -12, 20]),
+    Some([-5, 8, -17, 10, -23, 46]),
+    Some([4, -6, 14, 2, -9, 18]),
+  ];
+
+  fn filter(u: Option<[i8; 6]>, chroma: bool) -> RestorationFilter {
+    match u {
+      None => RestorationFilter::None,
+      Some(t) => {
+        let mut coeffs = [[t[0], t[1], t[2]], [t[3], t[4], t[5]]];
+        if chroma {
+          coeffs[0][0] = 0;
+          coeffs[1][0] = 0;
+        }
+        RestorationFilter::Wiener { coeffs }
+      }
+    }
+  }
+
+  fn write_units(lrf_type: u8, pli: usize) -> (Vec<u8>, u32) {
+    let plane = |t| RestorationPlane::new(t, 64, 0, 0, 6, 1, 0, 6, 1);
+    let mut rs = RestorationState {
+      planes: [plane(lrf_type), plane(lrf_type), plane(lrf_type)],
+    };
+    for (u, &unit) in UNITS.iter().enumerate() {
+      rs.planes[pli].units[0][u].filter = filter(unit, pli > 0);
+    }
+    let mut frame = FrameBlocks::new(1, 1);
+    let mut blocks = frame.as_tile_blocks_mut();
+    let mut fc = CDFContext::new(100);
+    let mut cw = ContextWriter::new(&mut fc, BlockContext::new(&mut blocks));
+    let mut w = WriterEncoder::new();
+    let mut counted = 0;
+    {
+      let mut trs = TileRestorationStateMut::new(
+        &mut rs,
+        PlaneSuperBlockOffset(SuperBlockOffset { x: 0, y: 0 }),
+        6,
+        1,
+      );
+      for u in 0..UNITS.len() {
+        if lrf_type == RESTORE_SWITCHABLE {
+          let f = filter(UNITS[u], pli > 0);
+          counted += cw.count_lrf_switchable(
+            &WriterCounter::new(),
+            &trs.as_const(),
+            f,
+            pli,
+          );
+        }
+        cw.write_lrf(
+          &mut w,
+          &mut trs,
+          TileSuperBlockOffset(SuperBlockOffset { x: u, y: 0 }),
+          pli,
+        );
+      }
+    }
+    (w.done(), counted)
+  }
+
+  // Bytes from libaom's aom_write_symbol and
+  // aom_write_primitive_refsubexpfin over the same units.
+  #[test]
+  fn lrf_wiener_writer_matches_libaom() {
+    let expect: [(u8, usize, &[u8]); 4] = [
+      (
+        RESTORE_WIENER,
+        0,
+        &[
+          90, 120, 41, 19, 123, 34, 241, 18, 225, 1, 171, 124, 125, 67, 142,
+          57, 251, 94, 72, 9, 106, 150, 166, 128,
+        ],
+      ),
+      (
+        RESTORE_WIENER,
+        1,
+        &[
+          90, 122, 152, 28, 132, 242, 235, 171, 69, 105, 112, 241, 175, 34,
+          33, 72, 164,
+        ],
+      ),
+      (
+        RESTORE_SWITCHABLE,
+        0,
+        &[
+          73, 240, 18, 20, 221, 165, 121, 41, 142, 121, 225, 122, 50, 130, 97,
+          62, 127, 61, 72, 38, 209, 211, 185, 112,
+        ],
+      ),
+      (
+        RESTORE_SWITCHABLE,
+        1,
+        &[
+          73, 241, 36, 32, 147, 25, 144, 234, 117, 243, 246, 224, 158, 163,
+          216, 121, 57, 128,
+        ],
+      ),
+    ];
+    for (lrf_type, pli, bytes) in expect {
+      let (out, _) = write_units(lrf_type, pli);
+      std::assert_eq!(out, bytes, "lrf_type {lrf_type} plane {pli}");
+    }
+  }
+
+  // The switchable count follows the coded references the writer updates.
+  #[test]
+  fn lrf_wiener_switchable_count_is_positive() {
+    for pli in 0..2 {
+      let (_, counted) = write_units(RESTORE_SWITCHABLE, pli);
+      assert!(counted > 0);
+    }
+  }
+
+  #[test]
+  fn lrf_cdfs_roll_back() {
+    let bo = TileBlockOffset(BlockOffset { x: 0, y: 0 });
+    let mut frame = FrameBlocks::new(1, 1);
+    let mut blocks = frame.as_tile_blocks_mut();
+    let mut fc = CDFContext::new(100);
+    let mut cw = ContextWriter::new(&mut fc, BlockContext::new(&mut blocks));
+    let mut w = WriterCounter::new();
+    let checkpoint = cw.checkpoint(&bo, ChromaSampling::Cs420);
+    let wiener = cw.fc.lrf_wiener_cdf;
+    let sgrproj = cw.fc.lrf_sgrproj_cdf;
+    let switchable = cw.fc.lrf_switchable_cdf;
+    for s in 0..6 {
+      symbol_with_update!(cw, w, s & 1, &cw.fc.lrf_wiener_cdf);
+      symbol_with_update!(cw, w, (s + 1) & 1, &cw.fc.lrf_sgrproj_cdf);
+      symbol_with_update!(cw, w, s % 3, &cw.fc.lrf_switchable_cdf);
+    }
+    for s in 0..8 {
+      symbol_with_update!(cw, w, s, &cw.fc.cfl_sign_cdf);
+      symbol_with_update!(cw, w, s, &cw.fc.compound_mode_cdf[0]);
+    }
+    std::assert_ne!(cw.fc.lrf_switchable_cdf, switchable);
+    cw.rollback(&checkpoint);
+    std::assert_eq!(cw.fc.lrf_wiener_cdf, wiener);
+    std::assert_eq!(cw.fc.lrf_sgrproj_cdf, sgrproj);
+    std::assert_eq!(cw.fc.lrf_switchable_cdf, switchable);
   }
 }

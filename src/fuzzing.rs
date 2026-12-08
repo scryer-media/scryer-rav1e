@@ -233,6 +233,7 @@ impl Arbitrary<'_> for ArbitraryEncoder {
       cdef_search: false,
       temporal_filter: false,
       tx_search: false,
+      restoration_search: None,
       switchable_filters: false,
       quant_matrices: false,
       coeff_opt: false,

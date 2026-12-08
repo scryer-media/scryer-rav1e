@@ -37,6 +37,8 @@ mod motion_mode;
 #[cfg(test)]
 mod partition;
 #[cfg(test)]
+mod restoration;
+#[cfg(test)]
 mod temporal;
 #[cfg(test)]
 mod temporal_filter;
