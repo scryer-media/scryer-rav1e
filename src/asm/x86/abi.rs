@@ -38,9 +38,14 @@ fn xinuse_supported() -> bool {
     && unsafe { core::arch::x86_64::__cpuid_count(0xd, 1) }.eax & (1 << 2) != 0
 }
 
-/// The caller supplies up to ten argument words matching the kernel's C
+/// The caller supplies up to eleven argument words matching the kernel's C
 /// signature and keeps all argument buffers live across the call.
-pub(crate) unsafe fn check(kernel: *const (), args: [usize; 10], label: &str) {
+pub(crate) unsafe fn check<const N: usize>(
+  kernel: *const (), args: [usize; N], label: &str,
+) {
+  const { assert!(N <= 11) };
+  let mut words = [0usize; 11];
+  words[..N].copy_from_slice(&args);
   // dav1d: call_new invokes each selected kernel through a register-preservation check.
   let mut expected: [u64; SLOTS] = std::array::from_fn(|i| {
     0x91a5_7e3b_c146_d208u64.rotate_left(i as u32 * 3 + 1)
@@ -56,7 +61,7 @@ pub(crate) unsafe fn check(kernel: *const (), args: [usize; 10], label: &str) {
   unsafe {
     rav1e_test_kernel_abi(
       kernel,
-      args.as_ptr(),
+      words.as_ptr(),
       expected.as_ptr(),
       observed.as_mut_ptr(),
       xinuse,
@@ -162,7 +167,7 @@ mod sysv {
     ".p2align 4",
     ".globl {canary}",
     "{canary}:",
-    "    mov qword ptr [rsp + 40], 0",
+    "    mov qword ptr [rsp + 48], 0",
     "    ret",
     dirty = sym rav1e_test_dirty_ymm,
     canary = sym rav1e_test_overwrite_canary,

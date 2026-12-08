@@ -2,11 +2,11 @@
 
 // dav1d: checked_call preserves and probes the System V rbx, rbp and
 // r12..r15, and checks that the kernel returns with a clean upper vector state.
-// Arguments: rdi = kernel, rsi = ten argument words, rdx = expected values,
-// rcx = observed values, r8 = nonzero when XGETBV reports XINUSE.
+// Arguments: rdi = kernel, rsi = eleven argument words, rdx = expected
+// values, rcx = observed values, r8 = nonzero when XGETBV reports XINUSE.
 // Values: rbx, rbp, r12, r13, r14, r15, four stack canaries, then XINUSE.
-// Frame: [0, 32) stack arguments 6..9, [32, 64) canaries above them,
-// [64, 72) observed pointer, [80, 88) XINUSE flag. The call is made with
+// Frame: [0, 40) stack arguments 6..10, [40, 72) canaries above them,
+// [72, 80) observed pointer, [80, 88) XINUSE flag. The call is made with
 // rsp 16-byte aligned.
 
 .text
@@ -20,7 +20,7 @@
     push r14
     push r15
     sub rsp, 88
-    mov qword ptr [rsp + 64], rcx
+    mov qword ptr [rsp + 72], rcx
     mov qword ptr [rsp + 80], r8
     mov rax, rdi
     mov r10, rsi
@@ -32,14 +32,16 @@
     mov qword ptr [rsp + 16], r11
     mov r11, qword ptr [r10 + 72]
     mov qword ptr [rsp + 24], r11
-    mov r11, qword ptr [rdx + 48]
+    mov r11, qword ptr [r10 + 80]
     mov qword ptr [rsp + 32], r11
-    mov r11, qword ptr [rdx + 56]
+    mov r11, qword ptr [rdx + 48]
     mov qword ptr [rsp + 40], r11
-    mov r11, qword ptr [rdx + 64]
+    mov r11, qword ptr [rdx + 56]
     mov qword ptr [rsp + 48], r11
-    mov r11, qword ptr [rdx + 72]
+    mov r11, qword ptr [rdx + 64]
     mov qword ptr [rsp + 56], r11
+    mov r11, qword ptr [rdx + 72]
+    mov qword ptr [rsp + 64], r11
     mov rbx, qword ptr [rdx]
     mov rbp, qword ptr [rdx + 8]
     mov r12, qword ptr [rdx + 16]
@@ -63,7 +65,7 @@
     mov ecx, 1
     xgetbv
 3:
-    mov r10, qword ptr [rsp + 64]
+    mov r10, qword ptr [rsp + 72]
     mov qword ptr [r10 + 80], rax
     mov qword ptr [r10], rbx
     mov qword ptr [r10 + 8], rbp
@@ -71,13 +73,13 @@
     mov qword ptr [r10 + 24], r13
     mov qword ptr [r10 + 32], r14
     mov qword ptr [r10 + 40], r15
-    mov r11, qword ptr [rsp + 32]
-    mov qword ptr [r10 + 48], r11
     mov r11, qword ptr [rsp + 40]
-    mov qword ptr [r10 + 56], r11
+    mov qword ptr [r10 + 48], r11
     mov r11, qword ptr [rsp + 48]
-    mov qword ptr [r10 + 64], r11
+    mov qword ptr [r10 + 56], r11
     mov r11, qword ptr [rsp + 56]
+    mov qword ptr [r10 + 64], r11
+    mov r11, qword ptr [rsp + 64]
     mov qword ptr [r10 + 72], r11
     add rsp, 88
     pop r15

@@ -2,11 +2,11 @@
 
 // dav1d: checked_call preserves and probes the Win64 xmm6..xmm15 and
 // rbx, rbp, rdi, rsi, r12..r15.
-// Arguments: rcx = kernel, rdx = ten argument words, r8 = expected values,
+// Arguments: rcx = kernel, rdx = eleven argument words, r8 = expected values,
 // r9 = observed values. Both value arrays hold xmm6..xmm15 (two words
 // each) followed by rbx, rbp, rdi, rsi, r12, r13, r14, r15.
-// Frame: [0, 32) shadow space, [32, 80) stack arguments 4..9,
-// [80, 240) caller xmm6..xmm15, [240, 248) observed pointer.
+// Frame: [0, 32) shadow space, [32, 88) stack arguments 4..10, [88, 96)
+// padding, [96, 256) caller xmm6..xmm15, [256, 264) observed pointer.
 
 .text
 .p2align 4
@@ -20,18 +20,18 @@
     push r13
     push r14
     push r15
-    sub rsp, 248
-    movdqu xmmword ptr [rsp + 80], xmm6
-    movdqu xmmword ptr [rsp + 96], xmm7
-    movdqu xmmword ptr [rsp + 112], xmm8
-    movdqu xmmword ptr [rsp + 128], xmm9
-    movdqu xmmword ptr [rsp + 144], xmm10
-    movdqu xmmword ptr [rsp + 160], xmm11
-    movdqu xmmword ptr [rsp + 176], xmm12
-    movdqu xmmword ptr [rsp + 192], xmm13
-    movdqu xmmword ptr [rsp + 208], xmm14
-    movdqu xmmword ptr [rsp + 224], xmm15
-    mov qword ptr [rsp + 240], r9
+    sub rsp, 264
+    movdqu xmmword ptr [rsp + 96], xmm6
+    movdqu xmmword ptr [rsp + 112], xmm7
+    movdqu xmmword ptr [rsp + 128], xmm8
+    movdqu xmmword ptr [rsp + 144], xmm9
+    movdqu xmmword ptr [rsp + 160], xmm10
+    movdqu xmmword ptr [rsp + 176], xmm11
+    movdqu xmmword ptr [rsp + 192], xmm12
+    movdqu xmmword ptr [rsp + 208], xmm13
+    movdqu xmmword ptr [rsp + 224], xmm14
+    movdqu xmmword ptr [rsp + 240], xmm15
+    mov qword ptr [rsp + 256], r9
     mov rax, rcx
     mov r10, rdx
     mov r11, qword ptr [r10 + 32]
@@ -46,6 +46,8 @@
     mov qword ptr [rsp + 64], r11
     mov r11, qword ptr [r10 + 72]
     mov qword ptr [rsp + 72], r11
+    mov r11, qword ptr [r10 + 80]
+    mov qword ptr [rsp + 80], r11
     movdqu xmm6, xmmword ptr [r8]
     movdqu xmm7, xmmword ptr [r8 + 16]
     movdqu xmm8, xmmword ptr [r8 + 32]
@@ -69,7 +71,7 @@
     mov r9, qword ptr [r10 + 24]
     mov r8, qword ptr [r10 + 16]
     call rax
-    mov rax, qword ptr [rsp + 240]
+    mov rax, qword ptr [rsp + 256]
     movdqu xmmword ptr [rax], xmm6
     movdqu xmmword ptr [rax + 16], xmm7
     movdqu xmmword ptr [rax + 32], xmm8
@@ -88,17 +90,17 @@
     mov qword ptr [rax + 200], r13
     mov qword ptr [rax + 208], r14
     mov qword ptr [rax + 216], r15
-    movdqu xmm6, xmmword ptr [rsp + 80]
-    movdqu xmm7, xmmword ptr [rsp + 96]
-    movdqu xmm8, xmmword ptr [rsp + 112]
-    movdqu xmm9, xmmword ptr [rsp + 128]
-    movdqu xmm10, xmmword ptr [rsp + 144]
-    movdqu xmm11, xmmword ptr [rsp + 160]
-    movdqu xmm12, xmmword ptr [rsp + 176]
-    movdqu xmm13, xmmword ptr [rsp + 192]
-    movdqu xmm14, xmmword ptr [rsp + 208]
-    movdqu xmm15, xmmword ptr [rsp + 224]
-    add rsp, 248
+    movdqu xmm6, xmmword ptr [rsp + 96]
+    movdqu xmm7, xmmword ptr [rsp + 112]
+    movdqu xmm8, xmmword ptr [rsp + 128]
+    movdqu xmm9, xmmword ptr [rsp + 144]
+    movdqu xmm10, xmmword ptr [rsp + 160]
+    movdqu xmm11, xmmword ptr [rsp + 176]
+    movdqu xmm12, xmmword ptr [rsp + 192]
+    movdqu xmm13, xmmword ptr [rsp + 208]
+    movdqu xmm14, xmmword ptr [rsp + 224]
+    movdqu xmm15, xmmword ptr [rsp + 240]
+    add rsp, 264
     pop r15
     pop r14
     pop r13
