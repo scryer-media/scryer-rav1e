@@ -936,6 +936,7 @@ impl<T: Pixel> FrameInvariants<T> {
       base_q_idx: config.quantizer as u8,
       qm_levels: quant_matrix_levels(
         config.quantizer as u8,
+        [0; 3],
         config.quant_matrices,
       ),
       dc_delta_q: [0; 3],
@@ -1263,13 +1264,16 @@ impl<T: Pixel> FrameInvariants<T> {
 
   pub fn set_quantizers(&mut self, qps: &QuantizerParameters) {
     self.base_q_idx = qps.ac_qi[0];
-    self.qm_levels =
-      quant_matrix_levels(self.base_q_idx, self.config.quant_matrices);
     let base_q_idx = self.base_q_idx as i32;
     for pi in 0..3 {
       self.dc_delta_q[pi] = (qps.dc_qi[pi] as i32 - base_q_idx) as i8;
       self.ac_delta_q[pi] = (qps.ac_qi[pi] as i32 - base_q_idx) as i8;
     }
+    self.qm_levels = quant_matrix_levels(
+      self.base_q_idx,
+      self.ac_delta_q,
+      self.config.quant_matrices,
+    );
     self.lambda =
       qps.lambda * ((1 << (2 * (self.sequence.bit_depth - 8))) as f64);
     self.me_lambda = self.lambda.sqrt();

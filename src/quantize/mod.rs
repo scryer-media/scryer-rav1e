@@ -298,7 +298,7 @@ mod test {
       let tx_size = TX_16X16;
       let tx_type = TxType::DCT_DCT;
       let matrix =
-        quant_matrix(quant_matrix_levels(qindex, true)[0], false, tx_size);
+        quant_matrix(quant_matrix_levels(qindex, [0; 3], true)[0], false, tx_size);
       let mut qc = QuantizationContext::default();
       qc.update(qindex, tx_size, true, depth, 0, 0);
       let limit = 1 << (depth + 7);
@@ -475,6 +475,97 @@ mod test {
           }
         }
       }
+    }
+  }
+
+  #[test]
+  fn quantize_matrix_matches_c_oracle() {
+    fn fnv(values: &[i32]) -> u64 {
+      let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+      for byte in values.iter().flat_map(|v| v.to_le_bytes()) {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+      }
+      hash
+    }
+
+    // Inputs are a fixed LCG stream. Expected values come from a C program
+    // built on libaom's matrix, quantizer and scan tables and its decoder
+    // dequantization (get_dqv, 24-bit mask, shift, clamp); its forward
+    // rounding is this encoder's biased rule on the weighted step.
+    // (tx, level, chroma, qindex, depth, dc_delta, ac_delta, intra, seed,
+    //  eob, quantized hash, reconstructed hash, q[0], r[0], r[1])
+    let cases = [
+      (TX_4X4, 6, false, 40, 8, 0, 0, true, 1, 15, 0x9e5d_7b1e_a9bd_379f_u64,
+       0x33ed_1ede_31e6_b101_u64, -42, -1722, -768),
+      (TX_8X8, 7, false, 100, 8, 0, 0, false, 2, 57, 0xbbdc_41bc_d6ae_c045,
+       0xa28a_bbc4_e978_97f8, -32, -2880, 2800),
+      (TX_8X16, 11, true, 100, 10, -4, 3, true, 3, 125, 0x9769_f9d1_07ed_c721,
+       0xb058_830a_fad8_098d, 41, 14063, -7667),
+      (TX_32X32, 8, false, 128, 8, 0, 0, false, 4, 997, 0x3e73_18e9_3f09_39b2,
+       0x7302_743f_7675_640f, 41, 2870, 1624),
+      (TX_16X64, 13, true, 180, 10, 2, -5, true, 5, 502,
+       0x63b8_79f6_7eda_6db2, 0x9122_46fc_3dc9_2411, 0, 0, 12424),
+      (TX_64X64, 10, false, 220, 12, 0, 0, false, 6, 935,
+       0x9901_ea0d_4943_7c02, 0xb5cf_f799_0505_72b1, 24, 50112, 32532),
+    ];
+    for (
+      tx_size,
+      level,
+      chroma,
+      qindex,
+      depth,
+      dc_delta,
+      ac_delta,
+      intra,
+      seed,
+      eob_expected,
+      qhash,
+      rhash,
+      q0,
+      r0,
+      r1,
+    ) in cases
+    {
+      let len = tx_size.width().min(32) * tx_size.height().min(32);
+      let mut state: u64 = seed;
+      let mut coeffs = vec![0i32; tx_size.area()];
+      for (i, c) in coeffs.iter_mut().take(len).enumerate() {
+        state = state
+          .wrapping_mul(6_364_136_223_846_793_005)
+          .wrapping_add(1_442_695_040_888_963_407);
+        let amp = (4095 >> (6 * i / len)) << (depth - 8);
+        *c = ((state >> 33) as u32 % (2 * amp + 1) as u32) as i32 - amp;
+      }
+      let matrix = quant_matrix(level, chroma, tx_size).unwrap();
+      let mut qc = QuantizationContext::default();
+      qc.update(qindex, tx_size, intra, depth, dc_delta, ac_delta);
+      let mut quantized = vec![0i32; len];
+      let eob = qc.quantize_with_matrix(
+        &coeffs,
+        &mut quantized,
+        tx_size,
+        TxType::DCT_DCT,
+        Some(matrix),
+      );
+      let mut recon = vec![MaybeUninit::new(0i32); len];
+      rust::dequantize_with_matrix(
+        qindex,
+        &quantized,
+        eob,
+        &mut recon,
+        tx_size,
+        depth,
+        dc_delta,
+        ac_delta,
+        CpuFeatureLevel::RUST,
+        Some(matrix),
+      );
+      // SAFETY: The buffer was initialized before reconstruction.
+      let recon = unsafe { slice_assume_init_mut(&mut recon) };
+      assert_eq!(eob, eob_expected, "{tx_size:?}");
+      assert_eq!((quantized[0], recon[0], recon[1]), (q0, r0, r1), "{tx_size:?}");
+      assert_eq!(fnv(&quantized), qhash, "{tx_size:?}");
+      assert_eq!(fnv(recon), rhash, "{tx_size:?}");
     }
   }
 }

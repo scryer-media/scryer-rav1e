@@ -522,10 +522,10 @@ fn quant_matrix_switch(decoder: &str) {
         );
       }
     } else {
-      // The keyframe boost can lower the requested Q. Check that the actual
-      // frame index is still in the range where all three planes are flat.
+      // Luma levels stop at 10, so matrices stay signalled and in use at the
+      // top of the quantizer range.
       assert!(enabled[0].qp >= 231);
-      assert_eq!(enabled[0].data, disabled[0].data);
+      assert_ne!(enabled[0].data, disabled[0].data);
     }
     verify_quant_packets(decoder, &enabled, w, h, sampling, 8);
   }
