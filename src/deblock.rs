@@ -1241,7 +1241,7 @@ fn filter_h_edge<T: Pixel>(
 fn sse_h_edge<T: Pixel>(
   blocks: &TileBlocks, bo: TileBlockOffset, rec_plane: &PlaneRegion<T>,
   src_plane: &PlaneRegion<T>, tally: &mut [i64; MAX_LOOP_FILTER + 2],
-  pli: usize, bd: usize, xdec: usize, ydec: usize,
+  pli: usize, bd: usize, xdec: usize, ydec: usize, ext_partitions: bool,
 ) {
   let block = &blocks[bo];
   let txsize = if pli == 0 {
@@ -1253,21 +1253,14 @@ fn sse_h_edge<T: Pixel>(
   if tx_edge {
     let prev_block = deblock_up(blocks, bo, rec_plane);
     let block_edge = bo.0.y & (block.n4_h as usize - 1) == 0;
-    // Four-strip leaves can be only four pixels tall. Score their
-    // horizontal edge with the same tap length that filter_h_edge applies.
-    let strips = |b: &Block| {
-      matches!(
-        b.partition,
-        crate::partition::PartitionType::PARTITION_HORZ_4
-          | crate::partition::PartitionType::PARTITION_VERT_4
-      )
-    };
+    // The legacy estimator uses the vertical tap length on horizontal edges.
+    // With extended partitions, match the direction used by filter_h_edge.
     let filter_size = deblock_size(
       block,
       prev_block,
       rec_plane,
       pli,
-      !(strips(block) || strips(prev_block)),
+      !ext_partitions,
       block_edge,
     );
     if filter_size > 0 {
@@ -1477,7 +1470,7 @@ fn sse_plane<T: Pixel>(
   rec: &PlaneRegion<T>, src: &PlaneRegion<T>,
   v_sse: &mut [i64; MAX_LOOP_FILTER + 2],
   h_sse: &mut [i64; MAX_LOOP_FILTER + 2], pli: usize, blocks: &TileBlocks,
-  crop_w: usize, crop_h: usize, bd: usize,
+  crop_w: usize, crop_h: usize, bd: usize, ext_partitions: bool,
 ) {
   let xdec = rec.plane_cfg.xdec;
   let ydec = rec.plane_cfg.ydec;
@@ -1526,6 +1519,7 @@ fn sse_plane<T: Pixel>(
       bd,
       xdec,
       ydec,
+      ext_partitions,
     );
     for x in (1 << xdec..cols).step_by(1 << xdec) {
       sse_v_edge(
@@ -1549,6 +1543,7 @@ fn sse_plane<T: Pixel>(
         bd,
         xdec,
         ydec,
+        ext_partitions,
       );
     }
   }
@@ -1567,7 +1562,7 @@ pub fn deblock_filter_frame<T: Pixel>(
 
 fn sse_optimize<T: Pixel>(
   rec: &Tile<T>, input: &Tile<T>, blocks: &TileBlocks, crop_w: usize,
-  crop_h: usize, bd: usize, monochrome: bool,
+  crop_h: usize, bd: usize, monochrome: bool, ext_partitions: bool,
 ) -> [u8; 4] {
   // i64 allows us to accumulate a total of ~ 35 bits worth of pixels
   assert!(
@@ -1592,6 +1587,7 @@ fn sse_optimize<T: Pixel>(
       crop_w,
       crop_h,
       bd,
+      ext_partitions,
     );
 
     for i in 1..=MAX_LOOP_FILTER {
@@ -1678,6 +1674,7 @@ pub fn deblock_filter_optimize<T: Pixel, U: Pixel>(
       crop_h,
       fi.sequence.bit_depth,
       fi.sequence.chroma_sampling == Cs400,
+      fi.config.ext_partitions,
     )
   }
 }

@@ -639,7 +639,9 @@ impl PartitionType {
       PARTITION_NONE => has_cols && has_rows,
       PARTITION_HORZ => has_cols,
       PARTITION_VERT => has_rows,
-      _ => has_rows && has_cols && (BLOCK_16X16..=BLOCK_64X64).contains(&size),
+      // libaom: partition_gather_horz_alike retains A/B symbols at 128x128.
+      // subsize rejects the four-strip shapes at that size.
+      _ => has_rows && has_cols && size >= BLOCK_16X16,
     };
     allowed
       && size.subsize(self).is_ok()
@@ -1151,7 +1153,9 @@ mod tests {
         let ordinary = if sampling == Cs422 { 0b1011 } else { 0b1111 };
         let interior = match n {
           4 => 1,
-          8 | 128 => ordinary,
+          8 => ordinary,
+          128 if sampling == Cs422 => 0b0011_1011,
+          128 => 0xff,
           _ if sampling == Cs422 => 315,
           _ => 1023,
         };

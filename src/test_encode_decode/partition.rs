@@ -60,14 +60,14 @@ struct Measurement {
 }
 
 fn measure<T: Pixel>(
-  enc: EncoderConfig, frames: usize, decoder: Option<&str>,
+  enc: EncoderConfig, frames: usize, decoder: &str,
 ) -> Measurement {
   let (w, h, depth, cs) =
     (enc.width, enc.height, enc.bit_depth, enc.chroma_sampling);
   let force = enc.forced_partition;
   let still = enc.still_picture;
   let reorder = !enc.low_latency;
-  let mut dec = decoder.map(|name| get_decoder::<T>(name, w, h));
+  let mut dec = get_decoder::<T>(decoder, w, h);
   let mut ctx = Config::new()
     .with_encoder_config(enc)
     .with_threads(1)
@@ -93,7 +93,8 @@ fn measure<T: Pixel>(
   let start = Instant::now();
   ctx.flush();
   let mut counts = [0; 10];
-  let (mut bytes, mut samples, mut sse) = (32, 0usize, 0u64);
+  let mut bytes = 32;
+  let mut score = LumaScore { sources: sources.into(), samples: 0, sse: 0 };
   let (mut shown, mut hidden, mut inter) = (0, 0, 0);
   let mut fifo = VecDeque::new();
   loop {
@@ -111,10 +112,12 @@ fn measure<T: Pixel>(
     inter += usize::from(pkt.frame_type == FrameType::INTER);
     bytes += 12 + pkt.data.len(); // IVF packet header and payload.
     if let Some((size, shape)) = force {
-      // The interior is a two-by-two grid of target blocks. This verifies
-      // that the forced nodes survive partition trials on key and inter frames.
+      // A forced symbol needs both half-block origins within the frame.
+      let half = size.width() / 2;
+      let expected =
+        ((w + half - 1) / size.width()) * ((h + half - 1) / size.height());
       assert_eq!(
-        pkt.enc_stats.partition_counts[shape as usize], 4,
+        pkt.enc_stats.partition_counts[shape as usize], expected,
         "frame {} {w}x{h} {depth}-bit {cs:?} {size:?} {shape:?}",
         pkt.input_frameno
       );
@@ -130,48 +133,46 @@ fn measure<T: Pixel>(
       );
     }
     let rec = pkt.rec.unwrap();
-    for (src, dst) in
-      sources[pkt.input_frameno as usize].planes.iter().zip(&rec.planes)
-    {
-      let pw = w.div_ceil(1 << src.cfg.xdec);
-      let ph = h.div_ceil(1 << src.cfg.ydec);
-      samples += pw * ph;
-      for (a, b) in src
-        .data_origin()
-        .chunks(src.cfg.stride)
-        .zip(dst.data_origin().chunks(dst.cfg.stride))
-        .take(ph)
-      {
-        for (&v, &r) in a[..pw].iter().zip(&b[..pw]) {
-          let d = i32::cast_from(v) - i32::cast_from(r);
-          sse += (d * d) as u64;
-        }
-      }
-    }
-    if let Some(dec) = &mut dec {
-      fifo.push_back((*rec).clone());
-      assert!(matches!(
-        dec.decode_packet(&pkt.data, &mut fifo, w, h, cs, depth, true),
-        DecodeResult::Done
-      ));
-    }
+    fifo.push_back((*rec).clone());
+    assert!(matches!(
+      dec.decode_with_score(
+        &pkt.data,
+        &mut fifo,
+        w,
+        h,
+        cs,
+        depth,
+        true,
+        Some(&mut score)
+      ),
+      DecodeResult::Done
+    ));
   }
   let elapsed = start.elapsed();
   assert_eq!((shown, inter), (frames, frames - 1));
   if reorder {
     assert!(hidden > 0, "no hidden coded frames");
   }
-  if let Some(dec) = &mut dec {
-    if !fifo.is_empty() {
-      assert!(matches!(
-        dec.decode_packet(&[], &mut fifo, w, h, cs, depth, true),
-        DecodeResult::Done
-      ));
-    }
-    assert!(fifo.is_empty(), "decoder omitted {} frames", fifo.len());
+  if !fifo.is_empty() {
+    assert!(matches!(
+      dec.decode_with_score(
+        &[],
+        &mut fifo,
+        w,
+        h,
+        cs,
+        depth,
+        true,
+        Some(&mut score)
+      ),
+      DecodeResult::Done
+    ));
   }
+  assert!(fifo.is_empty(), "decoder omitted {} frames", fifo.len());
+  assert_eq!(score.samples, frames * w * h);
   let peak = ((1 << depth) - 1) as f64;
-  let psnr = 10.0 * (peak * peak * samples as f64 / sse as f64).log10();
+  let psnr =
+    10.0 * (peak * peak * score.samples as f64 / score.sse as f64).log10();
   Measurement { bytes, psnr, counts, elapsed }
 }
 
@@ -209,7 +210,7 @@ fn forced<T: Pixel>(decoder: &str, depth: usize, cs: ChromaSampling) {
       enc.bit_depth = depth;
       enc.low_latency = true;
       enc.forced_partition = Some((size, shape));
-      measure::<T>(enc, 2, Some(decoder));
+      measure::<T>(enc, 2, decoder);
     }
   }
 }
@@ -243,7 +244,29 @@ fn partition_still_picture_strip_palette_flag(decoder: &str) {
     enc.still_picture = true;
     enc.low_latency = true;
     enc.forced_partition = Some((BlockSize::BLOCK_16X16, shape));
-    measure::<u8>(enc, 1, Some(decoder));
+    measure::<u8>(enc, 1, decoder);
+  }
+}
+
+#[cfg_attr(feature = "decode_test", interpolate_test(aom, "aom"))]
+#[cfg_attr(feature = "decode_test_dav1d", interpolate_test(dav1d, "dav1d"))]
+fn forced_partitions_tiles_and_partial_strips(decoder: &str) {
+  use PartitionType::*;
+  for (w, h, shape) in [
+    (128, 128, PARTITION_HORZ_A),
+    (128, 104, PARTITION_HORZ_4),
+    (104, 128, PARTITION_VERT_4),
+  ] {
+    // Each tile owns one superblock. At the short edge, strip 3 begins at
+    // pixel 112, beyond the visible 104 pixels; strip 2 is partially visible.
+    let mut enc = config(6, w, h, 108);
+    enc.tile_cols = 2;
+    enc.tile_rows = 2;
+    enc.low_latency = true;
+    enc.forced_partition = Some((BlockSize::BLOCK_64X64, shape));
+    measure::<u8>(enc.clone(), 2, decoder);
+    enc.bit_depth = 10;
+    measure::<u16>(enc, 2, decoder);
   }
 }
 
@@ -254,7 +277,7 @@ fn normal_search(decoder: &str, speed: u8) {
       let mut enc = config(speed, side, side, q);
       enc.tile_cols = tiles;
       enc.tile_rows = tiles;
-      measure::<u8>(enc, 5, Some(decoder));
+      measure::<u8>(enc, 5, decoder);
     }
   }
 }
@@ -277,16 +300,17 @@ fn search_partitions_speed_6(decoder: &str) {
   normal_search(decoder, 6);
 }
 
-#[test]
-fn partition_search_size_quality_and_histogram() {
+#[cfg_attr(feature = "decode_test", interpolate_test(aom, "aom"))]
+#[cfg_attr(feature = "decode_test_dav1d", interpolate_test(dav1d, "dav1d"))]
+fn partition_search_size_quality_and_histogram(decoder: &str) {
   const FRAMES: usize = 48;
   let mut enc = config(2, 256, 192, 108);
   enc.low_latency = true;
   enc.tune = Tune::Psnr;
   enc.ext_partitions = false;
-  let off = measure::<u8>(enc.clone(), FRAMES, None);
+  let off = measure::<u8>(enc.clone(), FRAMES, decoder);
   enc.ext_partitions = true;
-  let on = measure::<u8>(enc, FRAMES, None);
+  let on = measure::<u8>(enc, FRAMES, decoder);
   eprintln!("speed 2 Q108, 256x192, {FRAMES} frames. Off {} bytes, {:.5} dB, {:?}. On {} bytes, {:.5} dB, {:?}. Partitions {:?}.",
     off.bytes, off.psnr, off.elapsed, on.bytes, on.psnr, on.elapsed, on.counts);
   for shape in EXTENDED {
