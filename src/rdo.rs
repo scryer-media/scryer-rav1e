@@ -1961,7 +1961,7 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
         evaluate_modes(ts, cw, mode, i, mvs, ranked[0], motion_mode);
       add_winner(rd, (mode, i, mvs, Some(ranked.clone())));
       if let Some(won) = won {
-        refine = Some((mode, i, won, ranked));
+        refine = Some((mode, i, won, ranked, (mvs, rd)));
       }
     } else {
       let (_, rd) = evaluate_modes(
@@ -1978,26 +1978,65 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
   }
   drop(add_winner);
   // libaom: evaluate_motion_mode_for_winner_candidates
-  for (_, mode, i, mvs, ranked) in winners {
+  for (rd, mode, i, mvs, ranked) in winners {
     let filters = ranked.as_ref().map_or([fi.default_filter; 2], |r| r[0]);
     let (won, _) =
       evaluate_modes(ts, cw, mode, i, mvs, filters, MotionMode::OBMC_CAUSAL);
     if let (Some(won), Some(ranked)) = (won, ranked) {
-      refine = Some((mode, i, won, ranked));
+      refine = Some((mode, i, won, ranked, (mvs, rd)));
     }
   }
   drop(evaluate_modes);
   // libaom: warped motion has no interpolation filter to refine.
-  if let Some((mode, i, (motion_mode, mvs), ranked)) =
+  if let Some((mode, i, (motion_mode, mvs), ranked, (cand_mvs, cand_rd))) =
     refine.filter(|r| r.2 .0 != MotionMode::WARPED_CAUSAL)
   {
-    for &pair in &ranked[1..] {
-      evaluate(ts, cw, mode, i, mvs, pair, motion_mode);
+    if motion_mode == MotionMode::OBMC_CAUSAL {
+      // libaom: motion_mode_rd predicts OBMC with the filters that
+      // interp_filter_search chose for the translation candidate.
+      let filters = translation_filters(&ranked, cand_rd, |pair| {
+        evaluate(
+          ts,
+          cw,
+          mode,
+          i,
+          cand_mvs,
+          pair,
+          MotionMode::SIMPLE_TRANSLATION,
+        )
+        .1
+      });
+      if filters != ranked[0] {
+        evaluate(ts, cw, mode, i, mvs, filters, motion_mode);
+      }
+    } else {
+      for &pair in &ranked[1..] {
+        evaluate(ts, cw, mode, i, mvs, pair, motion_mode);
+      }
     }
   }
 
   search_skip_mode(fi, ts, cw, bsize, tile_bo, cw_checkpoint, &mut best);
   best
+}
+
+/// The filters of a translation candidate, from its filter pairs ranked best
+/// first and the RD of the first: each later pair is tried by full RD and the
+/// lowest RD keeps its pair, the first on a tie.
+///
+/// libaom: interp_filter_search (the filters motion_mode_rd keeps for OBMC)
+fn translation_filters(
+  ranked: &[[FilterMode; 2]], first_rd: f64,
+  mut rd_of: impl FnMut([FilterMode; 2]) -> f64,
+) -> [FilterMode; 2] {
+  let mut best = (ranked[0], first_rd);
+  for &pair in &ranked[1..] {
+    let rd = rd_of(pair);
+    if rd < best.1 {
+      best = (pair, rd);
+    }
+  }
+  best.0
 }
 
 // SAH: svt_aom_set_me_hme_ref_prune_ctrls (prune_ref_if_me_sad_dev_bigger_than_th,
@@ -3649,4 +3688,31 @@ fn me_kept_refs_follows_the_pruning_thresholds() {
 
   // A zero best keeps only references that also have zero distortion.
   assert_eq!(kept(None, &[0, 0, 1]), [true, true, false]);
+}
+
+#[test]
+fn obmc_keeps_the_translation_filters() {
+  use FilterMode::{REGULAR, SHARP, SMOOTH};
+  let ranked = [[REGULAR; 2], [SMOOTH; 2], [SHARP; 2]];
+  let rd = |rds: [f64; 2]| {
+    move |pair: [FilterMode; 2]| match pair[0] {
+      SMOOTH => rds[0],
+      _ => rds[1],
+    }
+  };
+  // A later pair with a lower translation RD replaces the first.
+  assert_eq!(translation_filters(&ranked, 10.0, rd([9.0, 11.0])), [SMOOTH; 2]);
+  assert_eq!(translation_filters(&ranked, 10.0, rd([9.0, 8.0])), [SHARP; 2]);
+  // A tie keeps the earlier pair; nothing better keeps the first.
+  assert_eq!(
+    translation_filters(&ranked, 10.0, rd([10.0, 12.0])),
+    [REGULAR; 2]
+  );
+  // A single pair is never re-evaluated.
+  let mut calls = 0;
+  let one = translation_filters(&ranked[..1], 10.0, |_| {
+    calls += 1;
+    0.0
+  });
+  assert_eq!((one, calls), ([REGULAR; 2], 0));
 }
