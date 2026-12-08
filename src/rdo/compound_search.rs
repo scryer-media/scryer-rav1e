@@ -24,19 +24,21 @@ use crate::compound::{
 };
 use crate::context::{
   max_txsize_rect_lookup, BlockOffset, CandidateMV, ContextWriter,
-  TileBlockOffset, MI_SIZE_LOG2, REF_CAT_LEVEL,
+  TileBlockOffset, MI_SIZE, MI_SIZE_LOG2, REF_CAT_LEVEL,
 };
 use crate::ec::{symbol_cost_q9, Writer, WriterCounter};
 use crate::encoder::{
   encode_tx_block_sse, get_qidx, interintra_intra_pred, motion_compensate,
   FrameInvariants,
 };
+use crate::global_motion::global_warp;
 use crate::mc::{FilterMode, MotionVector};
 use crate::partition::{BlockSize, MvSubpelPrecision, RefType};
 use crate::predict::{InterIntraMode, IntraParam, MotionMode, PredictionMode};
 use crate::tiling::{Area, TileStateMut};
 use crate::transform::{TxSize, TxType};
 use crate::util::{CastFromPrimitive, Pixel};
+use crate::warp::warp_plane;
 
 /// RD cost of a rate in Q9 and a distortion, in the units of
 /// `compute_rd_cost`.
@@ -1072,6 +1074,54 @@ const II_MODES: [InterIntraMode; 4] = [
   InterIntraMode::II_SMOOTH_PRED,
 ];
 
+/// The luma inter prediction of a single-reference inter-intra candidate,
+/// written into the reconstruction and returned. A GLOBALMV block on a
+/// reference with a non-translational global model is warped, as
+/// `motion_compensate` predicts it.
+// libaom: av1_enc_build_inter_predictor (build_one_inter_predictor,
+// av1_init_warp_params)
+#[allow(clippy::too_many_arguments)]
+fn interintra_inter_pred<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>, bsize: BlockSize,
+  tile_bo: TileBlockOffset, mode: PredictionMode, refs: [RefType; 2],
+  mvs: [MotionVector; 2], filters: [FilterMode; 2],
+) -> Vec<i32> {
+  let (w, h) = (bsize.width(), bsize.height());
+  let tile_rect = ts.tile_rect();
+  let frame_bo = ts.to_frame_block_offset(tile_bo).0;
+  let po = tile_bo.plane_offset(ts.rec.planes[0].plane_cfg);
+  let mut dst =
+    ts.rec.planes[0].subregion_mut(Area::BlockStartingAt { bo: tile_bo.0 });
+  if let Some(model) = global_warp(fi, mode, refs[0], bsize) {
+    warp_plane(
+      fi,
+      0,
+      refs[0],
+      &model,
+      (frame_bo.x * MI_SIZE, frame_bo.y * MI_SIZE),
+      &mut dst,
+      w,
+      h,
+    );
+  } else {
+    mode.predict_inter(
+      fi,
+      tile_rect,
+      0,
+      po,
+      &mut dst,
+      w,
+      h,
+      refs,
+      mvs,
+      filters,
+      &mut ts.inter_compound_buffers,
+      InterBlend::Average,
+    );
+  }
+  (0..h).flat_map(|r| dst[r][..w].iter().map(|&v| i32::cast_from(v))).collect()
+}
+
 /// Chooses the inter-intra blend of a single-reference candidate. `None`
 /// means inter-intra is not worth evaluating in full.
 // libaom: av1_handle_inter_intra_mode at speed 0 (reuse_inter_intra_mode 0,
@@ -1089,7 +1139,6 @@ pub(super) fn search_interintra<T: Pixel>(
   let (w, h) = (bsize.width(), bsize.height());
   let tile_rect = ts.tile_rect();
   let area = Area::BlockStartingAt { bo: tile_bo.0 };
-  let po = tile_bo.plane_offset(ts.rec.planes[0].plane_cfg);
   let zero = ScaledDistortion::zero();
   // libaom: handle_newmv
   let rate_mv = me.map_or(0, |me| me.bit_cost(mvs[0], 0));
@@ -1107,25 +1156,8 @@ pub(super) fn search_interintra<T: Pixel>(
   };
 
   // Single reference inter prediction
-  let predict_single = |ts: &mut TileStateMut<'_, T>, mvs| -> Vec<i32> {
-    let mut dst = ts.rec.planes[0].subregion_mut(area);
-    mode.predict_inter(
-      fi,
-      tile_rect,
-      0,
-      po,
-      &mut dst,
-      w,
-      h,
-      refs,
-      mvs,
-      filters,
-      &mut ts.inter_compound_buffers,
-      InterBlend::Average,
-    );
-    (0..h)
-      .flat_map(|r| dst[r][..w].iter().map(|&v| i32::cast_from(v)))
-      .collect()
+  let predict_single = |ts: &mut TileStateMut<'_, T>, mvs| {
+    interintra_inter_pred(fi, ts, bsize, tile_bo, mode, refs, mvs, filters)
   };
   let inter = predict_single(ts, mvs);
   let mut intra = [(); 4].map(|_| ArrayVec::<T, { 32 * 32 }>::new());
@@ -1408,5 +1440,128 @@ mod tests {
         "{bit_depth}"
       );
     }
+  }
+
+  // A GLOBALMV block on a reference with a rotation and zoom model: the
+  // inter-intra search predicts what motion_compensate reconstructs, the
+  // warped reference, not a translation by the global vector.
+  // libaom: av1_handle_inter_intra_mode predicts with
+  // av1_enc_build_inter_predictor, which warps by av1_init_warp_params.
+  #[test]
+  fn interintra_search_warps_global_motion() {
+    use crate::api::EncoderConfig;
+    use crate::color::ChromaSampling;
+    use crate::context::{BlockContext, CDFContext, FrameBlocks};
+    use crate::encoder::{FrameState, ReferenceFrame, Sequence};
+    use crate::frame::{Frame, FrameAlloc};
+    use crate::global_motion::{global_mvs, GlobalMotion};
+    use crate::me::FrameMEStats;
+    use crate::partition::{GlobalMVMode, INTER_REFS_PER_FRAME};
+    use std::sync::Arc;
+
+    const W: usize = 64;
+    const H: usize = 64;
+    let config = Arc::new(EncoderConfig {
+      width: W,
+      height: H,
+      bit_depth: 8,
+      ..Default::default()
+    });
+    let sequence = Arc::new(Sequence::new(&config));
+    let mut fi = FrameInvariants::<u8>::new(config, sequence);
+    let mut rf = Frame::<u8>::new(W, H, ChromaSampling::Cs420);
+    let stride = rf.planes[0].cfg.stride;
+    for y in 0..H {
+      for x in 0..W {
+        rf.planes[0].data_origin_mut()[y * stride + x] =
+          (((x * 7 + y * 13) ^ (x * y)) % 200 + 20) as u8;
+      }
+    }
+    fi.ref_frames = [0; INTER_REFS_PER_FRAME];
+    fi.rec_buffer.frames[0] = Some(Arc::new(ReferenceFrame {
+      order_hint: 0,
+      width: W as u32,
+      height: H as u32,
+      render_width: W as u32,
+      render_height: H as u32,
+      frame: Arc::new(rf.clone()),
+      input_hres: Arc::new(rf.planes[0].clone()),
+      input_qres: Arc::new(rf.planes[0].clone()),
+      cdfs: CDFContext::new(0),
+      frame_me_stats: FrameMEStats::new_arc_array(W / 4, H / 4),
+      saved_field: None,
+      temporal_counts: [0; 3],
+      output_frameno: 0,
+      segmentation: Default::default(),
+      global_motion: Default::default(),
+      intra_coded_area: None,
+      film_grain: None,
+      pyramid_level: 0,
+    }));
+    // A zoom by 1.03125 with a turn of about 0.9 degrees.
+    let gm = GlobalMotion {
+      wmtype: GlobalMVMode::ROTZOOM,
+      mat: [65536, -32768, 67584, -1024, 1024, 67584],
+    };
+    fi.global_motion[0] = gm;
+    fi.globalmv_transformation_type[0] = gm.wmtype;
+    fi.force_integer_mv = 0;
+
+    let bsize = BlockSize::BLOCK_16X16;
+    let (w, h) = (bsize.width(), bsize.height());
+    let tile_bo = TileBlockOffset(BlockOffset { x: 4, y: 4 });
+    let refs = [RefType::LAST_FRAME, RefType::NONE_FRAME];
+    let mvs = global_mvs(&fi, refs, bsize, tile_bo.0);
+    let filters = [FilterMode::REGULAR; 2];
+    let mut fs = FrameState::new(&fi);
+    let mut blocks = FrameBlocks::new(W / 4, H / 4);
+    let mut tile_blocks = blocks.as_tile_blocks_mut();
+    let mut fc = CDFContext::new(0);
+    let mut cw =
+      ContextWriter::new(&mut fc, BlockContext::new(&mut tile_blocks));
+    let (search, translated, final_pred) = fs.apply_tile_state_mut(|ts| {
+      let search = interintra_inter_pred(
+        &fi,
+        ts,
+        bsize,
+        tile_bo,
+        PredictionMode::GLOBALMV,
+        refs,
+        mvs,
+        filters,
+      );
+      let translated = interintra_inter_pred(
+        &fi,
+        ts,
+        bsize,
+        tile_bo,
+        PredictionMode::NEARESTMV,
+        refs,
+        mvs,
+        filters,
+      );
+      motion_compensate(
+        &fi,
+        ts,
+        &mut cw,
+        PredictionMode::GLOBALMV,
+        refs,
+        mvs,
+        filters,
+        MotionMode::SIMPLE_TRANSLATION,
+        bsize,
+        tile_bo,
+        true,
+        InterBlend::Average,
+      );
+      let dst = ts.rec.planes[0]
+        .subregion_mut(Area::BlockStartingAt { bo: tile_bo.0 });
+      let final_pred: Vec<i32> = (0..h)
+        .flat_map(|r| dst[r][..w].iter().map(|&v| i32::from(v)))
+        .collect();
+      (search, translated, final_pred)
+    });
+    assert_eq!(search, final_pred);
+    assert_ne!(translated, final_pred);
   }
 }
