@@ -17,10 +17,11 @@ use crate::api::{
 use crate::color::ChromaSampling::Cs400;
 use crate::dist::get_satd;
 use crate::encoder::*;
+use crate::firstpass::{FirstPassAnalyzer, FirstPassStats};
 use crate::frame::*;
 use crate::partition::*;
 use crate::rate::{
-  RCState, FRAME_NSUBTYPES, FRAME_SUBTYPE_I, FRAME_SUBTYPE_P,
+  RCState, RecodeLoop, FRAME_NSUBTYPES, FRAME_SUBTYPE_I, FRAME_SUBTYPE_P,
   FRAME_SUBTYPE_SEF,
 };
 use crate::stats::EncoderStats;
@@ -33,7 +34,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
+
+// A copy of a frame's encoder state that coding the original cannot change,
+//  so the frame can be coded again from where it started. The motion
+//  statistics are shared behind a lock, so they are copied too.
+fn snapshot_frame_state<T: Pixel>(fs: &FrameState<T>) -> FrameState<T> {
+  let mut snapshot = fs.clone();
+  let me_stats = fs.frame_me_stats.read().expect("poisoned lock").clone();
+  snapshot.frame_me_stats = Arc::new(RwLock::new(me_stats));
+  snapshot
+}
 
 /// The set of options that controls frame re-ordering and reference picture
 ///  selection.
@@ -298,6 +309,11 @@ pub(crate) struct ContextInner<T: Pixel> {
   t35_q: BTreeMap<u64, Box<[T35]>>,
   /// The group planner, when deep groups are used.
   pub(super) deep: Option<DeepState>,
+  /// Measures first-pass statistics of each source frame while pass 1 data
+  /// is written.
+  fp_analyzer: Option<FirstPassAnalyzer>,
+  /// Maps *`input_frameno`* to its first-pass statistics until it is coded.
+  fp_stats: BTreeMap<u64, FirstPassStats>,
 }
 
 impl<T: Pixel> ContextInner<T> {
@@ -373,6 +389,8 @@ impl<T: Pixel> ContextInner<T> {
       opaque_q: BTreeMap::new(),
       t35_q: BTreeMap::new(),
       deep: if inter_cfg.deep { Some(DeepState::new()) } else { None },
+      fp_analyzer: None,
+      fp_stats: BTreeMap::new(),
     }
   }
 
@@ -405,6 +423,17 @@ impl<T: Pixel> ContextInner<T> {
     let is_flushing = frame.is_none();
     if !is_flushing {
       self.frame_count += 1;
+    }
+    if let Some(ref frame) = frame {
+      if self.rc_state.writes_first_pass() {
+        let EncoderConfig { width, height, bit_depth, .. } = *self.config;
+        let fp = self
+          .fp_analyzer
+          .get_or_insert_with(|| FirstPassAnalyzer::new(width, height, bit_depth));
+        let mut stats = fp.analyze(frame);
+        stats.frame = input_frameno as f64;
+        self.fp_stats.insert(input_frameno, stats);
+      }
     }
     self.frame_q.insert(input_frameno, frame);
 
@@ -1553,6 +1582,11 @@ impl<T: Pixel> ContextInner<T> {
     }
 
     let fti = frame_data.fi.get_frame_subtype();
+    self.rc_state.pass2_begin_frame(
+      fti,
+      self.config.bit_depth,
+      self.config.chroma_sampling,
+    );
     let mut qps = self.rc_state.select_qi(
       self,
       cur_output_frameno,
@@ -1573,6 +1607,7 @@ impl<T: Pixel> ContextInner<T> {
         true,
         false,
       );
+      self.rc_state.pass2_trial(&qps, fti, (data.len() * 8) as i64);
       let adjusted = self.rc_state.select_qi(
         self,
         cur_output_frameno,
@@ -1587,8 +1622,32 @@ impl<T: Pixel> ContextInner<T> {
       }
     }
 
-    let data =
-      encode_frame(&frame_data.fi, &mut frame_data.fs, &self.inter_cfg);
+    // A second-pass frame coded against a target may be coded again at a new
+    //  quantizer, from the same state and references, until it lands within
+    //  its size bounds; only the last attempt is kept.
+    // SAH: recode_loop_decision_maker
+    // libaom: encode_with_recode_loop
+    let data = if qps.pass2_recode.is_some() {
+      let initial_fs = snapshot_frame_state(&frame_data.fs);
+      let mut recode = RecodeLoop::default();
+      let mut data =
+        encode_frame(&frame_data.fi, &mut frame_data.fs, &self.inter_cfg);
+      while let Some(next) = self.rc_state.pass2_recode(
+        &qps,
+        fti,
+        (data.len() * 8) as i64,
+        &mut recode,
+      ) {
+        qps = next;
+        frame_data.fi.set_quantizers(&qps);
+        frame_data.fs = snapshot_frame_state(&initial_fs);
+        data =
+          encode_frame(&frame_data.fi, &mut frame_data.fs, &self.inter_cfg);
+      }
+      data
+    } else {
+      encode_frame(&frame_data.fi, &mut frame_data.fs, &self.inter_cfg)
+    };
     #[cfg(feature = "dump_lookahead_data")]
     {
       let input_frameno = frame_data.fi.input_frameno;
@@ -1597,6 +1656,7 @@ impl<T: Pixel> ContextInner<T> {
     }
     let enc_stats = frame_data.fs.enc_stats.clone();
     self.maybe_prev_log_base_q = Some(qps.log_base_q);
+    self.rc_state.set_pass1_fp(self.fp_stats.remove(&frame_data.fi.input_frameno));
     // TODO: Add support for dropping frames.
     self.rc_state.update_state(
       (data.len() * 8) as i64,
@@ -1605,6 +1665,12 @@ impl<T: Pixel> ContextInner<T> {
       qps.log_target_q,
       false,
       false,
+    );
+    self.rc_state.pass2_postencode(
+      &qps,
+      fti,
+      frame_data.fi.show_frame,
+      (data.len() * 8) as i64,
     );
     self.packet_data.extend(data);
 

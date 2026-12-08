@@ -100,6 +100,7 @@ mod deblock;
 mod encoder;
 mod entropymode;
 mod levels;
+mod firstpass;
 mod lrf;
 mod mc;
 mod me;
