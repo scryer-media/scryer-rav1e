@@ -761,6 +761,8 @@ pub struct ContextWriter<'a> {
   pub bc: BlockContext<'a>,
   pub fc: &'a mut CDFContext,
   pub fc_log: CDFContextLog,
+  /// Coefficient rate tables, refreshed from `fc` once per superblock.
+  pub(crate) coeff_costs: Option<Box<CoeffCosts>>,
   #[cfg(feature = "desync_finder")]
   pub fc_map: Option<FieldMap>, // For debugging purposes
 }
@@ -774,6 +776,7 @@ impl<'a> ContextWriter<'a> {
       bc,
       fc,
       fc_log,
+      coeff_costs: None,
       #[cfg(feature = "desync_finder")]
       fc_map: Default::default(),
     };
