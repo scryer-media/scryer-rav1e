@@ -682,6 +682,10 @@ pub struct FrameInvariants<T: Pixel> {
   pub use_tx_domain_rate: bool,
   pub idx_in_group_output: u64,
   pub pyramid_level: u64,
+  /// The level of the default 4-frame pyramid that selects the frame's
+  ///  sub-type for quantizer selection and rate control; the pyramid level,
+  ///  except in deep groups (see `api::deep::rc_level`).
+  pub(crate) rc_level: u64,
   pub enable_early_exit: bool,
   pub tx_mode_select: bool,
   pub enable_inter_txfm_split: bool,
@@ -949,6 +953,7 @@ impl<T: Pixel> FrameInvariants<T> {
       use_tx_domain_rate,
       idx_in_group_output: 0,
       pyramid_level: 0,
+      rc_level: 0,
       enable_early_exit: true,
       tx_mode_select: false,
       default_filter: FilterMode::REGULAR,
@@ -1013,6 +1018,7 @@ impl<T: Pixel> FrameInvariants<T> {
       inter_cfg.get_order_hint(output_frameno_in_gop, fi.idx_in_group_output);
 
     fi.pyramid_level = inter_cfg.get_level(fi.idx_in_group_output);
+    fi.rc_level = fi.pyramid_level;
 
     fi.frame_type = if (inter_cfg.switch_frame_interval > 0)
       && (output_frameno_in_gop % inter_cfg.switch_frame_interval == 0)
@@ -1153,6 +1159,7 @@ impl<T: Pixel> FrameInvariants<T> {
     }
     fi.order_hint = order_hint;
     fi.pyramid_level = frame.level;
+    fi.rc_level = frame.rc_level;
     fi.frame_type = FrameType::INTER;
     fi.error_resilient = error_resilient;
 
@@ -1268,6 +1275,7 @@ impl<T: Pixel> FrameInvariants<T> {
       use_tx_domain_rate: self.use_tx_domain_rate,
       idx_in_group_output: self.idx_in_group_output,
       pyramid_level: self.pyramid_level,
+      rc_level: self.rc_level,
       enable_early_exit: self.enable_early_exit,
       tx_mode_select: self.tx_mode_select,
       enable_inter_txfm_split: self.enable_inter_txfm_split,
@@ -1297,7 +1305,7 @@ impl<T: Pixel> FrameInvariants<T> {
     if self.frame_type == FrameType::KEY {
       FRAME_SUBTYPE_I
     } else {
-      FRAME_SUBTYPE_P + (self.pyramid_level as usize)
+      FRAME_SUBTYPE_P + (self.rc_level as usize)
     }
   }
 

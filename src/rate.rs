@@ -20,10 +20,11 @@ use crate::util::{
 // The number of frame sub-types for which we track distinct parameters.
 // This does not include FRAME_SUBTYPE_SEF, because we don't need to do any
 //  parameter tracking for Show Existing Frame frames.
-// The sub-types are the keyframe, then one per pyramid level: P (level 0)
-//  and B0..B4 (levels 1..5).
-// The default 4-frame pyramid only uses levels 0..2; deep pyramids use all
-//  six levels.
+// The sub-types are the keyframe, then one per level of the default 4-frame
+//  pyramid: P (level 0), B0 and B1, and B2..B4 after them.
+// Frames of deep pyramids take the sub-type of the default pyramid's level
+//  that matches their position (see `api::deep::rc_level`), so only I, P, B0
+//  and B1 occur; the 2-pass stats of deep pyramids still carry all of them.
 pub const FRAME_NSUBTYPES: usize = 7;
 
 pub const FRAME_SUBTYPE_I: usize = 0;
@@ -122,26 +123,6 @@ const DQP_Q57: &[i64; FRAME_NSUBTYPES] = &[
   (4.0 * DQP_STEP * (1i64 << 57) as f64) as i64,
   (5.0 * DQP_STEP * (1i64 << 57) as f64) as i64,
 ];
-
-// The quantizer of each deep sub-type, as a ratio to the quantizer of the
-//  frames above level 0: the keyframe, then pyramid levels 0 to 5.
-// These are the per-frame weights SVT-AV1 applies to six-layer mini-GOPs
-//  when it derives each frame's quantizer from TPL: the step is scaled by
-//  sqrt(r0) and a weight of 0.75 for intra frames (whose r0 it first divides
-//  by 0.7), 0.9 for the base layer and 1 for every other layer.
-// Here the temporal RDO lookahead supplies the sqrt(r0) term: it lowers the
-//  quantizer of each frame by the importance of its blocks to later frames
-//  (see `new_from_log_q`), so only the weights remain.
-const DEEP_Q_RATIO: [f64; FRAME_NSUBTYPES] =
-  [0.896_421, 0.9, 1.0, 1.0, 1.0, 1.0, 1.0];
-
-// Per-sub-type quantizer offsets for deep pyramids, Q57.
-// Frames above level 0 use the offset of the deepest level of the 4-frame
-//  pyramid (FRAME_SUBTYPE_B1).
-fn deep_dqp_q57() -> [i64; FRAME_NSUBTYPES] {
-  let leaf = 2.0 * DQP_STEP;
-  DEEP_Q_RATIO.map(|r| ((leaf + r.log2()) * (1i64 << 57) as f64) as i64)
-}
 
 // For 8-bit-depth inter frames, log_q_y is derived from log_target_q with a
 //  linear model:
@@ -767,11 +748,7 @@ impl RCState {
       (b0_exp, b0_log_scale),
       (b1_exp, b1_log_scale),
     );
-    let models = if deep_pyramids {
-      [i, p, p, p, p, b0, b1]
-    } else {
-      [i, p, b0, b1, b1, b1, b1]
-    };
+    let models = [i, p, b0, b1, b1, b1, b1];
     let exp = models.map(|m| m.0);
     let log_scale = models.map(|m| m.1);
 
@@ -828,7 +805,7 @@ impl RCState {
       scale_window_nframes: [0; FRAME_NSUBTYPES + 1],
       scale_window_sum: [0; FRAME_NSUBTYPES],
       des: RCDeserialize::default(),
-      dqp: if deep_pyramids { deep_dqp_q57() } else { *DQP_Q57 },
+      dqp: *DQP_Q57,
       twopass_nsubtypes: if deep_pyramids {
         FRAME_NSUBTYPES
       } else {

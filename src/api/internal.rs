@@ -2000,7 +2000,7 @@ impl<T: Pixel> ContextInner<T> {
       if fi.frame_type == FrameType::KEY {
         c.keyframe();
       } else {
-        c.frame(fi.pyramid_level, fi.is_show_existing_frame(), fi.show_frame);
+        c.frame(fi.rc_level, fi.is_show_existing_frame(), fi.show_frame);
       }
     }
     // Frames planned without FrameInvariants yet.
@@ -2008,7 +2008,7 @@ impl<T: Pixel> ContextInner<T> {
       if c.full() {
         break;
       }
-      c.frame(frame.level, frame.show_existing_frame, frame.show_frame);
+      c.frame(frame.rc_level, frame.show_existing_frame, frame.show_frame);
     }
     // Groups not planned yet.
     let (mut base, mut gop_start) = (deep_state.base, deep_state.gop_start);
@@ -2029,7 +2029,7 @@ impl<T: Pixel> ContextInner<T> {
         if c.full() {
           break;
         }
-        c.frame(gf.level, gf.show_existing_frame, gf.show_frame);
+        c.frame(gf.rc_level, gf.show_existing_frame, gf.show_frame);
       }
       base += len;
     }

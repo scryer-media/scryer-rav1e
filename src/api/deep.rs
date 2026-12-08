@@ -53,6 +53,9 @@ pub(crate) struct GroupFrame {
   pub(crate) offset: u64,
   /// The pyramid level; 0 for the anchor.
   pub(crate) level: u64,
+  /// The level of the default 4-frame pyramid whose quantizer the frame
+  ///  takes (see [`rc_level`]); 0 for Show Existing Frame entries.
+  pub(crate) rc_level: u64,
   /// Whether this shows a frame coded earlier in the group.
   pub(crate) show_existing_frame: bool,
   /// Whether the frame is shown when it is coded.
@@ -71,17 +74,16 @@ pub(crate) struct GroupFrame {
 pub(crate) fn plan_group(len: u64) -> Vec<GroupFrame> {
   assert!((1..=MAX_GROUP_LEN).contains(&len));
 
-  // (offset, level, past, future) in coding order.
-  let mut coded = Vec::with_capacity(len as usize);
-  coded.push((len, 0, 0, None));
-  fn split(
-    a: u64, c: u64, level: u64, coded: &mut Vec<(u64, u64, u64, Option<u64>)>,
-  ) {
+  // (offset, level, height, past, future) in coding order.
+  type Coded = (u64, u64, u64, u64, Option<u64>);
+  let mut coded: Vec<Coded> = Vec::with_capacity(len as usize);
+  coded.push((len, 0, ceil_log2(len), 0, None));
+  fn split(a: u64, c: u64, level: u64, coded: &mut Vec<Coded>) {
     if c - a < 2 {
       return;
     }
     let m = a + (c - a) / 2;
-    coded.push((m, level, a, Some(c)));
+    coded.push((m, level, ceil_log2(c - a) - 1, a, Some(c)));
     split(a, m, level + 1, coded);
     split(m, c, level + 1, coded);
   }
@@ -91,13 +93,14 @@ pub(crate) fn plan_group(len: u64) -> Vec<GroupFrame> {
   let mut is_coded = [false; MAX_GROUP_LEN as usize + 1];
   let mut displayed = 0;
   let mut frames = Vec::with_capacity(2 * len as usize);
-  for (offset, level, past, future) in coded {
+  for (offset, level, height, past, future) in coded {
     is_coded[offset as usize] = true;
     levels[offset as usize] = level;
     let show_frame = offset == displayed + 1;
     frames.push(GroupFrame {
       offset,
       level,
+      rc_level: rc_level(height),
       show_existing_frame: false,
       show_frame,
       past,
@@ -110,6 +113,7 @@ pub(crate) fn plan_group(len: u64) -> Vec<GroupFrame> {
         frames.push(GroupFrame {
           offset: displayed,
           level: levels[displayed as usize],
+          rc_level: 0,
           show_existing_frame: true,
           show_frame: true,
           past: 0,
@@ -122,11 +126,43 @@ pub(crate) fn plan_group(len: u64) -> Vec<GroupFrame> {
   frames
 }
 
+/// The smallest `n` with `2^n >= x`, for `x >= 1`.
+const fn ceil_log2(x: u64) -> u64 {
+  (u64::BITS - (x - 1).leading_zeros()) as u64
+}
+
+/// The level of the default 4-frame pyramid whose quantizer offset a frame
+///  takes, from its height: the number of levels of frames coded below it
+///  in its part of the group (0 for frames no other frame of the group
+///  references).
+///
+/// The default pyramid codes a P frame every four frames, the frame midway
+///  between two of them (B0) one quantizer step coarser, and the two frames
+///  left (B1) one step coarser again. A deep group keeps that cadence of
+///  quantizers: its leaves take the B1 offset, the frames one level above
+///  them the B0 offset, and every frame further up the P offset. These are
+///  the frames at every fourth position, where the default pyramid codes its
+///  P frames; the deep group predicts them from both sides and from up to a
+///  group apart instead.
+///
+/// Halving the quantizer gap to the leaves once per level
+///  (libaom: get_active_best_quality) leaves most frames of a 32-frame group
+///  within a fraction of a step of the leaves instead.
+pub(crate) const fn rc_level(height: u64) -> u64 {
+  match height {
+    0 => 2,
+    1 => 1,
+    _ => 0,
+  }
+}
+
 /// A planned output frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DeepFrame {
   pub(crate) input_frameno: u64,
   pub(crate) level: u64,
+  /// See [`GroupFrame::rc_level`].
+  pub(crate) rc_level: u64,
   /// The index of this output frame in its group.
   pub(crate) idx_in_group_output: u64,
   pub(crate) show_frame: bool,
@@ -372,6 +408,7 @@ impl DeepState {
         self.pending.push_back(DeepFrame {
           input_frameno,
           level: gf.level,
+          rc_level: gf.rc_level,
           idx_in_group_output: idx as u64,
           show_frame: true,
           show_existing_frame: true,
@@ -432,6 +469,7 @@ impl DeepState {
       self.pending.push_back(DeepFrame {
         input_frameno,
         level: gf.level,
+        rc_level: gf.rc_level,
         idx_in_group_output: idx as u64,
         show_frame: gf.show_frame,
         show_existing_frame: false,

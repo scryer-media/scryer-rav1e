@@ -2487,6 +2487,7 @@ mod deep_pyramids {
         show_frame,
         past,
         future,
+        ..
       } in &group
       {
         if show_existing_frame {
@@ -2520,6 +2521,78 @@ mod deep_pyramids {
       if len.is_power_of_two() {
         // Every frame that is not a leaf is hidden and shown again.
         assert_eq!(group.len() as u64, len + len / 2);
+      }
+    }
+  }
+
+  /// The coded frames of a group as (offset, rc_level).
+  fn group_rc_levels(len: u64) -> Vec<(u64, u64)> {
+    plan_group(len)
+      .iter()
+      .filter(|f| !f.show_existing_frame)
+      .map(|f| (f.offset, f.rc_level))
+      .collect()
+  }
+
+  /// A 4-frame group takes the quantizer levels of the default pyramid.
+  #[test]
+  fn group_rc_levels_depth_2() {
+    assert_eq!(group_rc_levels(4), [(4, 0), (2, 1), (1, 2), (3, 2)]);
+  }
+
+  /// Longer groups keep the default pyramid's cadence: P quantizers at every
+  ///  fourth frame, B0 between them, B1 on the leaves.
+  #[test]
+  fn group_rc_levels_keep_default_cadence() {
+    for len in [8, 16, 32] {
+      for (offset, rc_level) in group_rc_levels(len) {
+        let expected = match offset % 4 {
+          0 => 0,
+          2 => 1,
+          _ => 2,
+        };
+        assert_eq!(rc_level, expected, "len {len} offset {offset}");
+      }
+    }
+  }
+
+  /// In every group, the frames no other frame references take the leaf
+  ///  quantizer, the frames only those reference the B0 one, and all other
+  ///  frames the P one.
+  #[test]
+  fn group_rc_levels_follow_height() {
+    for len in 1..=MAX_GROUP_LEN {
+      let group = plan_group(len);
+      let coded: Vec<&GroupFrame> =
+        group.iter().filter(|f| !f.show_existing_frame).collect();
+      let children = |offset: u64| {
+        coded
+          .iter()
+          .filter(|c| c.past == offset || c.future == Some(offset))
+          .filter(|c| c.offset != offset && c.offset < len)
+          .copied()
+          .collect::<Vec<_>>()
+      };
+      for f in &coded {
+        // The anchor's children are the frames inside the group that
+        //  reference it directly.
+        let kids = children(f.offset);
+        let height = if kids.is_empty() {
+          0
+        } else if kids.iter().all(|k| children(k.offset).is_empty()) {
+          1
+        } else {
+          2
+        };
+        assert_eq!(
+          f.rc_level,
+          crate::api::deep::rc_level(height),
+          "len {len} offset {}",
+          f.offset
+        );
+      }
+      for f in group.iter().filter(|f| f.show_existing_frame) {
+        assert_eq!(f.rc_level, 0);
       }
     }
   }
@@ -2797,6 +2870,29 @@ mod deep_pyramids {
         (3, 5, true),
       ]
     );
+  }
+
+  /// Deep frames take the quantizer sub-types of the default pyramid: the
+  ///  P sub-type at every fourth frame of a full group, B0 between those,
+  ///  and B1 on the leaves.
+  #[test]
+  fn full_group_subtypes() {
+    use crate::rate::{
+      FRAME_SUBTYPE_B0, FRAME_SUBTYPE_B1, FRAME_SUBTYPE_I, FRAME_SUBTYPE_P,
+    };
+    let mut ctx = deep_encoder(true, 240, false);
+    let limit = 33;
+    send_frames(&mut ctx, limit, 0);
+    ctx.flush();
+    for fi in collect(ctx).iter().filter(|fi| !fi.is_show_existing_frame()) {
+      let expected = match fi.input_frameno {
+        0 => FRAME_SUBTYPE_I,
+        n if n % 4 == 0 => FRAME_SUBTYPE_P,
+        n if n % 2 == 0 => FRAME_SUBTYPE_B0,
+        _ => FRAME_SUBTYPE_B1,
+      };
+      assert_eq!(fi.get_frame_subtype(), expected, "{}", fi.input_frameno);
+    }
   }
 
   #[interpolate_test(len_1, 1)]
