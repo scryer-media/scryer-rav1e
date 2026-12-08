@@ -2875,6 +2875,7 @@ pub fn rdo_loop_decision<T: Pixel, W: Writer>(
                         &cdef_ref.planes[pli],
                         &cdef_ref.planes[pli],
                         &unit,
+                        &mut ts.lr_scratch,
                         &mut lrf_ref.planes[pli].region_mut(Area::Rect {
                           x: loop_po.x,
                           y: loop_po.y,
@@ -3091,7 +3092,14 @@ pub fn rdo_loop_decision<T: Pixel, W: Writer>(
                 crop_h: lrf_po.y as usize + vis_height,
               };
               let kernels = sgrproj_unit_kernels(fi, &unit);
-              if !kernels {
+              if kernels {
+                sgrproj_unit_search_load(
+                  fi,
+                  lrf_in_plane,
+                  &unit,
+                  &mut ts.lr_scratch,
+                );
+              } else {
                 setup_integral_image(
                   &mut ts.integral_buffer,
                   SOLVE_IMAGE_STRIDE,
@@ -3108,10 +3116,26 @@ pub fn rdo_loop_decision<T: Pixel, W: Writer>(
               {
                 let input = src_plane
                   .subregion(Area::StartingAt { x: lrf_po.x, y: lrf_po.y });
-                let (xqd0, xqd1) = if kernels {
-                  sgrproj_unit_solve(set, fi, &input, lrf_in_plane, &unit)
+                let mut out = lrf_ref.planes[pli].region_mut(Area::Rect {
+                  x: lrf_po.x,
+                  y: lrf_po.y,
+                  width: vis_width,
+                  height: vis_height,
+                });
+                let xqd = if kernels {
+                  // One pass: the filter is applied from the outputs the
+                  // solve saved.
+                  let (xqd0, xqd1) = sgrproj_unit_search(
+                    set,
+                    fi,
+                    &input,
+                    &unit,
+                    &mut ts.lr_scratch,
+                    &mut out,
+                  );
+                  [xqd0, xqd1]
                 } else {
-                  sgrproj_solve(
+                  let (xqd0, xqd1) = sgrproj_solve(
                     set,
                     fi,
                     &ts.integral_buffer,
@@ -3119,43 +3143,20 @@ pub fn rdo_loop_decision<T: Pixel, W: Writer>(
                     &lrf_in_plane.slice(lrf_po),
                     vis_width,
                     vis_height,
-                  )
+                  );
+                  sgrproj_stripe_filter(
+                    set,
+                    [xqd0, xqd1],
+                    fi,
+                    &ts.integral_buffer,
+                    SOLVE_IMAGE_STRIDE,
+                    &lrf_in_plane.slice(lrf_po),
+                    &mut out,
+                  );
+                  [xqd0, xqd1]
                 };
-                let current_lrf =
-                  RestorationFilter::Sgrproj { set, xqd: [xqd0, xqd1] };
-                if let RestorationFilter::Sgrproj { set, xqd } = current_lrf {
-                  if kernels {
-                    sgrproj_unit_filter(
-                      set,
-                      xqd,
-                      fi,
-                      lrf_in_plane,
-                      lrf_in_plane,
-                      &unit,
-                      &mut lrf_ref.planes[pli].region_mut(Area::Rect {
-                        x: lrf_po.x,
-                        y: lrf_po.y,
-                        width: vis_width,
-                        height: vis_height,
-                      }),
-                    );
-                  } else {
-                    sgrproj_stripe_filter(
-                      set,
-                      xqd,
-                      fi,
-                      &ts.integral_buffer,
-                      SOLVE_IMAGE_STRIDE,
-                      &lrf_in_plane.slice(lrf_po),
-                      &mut lrf_ref.planes[pli].region_mut(Area::Rect {
-                        x: lrf_po.x,
-                        y: lrf_po.y,
-                        width: vis_width,
-                        height: vis_height,
-                      }),
-                    );
-                  }
-                }
+                drop(out);
+                let current_lrf = RestorationFilter::Sgrproj { set, xqd };
                 let err = rdo_loop_plane_error(
                   base_sbo,
                   loop_sbo,

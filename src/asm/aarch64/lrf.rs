@@ -17,9 +17,11 @@
 
 use crate::cpu_features::CpuFeatureLevel;
 use crate::frame::Plane;
-use crate::lrf::{LrUnit, SGRPROJ_PARAMS_S, SGRPROJ_PRJ_BITS};
+use crate::lrf::{
+  LrUnit, SGRPROJ_PARAMS_S, SGRPROJ_PRJ_BITS, SGRPROJ_RST_BITS,
+};
 use crate::tiling::PlaneRegionMut;
-use crate::util::Pixel;
+use crate::util::{CastFromPrimitive, Pixel};
 use std::mem::size_of;
 
 const LR_HAVE_LEFT: i32 = 1 << 0;
@@ -271,6 +273,58 @@ const SCRATCH_X: usize = 32;
 // Loop-filtered rows: two above at rows 0 and 1, two below at rows 6 and 7,
 // the layout of dav1d's `lpf` (`lpf_bottom = lpf + 6 * stride`).
 const LPF_ROWS: usize = 8;
+/// Tallest unit the kernels take: a whole 256 restoration unit in the
+/// encoder search. Stripes are 64 rows at most.
+const MAX_UNIT_H: usize = 256;
+const SCRATCH_ROWS: usize = LPF_ROWS + MAX_UNIT_H + 2;
+
+/// Memory for the kernels: the call contract of one unit and the search's
+/// saved filter outputs. Each part is allocated on first use at the largest
+/// unit the kernels take and reused for every later unit, so its contents
+/// outside the current unit are whatever an earlier unit left there; the
+/// kernels read only what `Contract::load` copies in, as they read dav1d's
+/// frame buffers.
+pub(crate) struct LrScratch<T: Pixel> {
+  c: Contract<T>,
+  t5: Vec<i16>,
+  t3: Vec<i16>,
+}
+
+impl<T: Pixel> Default for LrScratch<T> {
+  fn default() -> Self {
+    LrScratch {
+      c: Contract {
+        buf: Vec::new(),
+        left: Vec::new(),
+        edges: 0,
+        w: 0,
+        h: 0,
+        loaded: false,
+      },
+      t5: Vec::new(),
+      t3: Vec::new(),
+    }
+  }
+}
+
+impl<T: Pixel> std::fmt::Debug for LrScratch<T> {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("LrScratch")
+      .field("contract", &!self.c.buf.is_empty())
+      .field("saved", &!self.t5.is_empty())
+      .finish()
+  }
+}
+
+impl<T: Pixel> LrScratch<T> {
+  /// The search's saved filter outputs for the unit `sgr_search_rows` last
+  /// ran, row-major at stride `w`: the radius 2 output, then the radius 1
+  /// output, each zero when its strength is zero.
+  pub(crate) fn saved(&self) -> (&[i16], &[i16]) {
+    let n = self.c.w * self.c.h;
+    (&self.t5[..n], &self.t3[..n])
+  }
+}
 
 /// One unit of one stripe in dav1d's call contract.
 struct Contract<T: Pixel> {
@@ -279,6 +333,8 @@ struct Contract<T: Pixel> {
   edges: i32,
   w: usize,
   h: usize,
+  /// Whether `buf` holds the unit as loaded, not yet filtered in place.
+  loaded: bool,
 }
 
 impl<T: Pixel> Contract<T> {
@@ -303,13 +359,16 @@ impl<T: Pixel> Contract<T> {
 
   /// `src` holds the unit's pixels (CDEF output), `lpf` the rows outside the
   /// stripe (deblocked). For the encoder search both are the same plane.
-  fn new(src: &Plane<T>, lpf: &Plane<T>, unit: &LrUnit) -> Self {
+  fn load(&mut self, src: &Plane<T>, lpf: &Plane<T>, unit: &LrUnit) {
+    if self.buf.is_empty() {
+      self.buf = vec![T::cast_from(0); SCRATCH_ROWS * SCRATCH_STRIDE];
+      self.left = vec![[T::cast_from(0); 4]; MAX_UNIT_H];
+    }
     let edges = Self::edges(unit);
     let (x, y, w, h) = (unit.x, unit.y, unit.w, unit.h);
     let l = if edges & LR_HAVE_LEFT != 0 { 4 } else { 0 };
     let r = if edges & LR_HAVE_RIGHT != 0 { 3 } else { 0 };
-    let rows = LPF_ROWS + h + 2;
-    let mut buf = vec![T::cast_from(0); rows * SCRATCH_STRIDE];
+    let buf = &mut self.buf;
     let mut copy_row = |row: usize, plane: &Plane<T>, py: usize| {
       let from = plane.row_range(x as isize - l as isize, py as isize).start;
       let to = row * SCRATCH_STRIDE + SCRATCH_X - l;
@@ -328,14 +387,16 @@ impl<T: Pixel> Contract<T> {
     for r in 0..h {
       copy_row(LPF_ROWS + r, src, y + r);
     }
-    let mut left = vec![[T::cast_from(0); 4]; h];
     if edges & LR_HAVE_LEFT != 0 {
-      for (r, cols) in left.iter_mut().enumerate() {
+      for (r, cols) in self.left[..h].iter_mut().enumerate() {
         let from = src.row_range(x as isize - 4, (y + r) as isize).start;
         cols.copy_from_slice(&src.data[from..from + 4]);
       }
     }
-    Contract { buf, left, edges, w, h }
+    self.edges = edges;
+    self.w = w;
+    self.h = h;
+    self.loaded = true;
   }
 
   fn p(&mut self) -> *mut T {
@@ -378,6 +439,7 @@ fn unit_fits(unit: &LrUnit) -> bool {
   unit.w > 0
     && unit.w <= MAX_UNIT_W
     && unit.h > 0
+    && unit.h <= MAX_UNIT_H
     && unit.y + unit.h <= unit.crop_h
     && (unit.y == 0 || unit.y >= 2)
     && (right == 0 || right >= 3)
@@ -406,10 +468,13 @@ pub(crate) fn sgr_supported(
 /// `coeffs` is rav1e's order: vertical taps, then horizontal taps.
 pub(crate) fn wiener_filter<T: Pixel>(
   coeffs: [[i8; 3]; 2], bit_depth: usize, src: &Plane<T>,
-  deblocked: &Plane<T>, unit: &LrUnit, out: &mut PlaneRegionMut<'_, T>,
+  deblocked: &Plane<T>, unit: &LrUnit, scratch: &mut LrScratch<T>,
+  out: &mut PlaneRegionMut<'_, T>,
 ) {
   assert!(unit_fits(unit));
-  let mut c = Contract::new(src, deblocked, unit);
+  let c = &mut scratch.c;
+  c.load(src, deblocked, unit);
+  c.loaded = false;
   // dav1d lr_stripe: filter[0] horizontal, filter[1] vertical.
   let mut filter = Aligned::<[i16; 8], 2>::new();
   let fh = coeffs[1].map(i16::from);
@@ -454,37 +519,86 @@ pub(crate) fn wiener_filter<T: Pixel>(
 /// with rav1e's `xqd`.
 pub(crate) fn sgr_filter<T: Pixel>(
   set: u8, xqd: [i8; 2], bit_depth: usize, src: &Plane<T>,
-  deblocked: &Plane<T>, unit: &LrUnit, out: &mut PlaneRegionMut<'_, T>,
+  deblocked: &Plane<T>, unit: &LrUnit, scratch: &mut LrScratch<T>,
+  out: &mut PlaneRegionMut<'_, T>,
 ) {
   assert!(unit_fits(unit) && (bit_depth == 8 || bit_depth == 10));
-  let mut c = Contract::new(src, deblocked, unit);
+  let c = &mut scratch.c;
+  c.load(src, deblocked, unit);
+  c.loaded = false;
   // dav1d lr_stripe: w0 = xqd[0], w1 = 128 - xqd[0] - xqd[1].
   let w0 = i32::from(xqd[0]);
   let w1 = (1 << SGRPROJ_PRJ_BITS) - i32::from(xqd[0]) - i32::from(xqd[1]);
   let mut sink = Apply { w0, w1 };
-  run_sgr(&mut c, set, bit_depth, &mut sink);
+  run_sgr(c, set, bit_depth, &mut sink);
   c.copy_out(out);
 }
 
-/// Runs the self-guided filter of one unit without applying it. `rows` sees
-/// each row in order with dav1d's filter outputs for that row, which are
-/// rav1e's `f - (u << SGRPROJ_RST_BITS)`: the radius 2 output, then the
-/// radius 1 output, each `None` when its strength is zero.
-pub(crate) fn sgr_rows<T: Pixel, F>(
-  set: u8, bit_depth: usize, src: &Plane<T>, unit: &LrUnit, rows: F,
-) where
-  F: FnMut(usize, &[T], Option<&[i16]>, Option<&[i16]>),
-{
+/// Loads one unit of the encoder search into `scratch` for
+/// `sgr_search_rows`, which runs every set on it without reloading.
+pub(crate) fn sgr_search_load<T: Pixel>(
+  bit_depth: usize, src: &Plane<T>, unit: &LrUnit, scratch: &mut LrScratch<T>,
+) {
   assert!(unit_fits(unit) && (bit_depth == 8 || bit_depth == 10));
-  let mut c = Contract::new(src, src, unit);
+  scratch.c.load(src, src, unit);
+}
+
+/// Runs the self-guided filter of the unit `sgr_search_load` loaded without
+/// applying it, and saves dav1d's filter outputs in `scratch` (see
+/// `LrScratch::saved`). Those outputs are rav1e's `f - (u << SGRPROJ_RST_BITS)`.
+/// `rows` sees each row in order with its pixels and its saved outputs: the
+/// radius 2 output, then the radius 1 output, each zero when its strength is
+/// zero.
+pub(crate) fn sgr_search_rows<T: Pixel, F>(
+  set: u8, bit_depth: usize, scratch: &mut LrScratch<T>, rows: F,
+) where
+  F: FnMut(usize, &[T], &[i16], &[i16]),
+{
+  let LrScratch { c, t5, t3 } = scratch;
+  assert!(c.loaded, "sgr_search_rows needs a unit from sgr_search_load");
+  if t5.is_empty() {
+    *t5 = vec![0; MAX_UNIT_W * MAX_UNIT_H];
+    *t3 = vec![0; MAX_UNIT_W * MAX_UNIT_H];
+  }
   let mut sink = Collect {
     y: 0,
     tmp5: Aligned::new(),
     tmp3: Aligned::new(),
+    t5: &mut t5[..],
+    t3: &mut t3[..],
     rows,
     _p: std::marker::PhantomData,
   };
-  run_sgr(&mut c, set, bit_depth, &mut sink);
+  run_sgr(c, set, bit_depth, &mut sink);
+  debug_assert_eq!(sink.y, c.h);
+}
+
+/// Applies `xqd` to the unit `sgr_search_rows` last ran, from its saved
+/// filter outputs, into `out` (`w` by `h`): rav1e's
+/// `(w0 * f2 + w1 * (u << 4) + w2 * f1 + 1024) >> 11` with
+/// `w0 + w1 + w2 = 128`, written as `u + ((w0 * t5 + w2 * t3 + 1024) >> 11)`.
+pub(crate) fn sgr_search_apply<T: Pixel>(
+  xqd: [i8; 2], bit_depth: usize, scratch: &LrScratch<T>,
+  out: &mut PlaneRegionMut<'_, T>,
+) {
+  let c = &scratch.c;
+  assert!(c.loaded, "sgr_search_apply needs a unit from sgr_search_load");
+  let (t5, t3) = scratch.saved();
+  let w0 = i32::from(xqd[0]);
+  let w2 = (1 << SGRPROJ_PRJ_BITS) - i32::from(xqd[0]) - i32::from(xqd[1]);
+  let shift = SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS;
+  let round = 1 << (shift - 1);
+  let max = (1 << bit_depth) - 1;
+  let w = c.w;
+  for r in 0..c.h {
+    let t = r * w..(r + 1) * w;
+    for (((d, &u), &f5), &f3) in
+      out[r][..w].iter_mut().zip(c.row(r)).zip(&t5[t.clone()]).zip(&t3[t])
+    {
+      let v = (w0 * i32::from(f5) + w2 * i32::from(f3) + round) >> shift;
+      *d = T::cast_from((i32::cast_from(u) + v).clamp(0, max));
+    }
+  }
 }
 
 fn run_sgr<T: Pixel, S: Sink<T>>(
@@ -721,17 +835,20 @@ impl<T: Pixel> Sink<T> for Apply {
 }
 
 /// The encoder search: dav1d's filter outputs per row, the unit unchanged.
-struct Collect<T: Pixel, F> {
+struct Collect<'a, T: Pixel, F> {
   y: usize,
   tmp5: Aligned<i16, { 2 * FILTER_OUT_STRIDE }>,
   tmp3: Aligned<i16, { 2 * FILTER_OUT_STRIDE }>,
+  /// Saved outputs of the whole unit at stride `w`.
+  t5: &'a mut [i16],
+  t3: &'a mut [i16],
   rows: F,
   _p: std::marker::PhantomData<T>,
 }
 
-impl<T: Pixel, F> Collect<T, F>
+impl<T: Pixel, F> Collect<'_, T, F>
 where
-  F: FnMut(usize, &[T], Option<&[i16]>, Option<&[i16]>),
+  F: FnMut(usize, &[T], &[i16], &[i16]),
 {
   unsafe fn emit(
     &mut self, sgr: &Sgr<T>, dst: *mut T, h: i32, r5: bool, r3: bool,
@@ -741,17 +858,28 @@ where
       let u =
         std::slice::from_raw_parts(dst.offset(r as isize * sgr.stride), w);
       let t = r * FILTER_OUT_STRIDE..r * FILTER_OUT_STRIDE + w;
-      let t5 = if r5 { Some(&self.tmp5.0[t.clone()]) } else { None };
-      let t3 = if r3 { Some(&self.tmp3.0[t]) } else { None };
+      let to = self.y * w..(self.y + 1) * w;
+      let t5 = &mut self.t5[to.clone()];
+      if r5 {
+        t5.copy_from_slice(&self.tmp5.0[t.clone()]);
+      } else {
+        t5.fill(0);
+      }
+      let t3 = &mut self.t3[to];
+      if r3 {
+        t3.copy_from_slice(&self.tmp3.0[t]);
+      } else {
+        t3.fill(0);
+      }
       (self.rows)(self.y, u, t5, t3);
       self.y += 1;
     }
   }
 }
 
-impl<T: Pixel, F> Sink<T> for Collect<T, F>
+impl<T: Pixel, F> Sink<T> for Collect<'_, T, F>
 where
-  F: FnMut(usize, &[T], Option<&[i16]>, Option<&[i16]>),
+  F: FnMut(usize, &[T], &[i16], &[i16]),
 {
   unsafe fn finish1(
     &mut self, sgr: &Sgr<T>, dst: *mut T, a: &mut [*mut i32; 3],
@@ -1790,7 +1918,9 @@ mod test {
     let unit =
       LrUnit { x: 8, y: 4, w: W, h: H, crop_w: W + 24, crop_h: H + 12 };
     assert_eq!(Contract::<T>::edges(&unit), 15);
-    let mut c = Contract::new(&plane, &plane, &unit);
+    let mut scratch = LrScratch::<T>::default();
+    scratch.c.load(&plane, &plane, &unit);
+    let c = &mut scratch.c;
     let stride = (SCRATCH_STRIDE * size_of::<T>()) as isize;
     let p = c.p() as usize;
     let left = c.left.as_ptr() as usize;

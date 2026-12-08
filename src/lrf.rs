@@ -29,6 +29,21 @@ cfg_if::cfg_if! {
   }
 }
 
+#[cfg(asm_neon)]
+pub(crate) use crate::asm::aarch64::lrf::LrScratch;
+
+/// Memory for the loop restoration kernels; none without them.
+#[cfg(not(asm_neon))]
+#[derive(Debug)]
+pub(crate) struct LrScratch<T>(std::marker::PhantomData<T>);
+
+#[cfg(not(asm_neon))]
+impl<T> Default for LrScratch<T> {
+  fn default() -> Self {
+    LrScratch(std::marker::PhantomData)
+  }
+}
+
 pub const RESTORATION_TILESIZE_MAX_LOG2: usize = 8;
 
 pub const RESTORE_NONE: u8 = 0;
@@ -1121,6 +1136,7 @@ impl SgrprojSolveSums {
 /// One restoration unit of one stripe, in plane pixels, with the crop that
 /// decides which of its edges have pixels beyond them.
 #[derive(Copy, Clone, Debug)]
+#[cfg_attr(not(asm_neon), allow(dead_code))]
 pub(crate) struct LrUnit {
   pub x: usize,
   pub y: usize,
@@ -1130,7 +1146,8 @@ pub(crate) struct LrUnit {
   pub crop_h: usize,
 }
 
-/// Whether `sgrproj_unit_filter` and `sgrproj_unit_solve` take this unit.
+/// Whether `sgrproj_unit_filter` and `sgrproj_unit_search_load` take this
+/// unit.
 #[inline]
 pub(crate) fn sgrproj_unit_kernels<T: Pixel>(
   fi: &FrameInvariants<T>, unit: &LrUnit,
@@ -1170,7 +1187,8 @@ fn wiener_unit_kernels<T: Pixel>(
 /// below it. Only for a unit `sgrproj_unit_kernels` takes.
 pub(crate) fn sgrproj_unit_filter<T: Pixel>(
   set: u8, xqd: [i8; 2], fi: &FrameInvariants<T>, cdeffed: &Plane<T>,
-  deblocked: &Plane<T>, unit: &LrUnit, out: &mut PlaneRegionMut<'_, T>,
+  deblocked: &Plane<T>, unit: &LrUnit, scratch: &mut LrScratch<T>,
+  out: &mut PlaneRegionMut<'_, T>,
 ) {
   #[cfg(asm_neon)]
   crate::asm::aarch64::lrf::sgr_filter(
@@ -1180,45 +1198,75 @@ pub(crate) fn sgrproj_unit_filter<T: Pixel>(
     cdeffed,
     deblocked,
     unit,
+    scratch,
     out,
   );
   #[cfg(not(asm_neon))]
   {
-    let _ = (set, xqd, fi, cdeffed, deblocked, unit, out);
+    let _ = (set, xqd, fi, cdeffed, deblocked, unit, scratch, out);
     unreachable!()
   }
 }
 
-/// `setup_integral_image` and `sgrproj_solve` for one unit, through the
-/// kernels, with the unit's rows and the rows above it in `cdeffed`. Only
-/// for a unit `sgrproj_unit_kernels` takes.
-pub(crate) fn sgrproj_unit_solve<T: Pixel>(
-  set: u8, fi: &FrameInvariants<T>, input: &PlaneRegion<'_, T>,
-  cdeffed: &Plane<T>, unit: &LrUnit,
-) -> (i8, i8) {
-  sgrproj_unit_solve_sums(set, fi, input, cdeffed, unit)
-    .solve(set, unit.w, unit.h)
-}
-
-fn sgrproj_unit_solve_sums<T: Pixel>(
-  set: u8, fi: &FrameInvariants<T>, input: &PlaneRegion<'_, T>,
-  cdeffed: &Plane<T>, unit: &LrUnit,
-) -> SgrprojSolveSums {
-  let mut sums = SgrprojSolveSums::default();
+/// Loads one unit of the encoder search, whose rows and the rows above it
+/// are in `cdeffed`, for `sgrproj_unit_search`. Only for a unit
+/// `sgrproj_unit_kernels` takes.
+pub(crate) fn sgrproj_unit_search_load<T: Pixel>(
+  fi: &FrameInvariants<T>, cdeffed: &Plane<T>, unit: &LrUnit,
+  scratch: &mut LrScratch<T>,
+) {
   #[cfg(asm_neon)]
-  crate::asm::aarch64::lrf::sgr_rows(
-    set,
+  crate::asm::aarch64::lrf::sgr_search_load(
     fi.sequence.bit_depth,
     cdeffed,
     unit,
+    scratch,
+  );
+  #[cfg(not(asm_neon))]
+  {
+    let _ = (fi, cdeffed, unit, scratch);
+    unreachable!()
+  }
+}
+
+/// `setup_integral_image`, `sgrproj_solve` and `sgrproj_stripe_filter` for
+/// the unit `sgrproj_unit_search_load` loaded, in one pass of the kernels:
+/// the filter is applied from the filter outputs the solve saved. Writes the
+/// filtered unit to `out` and returns its `xqd`.
+pub(crate) fn sgrproj_unit_search<T: Pixel>(
+  set: u8, fi: &FrameInvariants<T>, input: &PlaneRegion<'_, T>, unit: &LrUnit,
+  scratch: &mut LrScratch<T>, out: &mut PlaneRegionMut<'_, T>,
+) -> (i8, i8) {
+  let (xqd0, xqd1) = sgrproj_unit_search_sums(set, fi, input, unit, scratch)
+    .solve(set, unit.w, unit.h);
+  #[cfg(asm_neon)]
+  crate::asm::aarch64::lrf::sgr_search_apply(
+    [xqd0, xqd1],
+    fi.sequence.bit_depth,
+    scratch,
+    out,
+  );
+  #[cfg(not(asm_neon))]
+  let _ = out;
+  (xqd0, xqd1)
+}
+
+fn sgrproj_unit_search_sums<T: Pixel>(
+  set: u8, fi: &FrameInvariants<T>, input: &PlaneRegion<'_, T>, unit: &LrUnit,
+  scratch: &mut LrScratch<T>,
+) -> SgrprojSolveSums {
+  let mut sums = SgrprojSolveSums::default();
+  #[cfg(asm_neon)]
+  crate::asm::aarch64::lrf::sgr_search_rows(
+    set,
+    fi.sequence.bit_depth,
+    scratch,
     |y, cdef_row, f_r2, f_r1| {
       let input_row = &input[y][..unit.w];
-      sums.add_line(cdef_row.iter().zip(input_row).enumerate().map(
-        |(x, (&u, &i))| {
+      sums.add_line(cdef_row.iter().zip(input_row).zip(f_r2).zip(f_r1).map(
+        |(((&u, &i), &f2), &f1)| {
           let u = i32::cast_from(u) << SGRPROJ_RST_BITS;
           let s = (i32::cast_from(i) << SGRPROJ_RST_BITS) - u;
-          let f2 = f_r2.map_or(0, |f| i32::from(f[x]));
-          let f1 = f_r1.map_or(0, |f| i32::from(f[x]));
           (s as i64, f1 as i64, f2 as i64)
         },
       ));
@@ -1226,7 +1274,7 @@ fn sgrproj_unit_solve_sums<T: Pixel>(
   );
   #[cfg(not(asm_neon))]
   {
-    let _ = (set, fi, input, cdeffed, unit, &mut sums);
+    let _ = (set, fi, input, unit, scratch, &mut sums);
     unreachable!()
   }
   #[allow(unreachable_code)]
@@ -1236,7 +1284,8 @@ fn sgrproj_unit_solve_sums<T: Pixel>(
 /// `wiener_stripe_filter` for one unit through the kernels, into `out`.
 fn wiener_unit_filter<T: Pixel>(
   coeffs: [[i8; 3]; 2], fi: &FrameInvariants<T>, cdeffed: &Plane<T>,
-  deblocked: &Plane<T>, unit: &LrUnit, out: &mut PlaneRegionMut<'_, T>,
+  deblocked: &Plane<T>, unit: &LrUnit, scratch: &mut LrScratch<T>,
+  out: &mut PlaneRegionMut<'_, T>,
 ) {
   #[cfg(asm_neon)]
   crate::asm::aarch64::lrf::wiener_filter(
@@ -1245,11 +1294,12 @@ fn wiener_unit_filter<T: Pixel>(
     cdeffed,
     deblocked,
     unit,
+    scratch,
     out,
   );
   #[cfg(not(asm_neon))]
   {
-    let _ = (coeffs, fi, cdeffed, deblocked, unit, out);
+    let _ = (coeffs, fi, cdeffed, deblocked, unit, scratch, out);
     unreachable!()
   }
 }
@@ -1655,6 +1705,7 @@ impl RestorationState {
     // Buffers for the stripe filter.
     let mut stripe_filter_buffer =
       IntegralImageBuffer::zeroed(STRIPE_IMAGE_SIZE);
+    let mut lr_scratch = LrScratch::default();
 
     for pli in 0..planes {
       let rp = &self.planes[pli];
@@ -1714,6 +1765,7 @@ impl RestorationState {
                   &out.planes[pli],
                   &pre_cdef.planes[pli],
                   &unit,
+                  &mut lr_scratch,
                   &mut stripe_out.region_mut(Area::Rect {
                     x: x as isize,
                     y: 0,
@@ -1760,6 +1812,7 @@ impl RestorationState {
                   &out.planes[pli],
                   &pre_cdef.planes[pli],
                   &unit,
+                  &mut lr_scratch,
                   &mut stripe_out.region_mut(Area::Rect {
                     x: x as isize,
                     y: 0,
@@ -1890,6 +1943,8 @@ mod neon_test {
   fn wiener<T: Pixel>(bit_depth: usize, seed: u64) {
     let fi = invariants::<T>(bit_depth);
     let mut rng = Rng(seed);
+    // One scratch for every unit, as a tile holds it.
+    let mut scratch = LrScratch::default();
     for edges in 0..16 {
       for &w in &WIDTHS {
         for h in [64, 56, 32, 28, 13, 2, 1] {
@@ -1956,6 +2011,7 @@ mod neon_test {
               &cdef,
               &deblocked,
               &unit,
+              &mut scratch,
               &mut got.region_mut(Area::Rect {
                 x: unit.x as isize,
                 y: 0,
@@ -1995,6 +2051,7 @@ mod neon_test {
     let fi = invariants::<T>(bit_depth);
     let mut rng = Rng(seed);
     let mut buf = IntegralImageBuffer::zeroed(STRIPE_IMAGE_SIZE);
+    let mut scratch = LrScratch::default();
     for set in 0..16u8 {
       for edges in 0..16 {
         for w in [1, 8, 31, 32, 64, 100, 128, 256, 383] {
@@ -2067,6 +2124,7 @@ mod neon_test {
               &cdef,
               &deblocked,
               &unit,
+              &mut scratch,
               &mut got.region_mut(area),
             );
             for r in 0..h {
@@ -2101,42 +2159,55 @@ mod neon_test {
   }
 
   /// The encoder search: a unit with no pixels used right of or below it,
-  /// the CDEF output standing in for the rows above.
-  fn sgr_solve<T: Pixel>(bit_depth: usize, seed: u64) {
+  /// the CDEF output standing in for the rows above, loaded once and
+  /// searched with every set. The one-pass search matches the two-pass
+  /// search: `setup_integral_image`, `sgrproj_solve` and
+  /// `sgrproj_stripe_filter`, and the kernels' `sgrproj_unit_filter` with
+  /// the same `xqd`.
+  fn sgr_search<T: Pixel>(bit_depth: usize, seed: u64) {
     let fi = invariants::<T>(bit_depth);
     let mut rng = Rng(seed);
     let mut buf = IntegralImageBuffer::zeroed(SOLVE_IMAGE_SIZE);
-    for set in 0..16u8 {
-      for edges in [0, 1, 4, 5] {
-        for w in [1, 8, 31, 32, 64, 100, 128, 256] {
-          for h in [256, 128, 64, 37, 32, 2, 1] {
-            let unit = unit(w, h, edges);
-            assert!(sgrproj_unit_kernels(&fi, &unit));
-            let cdef = plane::<T>(
-              &mut rng,
-              unit.crop_w + 16,
-              unit.crop_h + 16,
-              bit_depth,
-            );
-            let input = plane::<T>(
-              &mut rng,
-              unit.crop_w + 16,
-              unit.crop_h + 16,
-              bit_depth,
-            );
-            let po = PlaneOffset { x: unit.x as isize, y: unit.y as isize };
-            let region = input.region(Area::StartingAt { x: po.x, y: po.y });
-            setup_integral_image(
-              &mut buf,
-              SOLVE_IMAGE_STRIDE,
-              w,
-              h,
-              w,
-              h,
-              &cdef.slice(po),
-              &cdef.slice(po),
-            );
-            let mut expect = sgrproj_solve_sums(
+    let mut scratch = LrScratch::default();
+    let mut filter_scratch = LrScratch::default();
+    for edges in [0, 1, 4, 5] {
+      for w in [1, 8, 31, 32, 64, 100, 128, 256] {
+        for h in [256, 128, 64, 37, 32, 2, 1] {
+          let unit = unit(w, h, edges);
+          assert!(sgrproj_unit_kernels(&fi, &unit));
+          let cdef = plane::<T>(
+            &mut rng,
+            unit.crop_w + 16,
+            unit.crop_h + 16,
+            bit_depth,
+          );
+          let input = plane::<T>(
+            &mut rng,
+            unit.crop_w + 16,
+            unit.crop_h + 16,
+            bit_depth,
+          );
+          let po = PlaneOffset { x: unit.x as isize, y: unit.y as isize };
+          let region = input.region(Area::StartingAt { x: po.x, y: po.y });
+          let area = Area::Rect {
+            x: unit.x as isize,
+            y: unit.y as isize,
+            width: w,
+            height: h,
+          };
+          setup_integral_image(
+            &mut buf,
+            SOLVE_IMAGE_STRIDE,
+            w,
+            h,
+            w,
+            h,
+            &cdef.slice(po),
+            &cdef.slice(po),
+          );
+          sgrproj_unit_search_load(&fi, &cdef, &unit, &mut scratch);
+          for set in 0..16u8 {
+            let mut expect_sums = sgrproj_solve_sums(
               set,
               &fi,
               &buf,
@@ -2149,18 +2220,62 @@ mod neon_test {
               // Without the radius 2 filter, sgrproj_solve reads only the
               // radius 1 sums. Its radius 2 sums on odd rows use the row
               // above, which the kernels do not reproduce.
-              expect.h[0] = [0.; 2];
-              expect.c[0] = 0.;
+              expect_sums.h[0] = [0.; 2];
+              expect_sums.c[0] = 0.;
             }
-            let got = sgrproj_unit_solve_sums(set, &fi, &region, &cdef, &unit);
-            assert_eq!(
-              expect, got,
-              "{bit_depth}-bit solve set {set} {unit:?}"
+            let xqd =
+              sgrproj_solve(set, &fi, &buf, &region, &cdef.slice(po), w, h);
+            let mut expect = Plane::new(unit.crop_w, unit.crop_h, 0, 0, 0, 0);
+            sgrproj_stripe_filter(
+              set,
+              [xqd.0, xqd.1],
+              &fi,
+              &buf,
+              SOLVE_IMAGE_STRIDE,
+              &cdef.slice(po),
+              &mut expect.region_mut(area),
             );
-            assert_eq!(
-              sgrproj_solve(set, &fi, &buf, &region, &cdef.slice(po), w, h),
-              sgrproj_unit_solve(set, &fi, &region, &cdef, &unit),
+            let mut filtered =
+              Plane::new(unit.crop_w, unit.crop_h, 0, 0, 0, 0);
+            sgrproj_unit_filter(
+              set,
+              [xqd.0, xqd.1],
+              &fi,
+              &cdef,
+              &cdef,
+              &unit,
+              &mut filter_scratch,
+              &mut filtered.region_mut(area),
             );
+
+            let mut got = Plane::new(unit.crop_w, unit.crop_h, 0, 0, 0, 0);
+            let got_xqd = sgrproj_unit_search(
+              set,
+              &fi,
+              &region,
+              &unit,
+              &mut scratch,
+              &mut got.region_mut(area),
+            );
+            let what = format!("{bit_depth}-bit search set {set} {unit:?}");
+            assert_eq!(xqd, got_xqd, "{what}");
+            for r in unit.y..unit.y + h {
+              let cols = unit.x..unit.x + w;
+              let got = &got.row(r as isize)[cols.clone()];
+              assert_eq!(
+                &expect.row(r as isize)[cols.clone()],
+                got,
+                "{what} row {r}"
+              );
+              assert_eq!(
+                &filtered.row(r as isize)[cols],
+                got,
+                "{what} row {r}"
+              );
+            }
+            let got_sums =
+              sgrproj_unit_search_sums(set, &fi, &region, &unit, &mut scratch);
+            assert_eq!(expect_sums, got_sums, "{what}");
           }
         }
       }
@@ -2168,12 +2283,12 @@ mod neon_test {
   }
 
   #[test]
-  fn sgr_solve_8bit() {
-    sgr_solve::<u8>(8, 0x6789_abcd_ef12_3456);
+  fn sgr_search_8bit() {
+    sgr_search::<u8>(8, 0x6789_abcd_ef12_3456);
   }
 
   #[test]
-  fn sgr_solve_10bit() {
-    sgr_solve::<u16>(10, 0x789a_bcde_f123_4567);
+  fn sgr_search_10bit() {
+    sgr_search::<u16>(10, 0x789a_bcde_f123_4567);
   }
 }
