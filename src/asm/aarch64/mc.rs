@@ -618,6 +618,134 @@ cpu_function_lookup_table!(
   [(NEON, Some(rav1e_avg_16bpc_neon))]
 );
 
+#[cfg(test)]
+mod narrow_test {
+  use super::*;
+
+  const MODES: [(FilterMode, FilterMode); 10] = [
+    (REGULAR, REGULAR),
+    (REGULAR, SMOOTH),
+    (REGULAR, SHARP),
+    (SMOOTH, REGULAR),
+    (SMOOTH, SMOOTH),
+    (SMOOTH, SHARP),
+    (SHARP, REGULAR),
+    (SHARP, SMOOTH),
+    (SHARP, SHARP),
+    (BILINEAR, BILINEAR),
+  ];
+
+  /// A padded plane of deterministic pseudo-random samples below
+  /// `1 << bit_depth`, so the filter taps read defined data on every side.
+  fn source<T: Pixel>(bit_depth: usize, seed: u32) -> Plane<T> {
+    let mut plane = Plane::<T>::new(32, 32, 0, 0, 8, 8);
+    let mut state = seed;
+    for s in plane.data.iter_mut() {
+      state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+      *s = T::cast_from((state >> 8) & ((1 << bit_depth) - 1));
+    }
+    plane
+  }
+
+  /// Every 2- and 4-wide block, every filter pair and every subpel phase,
+  /// at every CPU level this machine has, against the Rust reference.
+  /// Compound prediction needs blocks of at least 8x8 luma, so `prep` only
+  /// takes chroma of at least 4x4; dav1d: prep_neon has no 2-wide entry and
+  /// stores four 4-wide rows per pass.
+  fn check<T: Pixel>(bit_depth: usize) {
+    let input = source::<T>(bit_depth, bit_depth as u32);
+    let src = input.slice(PlaneOffset { x: 8, y: 8 });
+    let top = CpuFeatureLevel::default();
+    for &cpu in CpuFeatureLevel::all()
+      .iter()
+      .filter(|&&c| c > CpuFeatureLevel::RUST && c <= top)
+    {
+      for w in [2, 4] {
+        for h in [2, 4, 8, 16] {
+          for (mode_x, mode_y) in MODES {
+            for mx in 0..16 {
+              for my in 0..16 {
+                let mut asm = Plane::<T>::new(16, 16, 0, 0, 0, 0);
+                let mut reference = Plane::<T>::new(16, 16, 0, 0, 0, 0);
+                put_8tap(
+                  &mut asm.as_region_mut(),
+                  src,
+                  w,
+                  h,
+                  mx,
+                  my,
+                  mode_x,
+                  mode_y,
+                  bit_depth,
+                  cpu,
+                );
+                rust::put_8tap(
+                  &mut reference.as_region_mut(),
+                  src,
+                  w,
+                  h,
+                  mx,
+                  my,
+                  mode_x,
+                  mode_y,
+                  bit_depth,
+                  CpuFeatureLevel::RUST,
+                );
+                assert_eq!(
+                  asm.data, reference.data,
+                  "put {w}x{h} {mode_x:?}/{mode_y:?} mx {mx} my {my} \
+                   {bit_depth}-bit {cpu:?}"
+                );
+
+                if w < 4 || h < 4 {
+                  continue;
+                }
+                let mut asm = [0i16; 16 * 16];
+                let mut reference = [0i16; 16 * 16];
+                prep_8tap(
+                  &mut asm, src, w, h, mx, my, mode_x, mode_y, bit_depth, cpu,
+                );
+                rust::prep_8tap(
+                  &mut reference,
+                  src,
+                  w,
+                  h,
+                  mx,
+                  my,
+                  mode_x,
+                  mode_y,
+                  bit_depth,
+                  CpuFeatureLevel::RUST,
+                );
+                assert_eq!(
+                  asm, reference,
+                  "prep {w}x{h} {mode_x:?}/{mode_y:?} mx {mx} my {my} \
+                   {bit_depth}-bit {cpu:?}"
+                );
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn narrow_interpolation_matches_rust_8bit() {
+    check::<u8>(8);
+  }
+
+  #[test]
+  fn narrow_interpolation_matches_rust_10bit() {
+    check::<u16>(10);
+  }
+
+  #[test]
+  fn narrow_interpolation_matches_rust_12bit() {
+    check::<u16>(12);
+  }
+}
+
 #[test]
 fn motion_compensation_abi() {
   let mut dst = [0u16; 64];
