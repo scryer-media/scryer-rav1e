@@ -53,7 +53,7 @@ use crate::serialize::{Deserialize, Serialize};
 use crate::stats::EncoderStats;
 use crate::tiling::*;
 use crate::transform::*;
-use crate::tx_search::{uv_inter_tx_type, TxTypes, MAX_TXB};
+use crate::tx_search::{inter_txb_order, uv_inter_tx_type, TxTypes, MAX_TXB};
 use crate::util::*;
 use crate::warp::{
   find_samples, local_warp_model, warp_plane, warps_chroma, WarpModel,
@@ -3507,49 +3507,47 @@ pub fn write_tx_tree<T: Pixel, W: Writer>(
     0,
   );
 
-  // Transform blocks have one size, so the transform tree is coded in raster
-  // order. `coded` marks the luma transform blocks with coefficients.
+  // Transform blocks have one size. They are coded depth first through the
+  // split tree `write_tx_size_inter` wrote; `coded` marks the luma transform
+  // blocks with coefficients, in raster order.
+  // libaom: pack_txb_tokens
   debug_assert!(bw * bh <= MAX_TXB);
   let mut coded = 0u16;
-  for by in 0..bh {
-    for bx in 0..bw {
-      let tx_bo = TileBlockOffset(BlockOffset {
-        x: tile_bo.0.x + bx * tx_size.width_mi(),
-        y: tile_bo.0.y + by * tx_size.height_mi(),
-      });
-      if tx_bo.0.x >= ts.mi_width || tx_bo.0.y >= ts.mi_height {
-        continue;
-      }
-
-      let po = tx_bo.plane_offset(&ts.input.planes[0].cfg);
-      let (has_coeff, dist) = encode_tx_block(
-        fi,
-        ts,
-        cw,
-        w,
-        0,
-        tile_bo,
-        0,
-        0,
-        tx_bo,
-        luma_mode,
-        tx_size,
-        tx_type.get(by * bw + bx),
-        bsize,
-        po,
-        skip,
-        qidx,
-        ac,
-        IntraParam::AngleDelta(angle_delta_y),
-        rdo_type,
-        need_recon_pixel,
-      );
-      partition_has_coeff |= has_coeff;
-      if by * bw + bx < MAX_TXB {
-        coded |= u16::from(has_coeff) << (by * bw + bx);
-      }
-      tx_dist += dist;
+  for (bx, by) in inter_txb_order(bsize, tx_size) {
+    let tx_bo = TileBlockOffset(BlockOffset {
+      x: tile_bo.0.x + bx * tx_size.width_mi(),
+      y: tile_bo.0.y + by * tx_size.height_mi(),
+    });
+    if tx_bo.0.x >= ts.mi_width || tx_bo.0.y >= ts.mi_height {
+      continue;
     }
+
+    let po = tx_bo.plane_offset(&ts.input.planes[0].cfg);
+    let (has_coeff, dist) = encode_tx_block(
+      fi,
+      ts,
+      cw,
+      w,
+      0,
+      tile_bo,
+      0,
+      0,
+      tx_bo,
+      luma_mode,
+      tx_size,
+      tx_type.get(by * bw + bx),
+      bsize,
+      po,
+      skip,
+      qidx,
+      ac,
+      IntraParam::AngleDelta(angle_delta_y),
+      rdo_type,
+      need_recon_pixel,
+    );
+    partition_has_coeff |= has_coeff;
+    coded |= u16::from(has_coeff) << (by * bw + bx);
+    tx_dist += dist;
   }
 
   if !has_chroma(tile_bo, bsize, xdec, ydec, fi.sequence.chroma_sampling)
@@ -5564,11 +5562,15 @@ pub fn encode_frame<T: Pixel>(
     fs.segmentation = get_initial_segmentation(fi);
     segmentation_optimize(fi, fs);
   }
-  if fi.config.variance_boost || fi.tpl_model.is_some() {
-    fi.sb_quantizers = variance_boost_quantizers(fi, fs).map(Arc::new);
-    fi.delta_q_present =
-      fi.sb_quantizers.as_deref().is_some_and(|sbq| sbq.delta_q);
-  }
+  // Recomputed on every attempt, so a frame coded again never keeps the
+  //  superblock quantizers of an earlier one.
+  fi.sb_quantizers = if fi.config.variance_boost || fi.tpl_model.is_some() {
+    variance_boost_quantizers(fi, fs).map(Arc::new)
+  } else {
+    None
+  };
+  fi.delta_q_present =
+    fi.sb_quantizers.as_deref().is_some_and(|sbq| sbq.delta_q);
   if fi.config.variance_boost {
     if let Some(base) = fi.sb_quantizers.as_deref().map(|sbq| sbq.base_q_idx) {
       // The frame lambda follows the new base quantizer.

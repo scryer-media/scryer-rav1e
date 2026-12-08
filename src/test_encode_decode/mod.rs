@@ -1416,6 +1416,16 @@ mod deep_pyramids {
     enc.bitrate = bitrate;
     enc.tile_cols = 1 << tile_cols_log2;
     enc.tile_rows = 1 << tile_rows_log2;
+    encode_decode_deep_config::<T>(decoder, limit, cuts, enc);
+  }
+
+  /// Encodes the moving clip with `enc` and checks that every packet
+  ///  decodes to the encoder's reconstruction.
+  fn encode_decode_deep_config<T: Pixel>(
+    decoder: &str, limit: usize, cuts: &[usize], enc: EncoderConfig,
+  ) {
+    let (w, h, bit_depth, chroma_sampling) =
+      (enc.width, enc.height, enc.bit_depth, enc.chroma_sampling);
     let cfg = Config::new().with_encoder_config(enc).with_threads(2);
     let mut ctx: Context<T> = cfg.new_context().unwrap();
 
@@ -1572,6 +1582,48 @@ mod deep_pyramids {
       0,
       0,
     );
+  }
+
+  /// Every encoder option of the fork, rate controlled.
+  fn all_options(bitrate: i32) -> EncoderConfig {
+    let mut enc = EncoderConfig::with_speed_preset(2);
+    enc.width = 360;
+    enc.height = 204;
+    enc.bitrate = bitrate;
+    enc.min_key_frame_interval = 0;
+    enc.max_key_frame_interval = 240;
+    enc.switchable_filters = true;
+    enc.temporal_mv = true;
+    enc.ext_partitions = true;
+    enc.temporal_filter = true;
+    enc.quant_matrices = true;
+    enc.coeff_opt = true;
+    enc.variance_boost = true;
+    enc.psy_rd = true;
+    enc.sah_tune = true;
+    enc.eighth_pel = true;
+    enc.film_grain = 8;
+    enc.film_grain_denoise = true;
+    enc.cdef_search = true;
+    enc.tx_search = true;
+    enc.motion_modes = true;
+    enc.restoration_search = Some(crate::encoder::RestorationSearch::Sah);
+    enc.deep_pyramids = true;
+    enc.tpl_recon = true;
+    enc.compound_modes = true;
+    enc.filter_intra = true;
+    enc
+  }
+
+  #[cfg_attr(feature = "decode_test", interpolate_test(aom, "aom"))]
+  #[cfg_attr(feature = "decode_test_dav1d", interpolate_test(dav1d, "dav1d"))]
+  fn bitrate_all_options(decoder: &str) {
+    // The quantizer is the rate control's ceiling, as the command line sets
+    //  it, so frames coded well below it take the high-quantizer transform
+    //  controls, which allow two inter transform splits.
+    let mut enc = all_options(3_000_000);
+    enc.quantizer = 255;
+    encode_decode_deep_config::<u8>(decoder, 9, &[], enc);
   }
 
   #[cfg_attr(feature = "decode_test", interpolate_test(aom, "aom"))]

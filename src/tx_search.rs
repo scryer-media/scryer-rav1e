@@ -16,6 +16,8 @@
 
 use std::mem::MaybeUninit;
 
+use arrayvec::ArrayVec;
+
 use crate::compound::InterBlend;
 use crate::context::*;
 use crate::ec::{Writer, WriterCounter};
@@ -85,6 +87,39 @@ pub fn uv_inter_tx_type(
   } else {
     TxType::DCT_DCT
   }
+}
+
+/// Luma transform blocks of an inter block in coding order, as column and
+/// row in units of `tx_size`.
+///
+/// AV1 `transform_tree` codes them depth first through the `txfm_split`
+/// tree that `write_tx_size_inter` writes, so two splits of a square
+/// transform visit each quadrant in full before the next one, not raster
+/// order.
+// libaom: pack_txb_tokens
+pub fn inter_txb_order(
+  bsize: BlockSize, tx_size: TxSize,
+) -> ArrayVec<(usize, usize), MAX_TXB> {
+  fn visit(
+    node: TxSize, x: usize, y: usize, leaf: TxSize,
+    out: &mut ArrayVec<(usize, usize), MAX_TXB>,
+  ) {
+    if node == leaf {
+      out.push((x / leaf.width_mi(), y / leaf.height_mi()));
+      return;
+    }
+    let split = sub_tx_size_map[node as usize];
+    debug_assert_ne!(split, node);
+    for by in 0..node.height_mi() / split.height_mi() {
+      for bx in 0..node.width_mi() / split.width_mi() {
+        let (cx, cy) = (x + bx * split.width_mi(), y + by * split.height_mi());
+        visit(split, cx, cy, leaf, out);
+      }
+    }
+  }
+  let mut out = ArrayVec::new();
+  visit(max_txsize_rect_lookup[bsize as usize], 0, 0, tx_size, &mut out);
+  out
 }
 
 // SAH: tx_type_group
@@ -328,35 +363,40 @@ fn search_depth<T: Pixel>(
   let mut types = TxTypes::uniform(TxType::DCT_DCT);
   let mut coded = 0u16;
 
-  for by in 0..bh {
-    for bx in 0..bw {
-      let tx_bo = TileBlockOffset(BlockOffset {
-        x: tile_bo.0.x + bx * tx_size.width_mi(),
-        y: tile_bo.0.y + by * tx_size.height_mi(),
-      });
-      if tx_bo.0.x >= ts.mi_width || tx_bo.0.y >= ts.mi_height {
-        continue;
-      }
-      let txb = Txb { tile_bo, bsize, bx, by, tx_bo, tx_size, qidx };
-      let (tx_type, has_coeff, txb_dist) = search_txb(
-        fi,
-        ts,
-        cw,
-        &mut wr,
-        controls,
-        &txb,
-        mode,
-        filter_intra,
-        depth,
-      );
-      types.set(by * bw + bx, tx_type);
-      coded |= u16::from(has_coeff) << (by * bw + bx);
-      dist += txb_dist;
-      // SAH: perform_tx_partitioning, stop a depth that already costs more
-      let rd = compute_rd_cost(fi, wr.tell_frac() - tell, dist);
-      if rd > best_rd {
-        return None;
-      }
+  // Inter transform blocks are coded in the order of the split tree,
+  // intra ones in raster order.
+  let order = if is_inter {
+    inter_txb_order(bsize, tx_size)
+  } else {
+    (0..bh).flat_map(|by| (0..bw).map(move |bx| (bx, by))).collect()
+  };
+  for (bx, by) in order {
+    let tx_bo = TileBlockOffset(BlockOffset {
+      x: tile_bo.0.x + bx * tx_size.width_mi(),
+      y: tile_bo.0.y + by * tx_size.height_mi(),
+    });
+    if tx_bo.0.x >= ts.mi_width || tx_bo.0.y >= ts.mi_height {
+      continue;
+    }
+    let txb = Txb { tile_bo, bsize, bx, by, tx_bo, tx_size, qidx };
+    let (tx_type, has_coeff, txb_dist) = search_txb(
+      fi,
+      ts,
+      cw,
+      &mut wr,
+      controls,
+      &txb,
+      mode,
+      filter_intra,
+      depth,
+    );
+    types.set(by * bw + bx, tx_type);
+    coded |= u16::from(has_coeff) << (by * bw + bx);
+    dist += txb_dist;
+    // SAH: perform_tx_partitioning, stop a depth that already costs more
+    let rd = compute_rd_cost(fi, wr.tell_frac() - tell, dist);
+    if rd > best_rd {
+      return None;
     }
   }
 
@@ -666,4 +706,43 @@ fn txb_residual<'a, T: Pixel>(
   }
   // SAFETY: pixel_diff or fill initialized every value.
   unsafe { slice_assume_init_mut(residual) }
+}
+
+#[cfg(test)]
+mod test {
+  use super::*;
+
+  #[test]
+  fn inter_transform_blocks_follow_the_split_tree() {
+    // Two splits of a square transform code each quadrant in full first.
+    let order = inter_txb_order(BlockSize::BLOCK_64X64, TxSize::TX_16X16);
+    let expected = [
+      (0, 0),
+      (1, 0),
+      (0, 1),
+      (1, 1),
+      (2, 0),
+      (3, 0),
+      (2, 1),
+      (3, 1),
+      (0, 2),
+      (1, 2),
+      (0, 3),
+      (1, 3),
+      (2, 2),
+      (3, 2),
+      (2, 3),
+      (3, 3),
+    ];
+    assert_eq!(order.as_slice(), expected);
+    let order = inter_txb_order(BlockSize::BLOCK_64X32, TxSize::TX_16X16);
+    let expected =
+      [(0, 0), (1, 0), (0, 1), (1, 1), (2, 0), (3, 0), (2, 1), (3, 1)];
+    assert_eq!(order.as_slice(), expected);
+    // One split, or splits along one axis, keep raster order.
+    let order = inter_txb_order(BlockSize::BLOCK_32X32, TxSize::TX_16X16);
+    assert_eq!(order.as_slice(), [(0, 0), (1, 0), (0, 1), (1, 1)]);
+    let order = inter_txb_order(BlockSize::BLOCK_16X64, TxSize::TX_16X16);
+    assert_eq!(order.as_slice(), [(0, 0), (0, 1), (0, 2), (0, 3)]);
+  }
 }
