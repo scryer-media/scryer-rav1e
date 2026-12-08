@@ -286,7 +286,8 @@ impl<T: Pixel, W: Writer> PartitionSearch<'_, '_, '_, T, W> {
       size,
       bo,
       &mode,
-      RDOType::PixelDistRealRate,
+      // A leaf codes its chosen mode, as the bottom-up search does.
+      RDOType::Encode,
       stats,
     );
     for plane in &mut self.ts.rec.planes {

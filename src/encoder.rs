@@ -92,6 +92,9 @@ pub struct ReferenceFrame<T: Pixel> {
   pub(crate) temporal_counts: [usize; 3],
   pub output_frameno: u64,
   pub segmentation: SegmentationState,
+  /// Percentage of an inter frame's area coded intra, when coefficient
+  /// optimisation measured it.
+  pub(crate) intra_coded_area: Option<u8>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -352,6 +355,8 @@ impl Sequence {
 pub struct FrameState<T: Pixel> {
   pub sb_size_log2: usize,
   pub input: Arc<Frame<T>>,
+  // The packet uses this source after its coded reconstruction is complete.
+  pub(crate) unfiltered_input: Option<Arc<Frame<T>>>,
   pub input_hres: Arc<Plane<T>>, // half-resolution version of input luma
   pub input_qres: Arc<Plane<T>>, // quarter-resolution version of input luma
   pub rec: Arc<Frame<T>>,
@@ -366,6 +371,7 @@ pub struct FrameState<T: Pixel> {
   pub frame_me_stats: RefMEStats,
   pub(crate) saved_field: Option<Arc<crate::temporal_mv::SavedField>>,
   pub enc_stats: EncoderStats,
+  pub(crate) intra_coded_area: Option<u8>,
 }
 
 impl<T: Pixel> FrameState<T> {
@@ -396,6 +402,7 @@ impl<T: Pixel> FrameState<T> {
     Self {
       sb_size_log2: fi.sb_size_log2(),
       input: frame,
+      unfiltered_input: None,
       input_hres: Arc::new(hres),
       input_qres: Arc::new(qres),
       rec,
@@ -408,6 +415,7 @@ impl<T: Pixel> FrameState<T> {
       frame_me_stats: me_stats,
       enc_stats: Default::default(),
       saved_field: Default::default(),
+      intra_coded_area: None,
     }
   }
 
@@ -431,6 +439,7 @@ impl<T: Pixel> FrameState<T> {
     Self {
       sb_size_log2: fi.sb_size_log2(),
       input: frame,
+      unfiltered_input: None,
       input_hres: Arc::new(hres),
       input_qres: Arc::new(qres),
       rec: Arc::new(Frame::new(
@@ -453,6 +462,7 @@ impl<T: Pixel> FrameState<T> {
       },
       enc_stats: Default::default(),
       saved_field: Default::default(),
+      intra_coded_area: None,
     }
   }
 
@@ -625,6 +635,7 @@ pub struct FrameInvariants<T: Pixel> {
   pub ref_frame_sign_bias: [bool; INTER_REFS_PER_FRAME],
   pub rec_buffer: ReferenceFramesSet<T>,
   pub base_q_idx: u8,
+  pub(crate) qm_levels: [u8; 3],
   pub dc_delta_q: [i8; 3],
   pub ac_delta_q: [i8; 3],
   pub lambda: f64,
@@ -680,6 +691,11 @@ pub struct CodedFrameData<T: Pixel> {
   pub activity_mask: ActivityMask,
   /// Combined metric of activity and distortion
   pub spatiotemporal_scores: Box<[DistortionScale]>,
+  /// Coefficient optimisation lambda factors (1/128) for each 64x64 block,
+  /// or empty for none.
+  pub(crate) sb_lambda_factors: Box<[u8]>,
+  /// Coefficient optimisation raises lambda when references are mostly inter.
+  pub(crate) ref_intra_lambda: bool,
 }
 
 impl<T: Pixel> CodedFrameData<T> {
@@ -708,6 +724,8 @@ impl<T: Pixel> CodedFrameData<T> {
       .into_boxed_slice(),
       activity_mask: Default::default(),
       spatiotemporal_scores: Default::default(),
+      sb_lambda_factors: Box::new([]),
+      ref_intra_lambda: false,
     }
   }
 
@@ -880,6 +898,10 @@ impl<T: Pixel> FrameInvariants<T> {
       ref_frame_sign_bias: [false; INTER_REFS_PER_FRAME],
       rec_buffer: ReferenceFramesSet::new(),
       base_q_idx: config.quantizer as u8,
+      qm_levels: quant_matrix_levels(
+        config.quantizer as u8,
+        config.quant_matrices,
+      ),
       dc_delta_q: [0; 3],
       ac_delta_q: [0; 3],
       lambda: 0.0,
@@ -1150,6 +1172,7 @@ impl<T: Pixel> FrameInvariants<T> {
       ref_frame_sign_bias: self.ref_frame_sign_bias,
       rec_buffer: self.rec_buffer.clone(),
       base_q_idx: self.base_q_idx,
+      qm_levels: self.qm_levels,
       dc_delta_q: self.dc_delta_q,
       ac_delta_q: self.ac_delta_q,
       lambda: self.lambda,
@@ -1219,6 +1242,8 @@ impl<T: Pixel> FrameInvariants<T> {
 
   pub fn set_quantizers(&mut self, qps: &QuantizerParameters) {
     self.base_q_idx = qps.ac_qi[0];
+    self.qm_levels =
+      quant_matrix_levels(self.base_q_idx, self.config.quant_matrices);
     let base_q_idx = self.base_q_idx as i32;
     for pi in 0..3 {
       self.dc_delta_q[pi] = (qps.dc_qi[pi] as i32 - base_q_idx) as i8;
@@ -1370,6 +1395,281 @@ pub(crate) fn get_qidx<T: Pixel>(
     qidx = clamp((qidx as i16) + delta, 0, 255) as u8;
   }
   qidx
+}
+
+/// 4x4 units across a 64x64 block.
+const B64_IN_MI: usize = 16;
+
+/// The first forward reference and the nearest backward one.
+fn coeff_opt_refs<T: Pixel>(fi: &FrameInvariants<T>) -> [Option<usize>; 2] {
+  // SAH: get_ref_intra_percentage reads the first reference of each list.
+  let order = |i: usize| {
+    fi.rec_buffer.frames[fi.ref_frames[i] as usize]
+      .as_ref()
+      .map(|r| fi.sequence.get_relative_dist(r.order_hint, fi.order_hint))
+  };
+  let last = order(0).map(|_| 0);
+  let backward = (0..INTER_REFS_PER_FRAME)
+    .filter_map(|i| order(i).filter(|&d| d > 0).map(|d| (d, i)))
+    .min()
+    .map(|(_, i)| i);
+  [last, backward]
+}
+
+/// Per 64x64 lambda factors from the variance of motion search costs.
+// SAH: svt_av1_generate_b64_me_qindex_map, update_lambda.
+fn me_lambda_factors(base_q_idx: u8, variances: &[u64]) -> Box<[u8]> {
+  if variances.is_empty() {
+    return Box::new([]);
+  }
+  let count = variances.len() as i64;
+  let avg = variances.iter().map(|&v| v as i64).sum::<i64>() / count;
+  let min = variances.iter().copied().min().unwrap() as i64;
+  let max = variances.iter().copied().max().unwrap() as i64;
+  let base = i64::from(base_q_idx);
+  let (lo, hi) = ((base - 9 * 4 + 1).max(1), (base + 9 * 4 - 1).min(255));
+  variances
+    .iter()
+    .map(|&v| {
+      let diff = v as i64 - avg;
+      let offset = match diff.signum() {
+        -1 => -8 * diff / (min - avg),
+        1 => 8 * diff / (max - avg),
+        _ => 0,
+      };
+      let qdiff = (base + offset).clamp(lo, hi) - base;
+      match qdiff {
+        ..=-4 => 100,
+        -3..=-1 => 115,
+        1..=4 => 135,
+        5.. => 150,
+        0 => 128,
+      }
+    })
+    .collect()
+}
+
+/// The variance of the finest motion search costs in each 64x64 block.
+// SAH: compute_distortion. Each cost is the lower of the first reference of
+// each list.
+fn me_cost_variances<T: Pixel>(
+  fi: &FrameInvariants<T>, fs: &FrameState<T>, refs: [Option<usize>; 2],
+) -> Vec<u64> {
+  let stats = fs.frame_me_stats.read().expect("poisoned lock");
+  // The search stores a physical reference under its first reference type.
+  let first_type = |i: usize| {
+    (0..=i).find(|&j| fi.ref_frames[j] == fi.ref_frames[i]).unwrap()
+  };
+  let lists: ArrayVec<&FrameMEStats, 2> =
+    refs.iter().flatten().map(|&i| &stats[first_type(i)]).collect();
+  // The search ends at 16x16 blocks.
+  const STEP: usize = 4;
+  let (cols, rows) =
+    (fi.w_in_b.div_ceil(B64_IN_MI), fi.h_in_b.div_ceil(B64_IN_MI));
+  let mut variances = Vec::with_capacity(cols * rows);
+  let mut costs = ArrayVec::<u64, 16>::new();
+  for by in 0..rows {
+    for bx in 0..cols {
+      costs.clear();
+      for y in
+        (by * B64_IN_MI..((by + 1) * B64_IN_MI).min(fi.h_in_b)).step_by(STEP)
+      {
+        for x in
+          (bx * B64_IN_MI..((bx + 1) * B64_IN_MI).min(fi.w_in_b)).step_by(STEP)
+        {
+          costs.push(
+            lists
+              .iter()
+              .map(|s| u64::from(s[y][x].normalized_sad))
+              .min()
+              .unwrap_or(0),
+          );
+        }
+      }
+      let n = costs.len() as u64;
+      let mean = costs.iter().sum::<u64>() / n;
+      variances.push(
+        costs
+          .iter()
+          .map(|&c| (c as i64 - mean as i64).pow(2) as u64)
+          .sum::<u64>()
+          / n,
+      );
+    }
+  }
+  variances
+}
+
+/// The percentage of intra area in the nearest references, skipping intra
+/// frames.
+// SAH: get_ref_intra_percentage.
+fn ref_intra_percentage<T: Pixel>(
+  fi: &FrameInvariants<T>, refs: [Option<usize>; 2],
+) -> u8 {
+  if fi.intra_only {
+    return 100;
+  }
+  let areas: ArrayVec<u32, 2> = refs
+    .iter()
+    .flatten()
+    .filter_map(|&i| {
+      fi.rec_buffer.frames[fi.ref_frames[i] as usize]
+        .as_ref()?
+        .intra_coded_area
+    })
+    .map(u32::from)
+    .collect();
+  if areas.is_empty() {
+    0
+  } else {
+    (areas.iter().sum::<u32>() / areas.len() as u32) as u8
+  }
+}
+
+/// Collect the statistics that modulate the coefficient optimisation lambda.
+fn prepare_coeff_opt_lambda<T: Pixel>(
+  fi: &mut FrameInvariants<T>, fs: &FrameState<T>,
+) {
+  let refs = coeff_opt_refs(fi);
+  // SAH: svt_aom_mode_decision_configure_sb. A base layer frame with temporal
+  // statistics keys lambda to its own quantizer, which here is the frame's.
+  let me_path =
+    !fi.intra_only && !(fi.pyramid_level == 0 && fi.config.temporal_rdo());
+  let factors = if me_path {
+    me_lambda_factors(fi.base_q_idx, &me_cost_variances(fi, fs, refs))
+  } else {
+    Box::new([])
+  };
+  // SAH: av1_lambda_assign_md.
+  let ref_intra = fi.pyramid_level > 0 && ref_intra_percentage(fi, refs) < 50;
+  let data = fi.coded_frame_data.as_mut().unwrap();
+  data.sb_lambda_factors = factors;
+  data.ref_intra_lambda = ref_intra;
+}
+
+fn coeff_opt_lambda<T: Pixel>(
+  fi: &FrameInvariants<T>, bo: PlaneBlockOffset, width: usize, height: usize,
+  plane: usize,
+) -> u64 {
+  // SAH: svt_aom_compute_rd_mult_based_on_qindex.
+  let depth = fi.sequence.bit_depth;
+  // SAH: reset_enc_dec. Segmentation alters quantization but not the picture lambda.
+  let q = f64::from(dc_q(fi.base_q_idx, 0, depth).get());
+  let base = if fi.intra_only {
+    3.3
+  } else if fi.pyramid_level == 0 {
+    3.25
+  } else {
+    3.2
+  };
+  let mut lambda = ((base + 0.0015 * q) * q * q) as u64;
+  let shift = 2 * (depth - 8);
+  lambda = ((lambda + ((1 << shift) >> 1)) >> shift).clamp(1, i32::MAX as u64);
+  // SAH: update_lambda, svt_aom_lambda_assign. Shown leaf pictures use LF_UPDATE.
+  let leaf = !fi.intra_only && fi.pyramid_level != 0 && fi.show_frame;
+  let factor =
+    [[150, 180], [128, 144]][usize::from(depth != 8)][usize::from(leaf)];
+  lambda = (lambda * factor) >> 7;
+  if let Some(data) = fi.coded_frame_data.as_ref() {
+    // SAH: update_lambda. Each 64x64 block's motion search statistics.
+    if !data.sb_lambda_factors.is_empty() {
+      let cols = fi.w_in_b.div_ceil(B64_IN_MI);
+      let index = (bo.0.y / B64_IN_MI) * cols + bo.0.x / B64_IN_MI;
+      lambda = (lambda * u64::from(data.sb_lambda_factors[index])) >> 7;
+    }
+    // SAH: av1_lambda_assign_md.
+    if data.ref_intra_lambda {
+      lambda = (lambda * 138) >> 7;
+    }
+  }
+  if depth == 10 {
+    lambda *= 16;
+  }
+  let temporal_rdo = fi.config.temporal_rdo();
+  let activity_rdo = plane == 0 && fi.config.tune == Tune::Psychovisual;
+  if (temporal_rdo || activity_rdo) && width != 0 && height != 0 {
+    // SAH: svt_aom_set_tuned_blk_lambda, aom_av1_set_ssim_rdmult.
+    // Use the native 8x8 distortion factors covered by this transform.
+    // Their reciprocals scale lambda. The chroma pixel metric uses SSE.
+    let data = fi.coded_frame_data.as_ref().unwrap();
+    let x0 = bo.0.x >> IMPORTANCE_BLOCK_TO_BLOCK_SHIFT;
+    let y0 = bo.0.y >> IMPORTANCE_BLOCK_TO_BLOCK_SHIFT;
+    let x1 = ((bo.0.x << MI_SIZE_LOG2) + width)
+      .div_ceil(IMPORTANCE_BLOCK_SIZE)
+      .min(data.w_in_imp_b);
+    let y1 = ((bo.0.y << MI_SIZE_LOG2) + height)
+      .div_ceil(IMPORTANCE_BLOCK_SIZE)
+      .min(data.h_in_imp_b);
+    let count = (x1 - x0) * (y1 - y0);
+    if count != 0 {
+      let mut temporal = 0.0;
+      let mut activity = 0.0;
+      for y in y0..y1 {
+        for x in x0..x1 {
+          let index = y * data.w_in_imp_b + x;
+          if temporal_rdo {
+            temporal -= f64::from(data.distortion_scales[index]).ln();
+          }
+          if activity_rdo {
+            activity -= f64::from(data.activity_scales[index]).ln();
+          }
+        }
+      }
+      lambda =
+        (lambda as f64 * (temporal / count as f64).exp()).round() as u64;
+      lambda =
+        (lambda as f64 * (activity / count as f64).exp()).round() as u64;
+    }
+  }
+  lambda
+}
+
+fn tx_coefficient_distortion<T: Coefficient, const WIDE: bool>(
+  coeffs: &[T], reconstructed: &[T], scale_bits: usize,
+) -> u64 {
+  let square_error = |a: i32, b: i32| {
+    if WIDE {
+      u64::from(a.abs_diff(b)).pow(2)
+    } else {
+      // Preserve the signed 32-bit products used in existing bitstreams.
+      let difference = a.wrapping_sub(b);
+      difference.wrapping_mul(difference) as u64
+    }
+  };
+  let coded = coeffs
+    .iter()
+    .zip(reconstructed)
+    .map(|(&a, &b)| square_error(i32::cast_from(a), i32::cast_from(b)));
+  // The transform packs the coded rectangle first. Any remaining original
+  // coefficients lie outside the coded extent and reconstruct as zero.
+  let tail = coeffs[reconstructed.len()..]
+    .iter()
+    .map(|&a| square_error(i32::cast_from(a), 0));
+  let rounding = 1 << (scale_bits - 1);
+  coded.chain(tail).fold(rounding, u64::wrapping_add) >> scale_bits
+}
+
+fn qm_tx_distortion<T: Coefficient>(
+  coeffs: &[T], reconstructed: &[T], matrix: Option<&[u8]>, tx_size: TxSize,
+  scale_bits: usize,
+) -> u64 {
+  // SAH: svt_av1_init_qmpsnr_weights. The outer metric indexes the DCT scan
+  // by column-major coefficient position, including rectangular transforms.
+  let scan = crate::scan_order::av1_scan_orders[tx_size as usize]
+    [TxType::DCT_DCT as usize]
+    .scan;
+  let mut distortion = 0;
+  for (pos, (&c, &r)) in coeffs.iter().zip(reconstructed).enumerate() {
+    let error = i64::from(i32::cast_from(c)) - i64::from(i32::cast_from(r));
+    let weight = i64::from(forward_weight(matrix, usize::from(scan[pos])));
+    // SAH: svt_qm_full_distortion_c. Round each weighted squared error.
+    distortion += ((error * weight).unsigned_abs().pow(2) + 512) >> 10;
+  }
+  // SAH: tx_type_search. Uncoded quadrants contribute their energy.
+  for &c in &coeffs[reconstructed.len()..] {
+    distortion += i64::from(i32::cast_from(c)).unsigned_abs().pow(2);
+  }
+  distortion >> scale_bits
 }
 
 /// For a transform block,
@@ -1532,18 +1832,68 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
   // SAFETY: forward_transform initialized coeffs
   let coeffs = unsafe { slice_assume_init_mut(coeffs) };
 
-  let eob = ts.qc.quantize(coeffs, qcoeffs, tx_size, tx_type);
+  let matrix = if fi.qm_levels[p] < 15 && tx_type < TxType::IDTX {
+    quant_matrix(fi.qm_levels[p], p != 0, tx_size)
+  } else {
+    None
+  };
+  let frame_clipped_txw = (((fi.w_in_b - frame_bo.0.x) << MI_SIZE_LOG2)
+    >> xdec)
+    .min(tx_size.width());
+  let frame_clipped_txh = (((fi.h_in_b - frame_bo.0.y) << MI_SIZE_LOG2)
+    >> ydec)
+    .min(tx_size.height());
+  let optimize =
+    fi.config.coeff_opt && qidx != 0 && tx_type != TxType::WHT_WHT;
+  let eob = if optimize {
+    let rate = || {
+      cw.coeff_rate_model(
+        w,
+        p,
+        tx_bo,
+        mode,
+        tx_size,
+        tx_type,
+        plane_bsize,
+        xdec,
+        ydec,
+        fi.use_reduced_tx_set,
+        frame_clipped_txw,
+        frame_clipped_txh,
+      )
+    };
+    let lambda = coeff_opt_lambda(
+      fi,
+      frame_bo,
+      visible_tx_w << xdec,
+      visible_tx_h << ydec,
+      p,
+    );
+    ts.qc.quantize_optimized(
+      coeffs,
+      qcoeffs,
+      tx_size,
+      tx_type,
+      matrix,
+      fi.sequence.bit_depth,
+      lambda,
+      !mode.is_intra(),
+      p != 0,
+      rdo_type == RDOType::Encode,
+      rate,
+    )
+  } else if let Some(matrix) = matrix {
+    ts.qc.quantize_with_matrix(coeffs, qcoeffs, tx_size, tx_type, Some(matrix))
+  } else {
+    ts.qc.quantize(coeffs, qcoeffs, tx_size, tx_type)
+  };
 
-  let has_coeff = if need_recon_pixel || rdo_type.needs_coeff_rate() {
+  let has_coeff = if optimize
+    || need_recon_pixel
+    || rdo_type.needs_coeff_rate()
+  {
     debug_assert!((((fi.w_in_b - frame_bo.0.x) << MI_SIZE_LOG2) >> xdec) >= 4);
     debug_assert!((((fi.h_in_b - frame_bo.0.y) << MI_SIZE_LOG2) >> ydec) >= 4);
-    let frame_clipped_txw: usize =
-      (((fi.w_in_b - frame_bo.0.x) << MI_SIZE_LOG2) >> xdec)
-        .min(tx_size.width());
-    let frame_clipped_txh: usize =
-      (((fi.h_in_b - frame_bo.0.y) << MI_SIZE_LOG2) >> ydec)
-        .min(tx_size.height());
-
     cw.write_coeffs_lv_map(
       w,
       p,
@@ -1565,23 +1915,47 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
   };
 
   // Reconstruct
-  dequantize(
-    qidx,
-    qcoeffs,
-    eob,
-    rcoeffs,
-    tx_size,
-    fi.sequence.bit_depth,
-    fi.dc_delta_q[p],
-    fi.ac_delta_q[p],
-    fi.cpu_feature_level,
-  );
+  if optimize {
+    ts.qc.dequantize_optimized(
+      qcoeffs,
+      rcoeffs,
+      matrix,
+      fi.sequence.bit_depth,
+    );
+  } else if let Some(matrix) = matrix {
+    crate::quantize::rust::dequantize_with_matrix(
+      qidx,
+      qcoeffs,
+      eob,
+      rcoeffs,
+      tx_size,
+      fi.sequence.bit_depth,
+      fi.dc_delta_q[p],
+      fi.ac_delta_q[p],
+      fi.cpu_feature_level,
+      Some(matrix),
+    );
+  } else {
+    dequantize(
+      qidx,
+      qcoeffs,
+      eob,
+      rcoeffs,
+      tx_size,
+      fi.sequence.bit_depth,
+      fi.dc_delta_q[p],
+      fi.ac_delta_q[p],
+      fi.cpu_feature_level,
+    );
+  }
   // SAFETY: dequantize initialized rcoeffs
   let rcoeffs = unsafe { slice_assume_init_mut(rcoeffs) };
 
+  let flat_qm_plane =
+    rdo_type == RDOType::QmTxDistRealRate && fi.qm_levels[p] == 15;
   if eob == 0 {
     // All zero coefficients is a no-op
-  } else if !fi.use_tx_domain_distortion || need_recon_pixel {
+  } else if !fi.use_tx_domain_distortion || need_recon_pixel || flat_qm_plane {
     inverse_transform_add(
       rcoeffs,
       &mut rec.subregion_mut(area),
@@ -1593,48 +1967,39 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
     );
   }
 
-  let tx_dist =
-    if rdo_type.needs_tx_dist() && visible_tx_w != 0 && visible_tx_h != 0 {
-      // Store tx-domain distortion of this block
-      // rcoeffs above 32 rows/cols aren't held in the array, because they are
-      // always 0. The first 32x32 is stored first in coeffs so we can iterate
-      // over coeffs and rcoeffs for the first 32 rows/cols. For the
-      // coefficients above 32 rows/cols, we iterate over the rest of coeffs
-      // with the assumption that rcoeff coefficients are zero.
-      let mut raw_tx_dist = coeffs
-        .iter()
-        .zip(rcoeffs.iter())
-        .map(|(&a, &b)| {
-          let c = i32::cast_from(a) - i32::cast_from(b);
-          (c * c) as u64
-        })
-        .sum::<u64>()
-        + coeffs[rcoeffs.len()..]
-          .iter()
-          .map(|&a| {
-            let c = i32::cast_from(a);
-            (c * c) as u64
-          })
-          .sum::<u64>();
-
-      let tx_dist_scale_bits = 2 * (3 - get_log_tx_scale(tx_size));
-      let tx_dist_scale_rounding_offset = 1 << (tx_dist_scale_bits - 1);
-
-      raw_tx_dist =
-        (raw_tx_dist + tx_dist_scale_rounding_offset) >> tx_dist_scale_bits;
-
-      if rdo_type == RDOType::TxDistEstRate {
-        // look up rate and distortion in table
-        let estimated_rate =
-          estimate_rate(fi.base_q_idx, tx_size, raw_tx_dist);
-        w.add_bits_frac(estimated_rate as u32);
-      }
-
-      let bias = distortion_scale(fi, ts.to_frame_block_offset(tx_bo), bsize);
-      RawDistortion::new(raw_tx_dist) * bias * fi.dist_scale[p]
+  let tx_dist = if rdo_type.needs_tx_dist()
+    && !flat_qm_plane
+    && visible_tx_w != 0
+    && visible_tx_h != 0
+  {
+    let scale_bits = 2 * (3 - get_log_tx_scale(tx_size));
+    let raw_tx_dist = if rdo_type == RDOType::QmTxDistRealRate {
+      qm_tx_distortion(coeffs, rcoeffs, matrix, tx_size, scale_bits)
+    } else if fi.config.coeff_opt {
+      tx_coefficient_distortion::<_, true>(coeffs, rcoeffs, scale_bits)
     } else {
-      ScaledDistortion::zero()
+      tx_coefficient_distortion::<_, false>(coeffs, rcoeffs, scale_bits)
     };
+
+    if rdo_type == RDOType::TxDistEstRate && !optimize {
+      // look up rate and distortion in table
+      let estimated_rate = estimate_rate(fi.base_q_idx, tx_size, raw_tx_dist);
+      w.add_bits_frac(estimated_rate as u32);
+    }
+
+    let bias = if rdo_type == RDOType::QmTxDistRealRate {
+      let footprint = BlockSize::from_width_and_height(
+        tx_size.width() << xdec,
+        tx_size.height() << ydec,
+      );
+      spatiotemporal_scale(fi, frame_bo, footprint)
+    } else {
+      distortion_scale(fi, frame_bo, bsize)
+    };
+    RawDistortion::new(raw_tx_dist) * bias * fi.dist_scale[p]
+  } else {
+    ScaledDistortion::zero()
+  };
 
   (has_coeff, tx_dist)
 }
@@ -2592,7 +2957,7 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
       true,
     );
   }
-  let rdo_type = RDOType::PixelDistRealRate;
+  let rdo_type = RDOType::Encode;
   let mut rd_cost = f64::MAX;
   let mut best_rd = f64::MAX;
   let mut rdo_output = PartitionGroupParameters {
@@ -3125,7 +3490,7 @@ fn encode_partition_topdown<T: Pixel, W: Writer>(
         tx_type,
         mode_context,
         &mv_stack,
-        RDOType::PixelDistRealRate,
+        RDOType::Encode,
         true,
         Some(enc_stats),
       );
@@ -3370,6 +3735,14 @@ fn encode_tile_group<T: Pixel>(
   }
   for tile_stats in stats {
     fs.enc_stats += &tile_stats;
+  }
+  if fi.config.coeff_opt && !fi.intra_only {
+    // SAH: update_b counts the intra area for later frames' lambda.
+    let intra = (0..blocks.rows)
+      .map(|y| blocks[y].iter().filter(|b| !b.is_inter()).count())
+      .sum::<usize>();
+    fs.intra_coded_area =
+      Some((100 * intra / (blocks.rows * blocks.cols)) as u8);
   }
   #[cfg(test)]
   for y in 0..blocks.rows {
@@ -4074,6 +4447,9 @@ pub fn encode_frame<T: Pixel>(
     fs.segmentation = get_initial_segmentation(fi);
     segmentation_optimize(fi, fs);
   }
+  if fi.config.coeff_opt {
+    prepare_coeff_opt_lambda(fi, fs);
+  }
   let (tile_group, fixed_filter) = encode_tile_group(fi, fs, inter_cfg);
   if fi.frame_type.has_inter() {
     fs.enc_stats.interp_frame_counts
@@ -4117,6 +4493,10 @@ pub fn encode_frame<T: Pixel>(
   buf2.clear();
 
   packet.write_all(&tile_group).unwrap();
+  // libaom: denoise_and_encode keeps the displayed source for quality metrics.
+  if let Some(original) = fs.unfiltered_input.take() {
+    fs.input = original;
+  }
   packet
 }
 
@@ -4139,6 +4519,7 @@ pub fn update_rec_buffer<T: Pixel>(
     temporal_counts: fs.enc_stats.temporal_counts,
     output_frameno,
     segmentation: fs.segmentation,
+    intra_coded_area: fs.intra_coded_area,
   });
   for i in 0..REF_FRAMES {
     if (fi.refresh_frame_flags & (1 << i)) != 0 {
@@ -4162,6 +4543,132 @@ mod test {
     for mixed in [3, 5, 6, 7] {
       assert_eq!(unanimous_interp_filter(mixed), None);
     }
+  }
+
+  #[test]
+  fn coeff_opt_outer_qm_distortion_matches_reference() {
+    // SAH: svt_av1_init_qmpsnr_weights, svt_qm_full_distortion_c, tx_type_search.
+    // Reference outputs include the unweighted energy outside the coded extent.
+    for (tx, expected) in [
+      (TxSize::TX_4X8, [568, 518]),
+      (TxSize::TX_16X32, [31_269, 28_932]),
+      (TxSize::TX_16X64, [4_594_863, 4_592_526]),
+      (TxSize::TX_64X16, [4_594_863, 4_592_526]),
+      (TxSize::TX_64X64, [109_603_438, 109_582_503]),
+    ] {
+      let c: Vec<i32> =
+        (0..tx.area()).map(|i| (i as i32 * 991) % 1307 - 653).collect();
+      let coded = tx.width().min(32) * tx.height().min(32);
+      let r: Vec<i32> = c[..coded].iter().map(|v| v / 67 * 65).collect();
+      for (plane, result) in expected.into_iter().enumerate() {
+        let m = quant_matrix(7, plane != 0, tx);
+        assert_eq!(
+          qm_tx_distortion(&c, &r, m, tx, 2 * (3 - get_log_tx_scale(tx))),
+          result
+        );
+      }
+    }
+  }
+
+  #[test]
+  fn coeff_opt_lambda_uses_transform_cells_and_plane_metric() {
+    let mut config = EncoderConfig::with_speed_preset(2);
+    config.width = 17;
+    config.height = 8;
+    config.tune = Tune::Psychovisual;
+    config.speed_settings.transform.tx_domain_distortion = false;
+    let sequence = Arc::new(Sequence::new(&config));
+    let mut fi = FrameInvariants::<u8>::new_key_frame(
+      Arc::new(config),
+      sequence,
+      0,
+      Box::new([]),
+    );
+    fi.base_q_idx = 100;
+    let bo = |x| PlaneBlockOffset(BlockOffset { x, y: 0 });
+    let base = coeff_opt_lambda(&fi, bo(0), 8, 8, 0);
+    let data = fi.coded_frame_data.as_mut().unwrap();
+    data.distortion_scales[1] = DistortionScale::from(4.0);
+    data.activity_scales[1] = DistortionScale::from(2.0);
+    assert_eq!(coeff_opt_lambda(&fi, bo(0), 8, 8, 0), base);
+    let temporal = (base as f64 / 4.0).round();
+    assert_eq!(coeff_opt_lambda(&fi, bo(2), 8, 8, 1), temporal as u64);
+    assert_eq!(
+      coeff_opt_lambda(&fi, bo(2), 8, 8, 0),
+      (temporal / 2.0).round() as u64
+    );
+    // A subsampled plane's 8x4 transform covers two luma importance cells.
+    assert_eq!(coeff_opt_lambda(&fi, bo(0), 16, 8, 1), (base + 1) / 2);
+    assert_eq!(coeff_opt_lambda(&fi, bo(4), 1, 8, 0), base);
+    assert_eq!(coeff_opt_lambda(&fi, bo(4), 0, 8, 0), base);
+  }
+
+  #[test]
+  fn coeff_opt_me_lambda_factors_follow_cost_variance() {
+    assert!(me_lambda_factors(100, &[]).is_empty());
+    assert_eq!(&*me_lambda_factors(100, &[7, 7, 7]), &[128, 128, 128]);
+    // Mean 100: offsets -8, -5, -4, -1, +8 scale toward each extreme.
+    let factors = me_lambda_factors(100, &[0, 30, 50, 80, 400, 40]);
+    assert_eq!(&*factors, &[100, 100, 100, 115, 150, 100]);
+    // Mean 100: offsets -8, -2, 0, +3, +8.
+    let factors = me_lambda_factors(100, &[0, 75, 100, 140, 185]);
+    assert_eq!(&*factors, &[100, 115, 128, 135, 150]);
+    // The offset is clamped at the bottom of the quantizer range.
+    assert_eq!(&*me_lambda_factors(2, &[0, 10]), &[115, 150]);
+  }
+
+  #[test]
+  fn coeff_opt_sb_lambda_scales_each_64x64_block() {
+    let mut config = EncoderConfig::with_speed_preset(2);
+    config.width = 128;
+    config.height = 64;
+    config.tune = Tune::Psnr;
+    let sequence = Arc::new(Sequence::new(&config));
+    let mut fi = FrameInvariants::<u8>::new_key_frame(
+      Arc::new(config),
+      sequence,
+      0,
+      Box::new([]),
+    );
+    fi.base_q_idx = 100;
+    let bo = |x| PlaneBlockOffset(BlockOffset { x, y: 0 });
+    let base = coeff_opt_lambda(&fi, bo(0), 8, 8, 0);
+    let data = fi.coded_frame_data.as_mut().unwrap();
+    data.sb_lambda_factors = Box::new([128, 150]);
+    assert_eq!(coeff_opt_lambda(&fi, bo(15), 8, 8, 0), base);
+    assert_eq!(coeff_opt_lambda(&fi, bo(16), 8, 8, 0), (base * 150) >> 7);
+    fi.coded_frame_data.as_mut().unwrap().ref_intra_lambda = true;
+    assert_eq!(coeff_opt_lambda(&fi, bo(0), 8, 8, 0), (base * 138) >> 7);
+    assert_eq!(
+      coeff_opt_lambda(&fi, bo(16), 8, 8, 2),
+      (((base * 150) >> 7) * 138) >> 7
+    );
+  }
+
+  #[test]
+  fn tx_distortion_12bit_large_coefficients() {
+    let coeffs = [-42_000i32, 65_536, -60_000];
+    let reconstructed = [8_000, 0];
+    let legacy = tx_coefficient_distortion::<i32, false>;
+    let wide = tx_coefficient_distortion::<i32, true>;
+    // The coded errors are -50_000 and 65_536. The implicit tail is -60_000.
+    assert_eq!(legacy(&coeffs, &reconstructed, 2), 4_611_686_017_804_904_256);
+    assert_eq!(wide(&coeffs, &reconstructed, 2), 2_598_741_824);
+    // The signed 32-bit products sum to -1. Rounding wraps before the shift.
+    let near_wrap = [65_535, 256, 255, 22, 5];
+    assert_eq!(legacy(&near_wrap, &[0], 2), 0);
+    assert_eq!(wide(&near_wrap, &[0], 2), 1_073_741_824);
+
+    // Verify the legacy score survives both consumers of transform distortion.
+    let score = legacy(&coeffs, &reconstructed, 6);
+    assert_eq!(
+      DistortionScale::default().mul_u64(score),
+      1_125_899_867_937_396
+    );
+    assert_eq!(
+      estimate_rate(0, TxSize::TX_4X4, score),
+      15_762_600_643_825_255
+    );
   }
 
   #[test]

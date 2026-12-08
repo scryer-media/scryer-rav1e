@@ -96,9 +96,18 @@ pub struct EncoderConfig {
   /// Search frame-level CDEF strengths and damping on the deblocked picture.
   #[cfg_attr(feature = "serialize", serde(default))]
   pub cdef_search: bool,
+  /// Apply motion-compensated temporal filtering to reference pictures.
+  #[cfg_attr(feature = "serialize", serde(default))]
+  pub temporal_filter: bool,
   /// Search and signal separate vertical and horizontal interpolation filters.
   #[cfg_attr(feature = "serialize", serde(default))]
   pub switchable_filters: bool,
+  /// Development switch for AV1 quantization matrices. Disabled by default.
+  #[cfg_attr(feature = "serialize", serde(default))]
+  pub quant_matrices: bool,
+  /// Optimize quantized transform coefficients against their coded rate.
+  #[cfg_attr(feature = "serialize", serde(default))]
+  pub coeff_opt: bool,
   /// The minimum allowed base quantizer to use in bitrate mode.
   pub min_quantizer: u8,
   /// The target bitrate for the bitrate mode.
@@ -185,7 +194,10 @@ impl EncoderConfig {
       forced_partition: None,
       quantizer: 100,
       cdef_search: false,
+      temporal_filter: false,
       switchable_filters: false,
+      quant_matrices: false,
+      coeff_opt: false,
       bitrate: 0,
       tune: Tune::default(),
       film_grain_params: None,

@@ -250,6 +250,7 @@ pub(crate) struct ContextInner<T: Pixel> {
   seq: Arc<Sequence>,
   pub(crate) rc_state: RCState,
   maybe_prev_log_base_q: Option<i64>,
+  temporal_filter: crate::temporal_filter::FilterState,
   /// The next `input_frameno` to be processed by lookahead.
   next_lookahead_frame: u64,
   /// The next `output_frameno` to be computed by lookahead.
@@ -327,6 +328,7 @@ impl<T: Pixel> ContextInner<T> {
         enc.reservoir_frame_delay,
       ),
       maybe_prev_log_base_q: None,
+      temporal_filter: Default::default(),
       next_lookahead_frame: 1,
       next_lookahead_output_frameno: 0,
       opaque_q: BTreeMap::new(),
@@ -435,6 +437,17 @@ impl<T: Pixel> ContextInner<T> {
       && self.needs_more_frames(self.next_lookahead_frame)
   }
 
+  /// Whether key frame placement covers every future source the temporal
+  /// filter may use for `input_frameno`, so it can run before lookahead.
+  fn temporal_filter_window_known(&self, input_frameno: u64) -> bool {
+    // SAH: derive_tf_window_params takes at most one mini-GOP of future pictures.
+    let end = input_frameno + (1 << self.inter_cfg.pyramid_depth);
+    !self.config.temporal_filter
+      || self.next_lookahead_frame > end
+      || !self.needs_more_frames(self.next_lookahead_frame)
+      || matches!(self.frame_q.values().next_back(), Some(None))
+  }
+
   pub fn needs_more_frames(&self, frame_count: u64) -> bool {
     self.limit.map(|limit| frame_count < limit).unwrap_or(true)
   }
@@ -534,7 +547,9 @@ impl<T: Pixel> ContextInner<T> {
       self.gop_input_frameno_start[&output_frameno],
     );
 
-    if self.needs_more_frame_q_lookahead(input_frameno) {
+    if self.needs_more_frame_q_lookahead(input_frameno)
+      || !self.temporal_filter_window_known(input_frameno)
+    {
       return Err(EncoderStatus::NeedMoreData);
     }
 
@@ -745,6 +760,7 @@ impl<T: Pixel> ContextInner<T> {
         frame_me_stats: fs.frame_me_stats.clone(),
         output_frameno,
         segmentation: fs.segmentation,
+        intra_coded_area: None,
       });
       for i in 0..REF_FRAMES {
         if (fi.refresh_frame_flags & (1 << i)) != 0 {
@@ -830,6 +846,7 @@ impl<T: Pixel> ContextInner<T> {
       frame_me_stats: fs.frame_me_stats.clone(),
       output_frameno,
       segmentation: fs.segmentation,
+      intra_coded_area: None,
     });
     for i in 0..REF_FRAMES {
       if (fi.refresh_frame_flags & (1 << i)) != 0 {
@@ -850,7 +867,30 @@ impl<T: Pixel> ContextInner<T> {
       return;
     }
 
-    let fi = &fd.unwrap().fi;
+    let fd = fd.unwrap();
+    let fi = &fd.fi;
+    // SAH: TPL intra costs of a filtered frame come from the filtered picture,
+    // so the scene detector's cost of the source does not apply.
+    let filtered = fd.fs.unfiltered_input.is_some();
+    let cached = self
+      .keyframe_detector
+      .intra_costs
+      .as_mut()
+      .and_then(|intra_costs| intra_costs.remove(&(fi.input_frameno as usize)))
+      .filter(|_| !filtered);
+    let costs = cached.unwrap_or_else(|| {
+      // We use the cached values from scenechange above if available,
+      // otherwise we need to calculate them here.
+      let frame = &fd.fs.input;
+      let mut temp_plane = frame.planes[0].clone();
+
+      estimate_intra_costs(
+        &mut temp_plane,
+        &**frame,
+        fi.sequence.bit_depth,
+        fi.cpu_feature_level,
+      )
+    });
 
     self
       .frame_data
@@ -862,24 +902,7 @@ impl<T: Pixel> ContextInner<T> {
       .coded_frame_data
       .as_mut()
       .unwrap()
-      .lookahead_intra_costs = self
-      .keyframe_detector
-      .intra_costs
-      .as_mut()
-      .and_then(|intra_costs| intra_costs.remove(&(fi.input_frameno as usize)))
-      .unwrap_or_else(|| {
-        // We use the cached values from scenechange above if available,
-        // otherwise we need to calculate them here.
-        let frame = self.frame_q[&fi.input_frameno].as_ref().unwrap();
-        let mut temp_plane = frame.planes[0].clone();
-
-        estimate_intra_costs(
-          &mut temp_plane,
-          &**frame,
-          fi.sequence.bit_depth,
-          fi.cpu_feature_level,
-        )
-      });
+      .lookahead_intra_costs = costs;
   }
 
   #[profiling::function]
@@ -905,6 +928,22 @@ impl<T: Pixel> ContextInner<T> {
   pub fn compute_frame_invariants(&mut self) {
     while self.set_frame_properties(self.next_lookahead_output_frameno).is_ok()
     {
+      // SAH: mctf_frame filters the source before the TPL and pa-reference
+      // statistics read it, so lookahead sees the coded picture.
+      if self.config.temporal_filter {
+        if let Some(Some(data)) =
+          self.frame_data.get_mut(&self.next_lookahead_output_frameno)
+        {
+          self.temporal_filter.prepare(
+            data,
+            &self.frame_q,
+            &self.keyframes,
+            &self.keyframes_forced,
+            self.next_lookahead_frame,
+            self.inter_cfg.pyramid_depth,
+          );
+        }
+      }
       self
         .compute_lookahead_motion_vectors(self.next_lookahead_output_frameno);
       if self.config.temporal_rdo() {
@@ -1151,7 +1190,8 @@ impl<T: Pixel> ContextInner<T> {
         let fi = &output_frame_data.fi;
         let fs = &output_frame_data.fs;
 
-        let frame = self.frame_q[&fi.input_frameno].as_ref().unwrap();
+        // SAH: TPL reads the filtered picture of a filtered frame.
+        let frame = &fs.input;
 
         // There can be at most 3 of these.
         let mut unique_indices = ArrayVec::<_, 3>::new();
