@@ -68,9 +68,9 @@ pub struct CDFContext {
   pub partition_w8_cdf: [[u16; 4]; PARTITION_TYPES],
   // Small-log CDFs (len <= 4) must precede the large ones: a large-log
   // entry copies CDF_LEN_MAX values and would overwrite a following small CDF.
-  pub interintra_mode_cdf:
-    [[u16; crate::predict::InterIntraMode::INTERINTRA_MODES as usize];
-      BLOCK_SIZE_GROUPS],
+  pub interintra_mode_cdf: [[u16;
+    crate::predict::InterIntraMode::INTERINTRA_MODES as usize];
+    BLOCK_SIZE_GROUPS],
 
   pub eob_flag_cdf16: [[[u16; 5]; 2]; PLANE_TYPES],
   pub intra_tx_2_cdf: [[[u16; 5]; INTRA_MODES]; TX_SIZE_SQR_CONTEXTS],

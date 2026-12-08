@@ -1705,8 +1705,8 @@ pub(crate) fn encode_tx_block_sse<T: Pixel, W: Writer>(
             (c * c) as u64
           })
           .sum::<u64>();
-        let raw_sse = (raw_sse + tx_dist_scale_rounding_offset)
-          >> tx_dist_scale_bits;
+        let raw_sse =
+          (raw_sse + tx_dist_scale_rounding_offset) >> tx_dist_scale_bits;
         *tx_sse = RawDistortion::new(raw_sse) * bias * fi.dist_scale[p];
       }
       RawDistortion::new(raw_tx_dist) * bias * fi.dist_scale[p]
@@ -2014,8 +2014,8 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
   ref_frames: [RefType; 2], mvs: [MotionVector; 2], filters: [FilterMode; 2],
   blend: InterBlend, bsize: BlockSize, tile_bo: TileBlockOffset,
   decision: impl Into<BlockSkip>, cfl: CFLParams, tx_size: TxSize,
-  tx_type: TxType, mode_context: usize,
-  mv_stack: &[CandidateMV], rdo_type: RDOType, need_recon_pixel: bool,
+  tx_type: TxType, mode_context: usize, mv_stack: &[CandidateMV],
+  rdo_type: RDOType, need_recon_pixel: bool,
   enc_stats: Option<&mut EncoderStats>,
 ) -> (bool, ScaledDistortion) {
   let decision = decision.into();
@@ -2195,7 +2195,14 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
       if luma_mode.is_compound() {
         let equal_distance =
           ref_distance(fi, ref_frames[0]) == ref_distance(fi, ref_frames[1]);
-        cw.write_compound_type(w, tile_bo, bsize, blend, tools, equal_distance);
+        cw.write_compound_type(
+          w,
+          tile_bo,
+          bsize,
+          blend,
+          tools,
+          equal_distance,
+        );
       } else if tools.interintra && interintra_allowed(bsize) {
         cw.write_interintra(w, bsize, blend);
       } else {

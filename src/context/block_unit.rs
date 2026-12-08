@@ -11,10 +11,10 @@ use std::mem::MaybeUninit;
 
 use super::*;
 
+use crate::compound::{wedge_allowed, CompoundTools, InterBlend};
 #[cfg(test)]
 use crate::ec::WriterCounter;
 use crate::mc::FilterMode;
-use crate::compound::{wedge_allowed, CompoundTools, InterBlend};
 use crate::predict::PredictionMode;
 
 pub const MAX_PLANES: usize = 3;
@@ -1876,7 +1876,9 @@ impl ContextWriter<'_> {
 
   /// Context of `compound_idx`.
   // dav1d: get_jnt_comp_ctx
-  fn compound_idx_ctx(&self, bo: TileBlockOffset, equal_distance: bool) -> usize {
+  fn compound_idx_ctx(
+    &self, bo: TileBlockOffset, equal_distance: bool,
+  ) -> usize {
     let side = |block: &Block| {
       let compound = !matches!(block.ref_frames[1], INTRA_FRAME | NONE_FRAME);
       usize::from(
@@ -1884,8 +1886,7 @@ impl ContextWriter<'_> {
           || block.ref_frames[0] == ALTREF_FRAME,
       )
     };
-    let above =
-      if bo.0.y > 0 { side(self.bc.blocks.above_of(bo)) } else { 0 };
+    let above = if bo.0.y > 0 { side(self.bc.blocks.above_of(bo)) } else { 0 };
     let left = if bo.0.x > 0 { side(self.bc.blocks.left_of(bo)) } else { 0 };
     3 * usize::from(equal_distance) + above + left
   }
@@ -1903,8 +1904,7 @@ impl ContextWriter<'_> {
         0
       }
     };
-    let above =
-      if bo.0.y > 0 { side(self.bc.blocks.above_of(bo)) } else { 0 };
+    let above = if bo.0.y > 0 { side(self.bc.blocks.above_of(bo)) } else { 0 };
     let left = if bo.0.x > 0 { side(self.bc.blocks.left_of(bo)) } else { 0 };
     (above + left).min(5)
   }
@@ -1993,7 +1993,9 @@ impl ContextWriter<'_> {
   }
 
   /// Rate in Q9 of the inter-intra symbols of a single-reference block.
-  pub(crate) fn interintra_rate(&self, bsize: BlockSize, blend: InterBlend) -> u32 {
+  pub(crate) fn interintra_rate(
+    &self, bsize: BlockSize, blend: InterBlend,
+  ) -> u32 {
     use crate::ec::symbol_cost_q9;
     let group = size_group_lookup[bsize as usize] as usize;
     let mut rate = symbol_cost_q9(
@@ -2001,7 +2003,8 @@ impl ContextWriter<'_> {
       usize::from(blend.is_interintra()),
     );
     if let InterBlend::InterIntra { mode, wedge } = blend {
-      rate += symbol_cost_q9(&self.fc.interintra_mode_cdf[group], mode as usize);
+      rate +=
+        symbol_cost_q9(&self.fc.interintra_mode_cdf[group], mode as usize);
       rate += symbol_cost_q9(
         &self.fc.wedge_interintra_cdf[bsize as usize],
         usize::from(wedge.is_some()),
@@ -2022,7 +2025,10 @@ impl ContextWriter<'_> {
     &self, bsize: BlockSize, mode: crate::predict::InterIntraMode,
   ) -> u32 {
     let group = size_group_lookup[bsize as usize] as usize;
-    crate::ec::symbol_cost_q9(&self.fc.interintra_mode_cdf[group], mode as usize)
+    crate::ec::symbol_cost_q9(
+      &self.fc.interintra_mode_cdf[group],
+      mode as usize,
+    )
   }
 
   /// `interintra`, `interintra_mode`, `wedge_interintra` and `wedge_index`.

@@ -12,10 +12,10 @@
 
 use std::sync::OnceLock;
 
-use crate::tiling::PlaneRegionMut;
 use crate::encoder::{FrameInvariants, Sequence};
 use crate::partition::{BlockSize, RefType};
 use crate::predict::{InterIntraMode, PredictionMode};
+use crate::tiling::PlaneRegionMut;
 use crate::util::{CastFromPrimitive, Pixel};
 
 /// How the prediction of an inter block is formed.
@@ -160,7 +160,9 @@ pub fn ref_distance<T: Pixel>(fi: &FrameInvariants<T>, rf: RefType) -> u32 {
   fi.rec_buffer.frames[fi.ref_frames[rf.to_index()] as usize].as_ref().map_or(
     0,
     |rec| {
-      fi.sequence.get_relative_dist(rec.order_hint, fi.order_hint).unsigned_abs()
+      fi.sequence
+        .get_relative_dist(rec.order_hint, fi.order_hint)
+        .unsigned_abs()
     },
   )
 }
@@ -295,7 +297,8 @@ fn wedge_codebook(bsize: BlockSize) -> &'static Codebook {
   }
 }
 
-type MasterMasks = [[u8; MASK_MASTER_SIZE * MASK_MASTER_SIZE]; WEDGE_DIRECTIONS];
+type MasterMasks =
+  [[u8; MASK_MASTER_SIZE * MASK_MASTER_SIZE]; WEDGE_DIRECTIONS];
 
 // libaom: init_wedge_master_masks (index [0] only; [1] is its complement)
 fn build_master_masks() -> Box<MasterMasks> {
@@ -369,11 +372,14 @@ static WEDGE_MASKS: OnceLock<WedgeMasks> = OnceLock::new();
 /// The luma wedge mask, `bsize` wide and high, weighting the first
 /// prediction.
 // libaom: av1_get_contiguous_soft_mask
-pub fn wedge_mask(bsize: BlockSize, sign: bool, index: usize) -> &'static [u8] {
+pub fn wedge_mask(
+  bsize: BlockSize, sign: bool, index: usize,
+) -> &'static [u8] {
   debug_assert!(wedge_allowed(bsize) && index < 16);
   let masks = WEDGE_MASKS.get_or_init(build_wedge_masks);
   let n = bsize.area();
-  let start = masks.offsets[bsize as usize] + (usize::from(sign) * 16 + index) * n;
+  let start =
+    masks.offsets[bsize as usize] + (usize::from(sign) * 16 + index) * n;
   &masks.data[start..start + n]
 }
 
@@ -381,11 +387,10 @@ pub fn wedge_mask(bsize: BlockSize, sign: bool, index: usize) -> &'static [u8] {
 const II_WEIGHTS_1D: [u8; 128] = [
   60, 58, 56, 54, 52, 50, 48, 47, 45, 44, 42, 41, 39, 38, 37, 35, 34, 33, 32,
   31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 22, 21, 20, 19, 19, 18, 18, 17, 16,
-  16, 15, 15, 14, 14, 13, 13, 12, 12, 12, 11, 11, 10, 10, 10, 9, 9, 9, 8,
-  8, 8, 8, 7, 7, 7, 7, 6, 6, 6, 6, 6, 5, 5, 5, 5, 5, 4, 4,
-  4, 4, 4, 4, 4, 4, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2,
-  2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1,
-  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+  16, 15, 15, 14, 14, 13, 13, 12, 12, 12, 11, 11, 10, 10, 10, 9, 9, 9, 8, 8,
+  8, 8, 7, 7, 7, 7, 6, 6, 6, 6, 6, 5, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 4, 3,
+  3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1,
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
 ];
 
 /// Smooth inter-intra weight of the intra prediction at row `i`, column `j`
@@ -502,9 +507,7 @@ pub fn diffwtd_mask(
   inverse: bool, bit_depth: usize,
 ) {
   let round = (bit_depth as u32 - 8) + intermediate_bits(bit_depth);
-  for ((m, &a), &b) in
-    mask[..width * height].iter_mut().zip(tmp1).zip(tmp2)
-  {
+  for ((m, &a), &b) in mask[..width * height].iter_mut().zip(tmp1).zip(tmp2) {
     let diff = (i32::from(a) - i32::from(b)).unsigned_abs();
     let diff = (diff + (1 << round >> 1)) >> round;
     let v = (38 + diff / 16).min(64) as u8;
@@ -564,9 +567,9 @@ mod test {
   use BlockSize::*;
 
   fn fnv1a(bytes: impl IntoIterator<Item = u8>) -> u32 {
-    bytes.into_iter().fold(0x811c_9dc5, |h, v| {
-      (h ^ u32::from(v)).wrapping_mul(0x0100_0193)
-    })
+    bytes
+      .into_iter()
+      .fold(0x811c_9dc5, |h, v| (h ^ u32::from(v)).wrapping_mul(0x0100_0193))
   }
 
   // Expected values: FNV-1a over libaom's generated wedge mask buffers

@@ -61,8 +61,9 @@ fn run<T: Pixel>(
       let origin = plane.cfg.yorigin * stride + plane.cfg.xorigin;
       for y in 0..h.div_ceil(1 << plane.cfg.ydec) {
         for x in 0..w.div_ceil(1 << plane.cfg.xdec) {
-          let v = sample(x << plane.cfg.xdec, y << plane.cfg.ydec, p, t, length)
-            << (depth - 8);
+          let v =
+            sample(x << plane.cfg.xdec, y << plane.cfg.ydec, p, t, length)
+              << (depth - 8);
           plane.data[origin + y * stride + x] = T::cast_from(v);
         }
       }

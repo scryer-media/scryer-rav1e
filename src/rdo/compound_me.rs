@@ -135,7 +135,8 @@ impl MvCosts {
 
   // libaom: mv_cost
   fn mv_cost(&self, row: i32, col: i32) -> u32 {
-    let joint = av1_get_mv_joint(MotionVector { row: row as i16, col: col as i16 });
+    let joint =
+      av1_get_mv_joint(MotionVector { row: row as i16, col: col as i16 });
     let mut cost = self.joints[joint as usize];
     if row != 0 {
       cost += self.comps[0].cost(row, self.precision);
@@ -161,7 +162,10 @@ struct Limits {
 
 impl Limits {
   fn contains(&self, (r, c): Mv) -> bool {
-    r >= self.row_min && r <= self.row_max && c >= self.col_min && c <= self.col_max
+    r >= self.row_min
+      && r <= self.row_max
+      && c >= self.col_min
+      && c <= self.col_max
   }
 
   fn clamp(&self, (r, c): Mv) -> Mv {
@@ -242,8 +246,8 @@ impl<'a, T: Pixel> CompoundMe<'a, T> {
     let tile_rect = ts.tile_rect();
     let po = tile_bo.plane_offset(ts.rec.planes[0].plane_cfg);
     let frame_po = tile_rect.to_frame_plane_offset(po);
-    let src_region =
-      ts.input_tile.planes[0].subregion(Area::BlockStartingAt { bo: tile_bo.0 });
+    let src_region = ts.input_tile.planes[0]
+      .subregion(Area::BlockStartingAt { bo: tile_bo.0 });
     let src = (0..h)
       .flat_map(|r| src_region[r][..w].iter().map(|&v| i32::cast_from(v)))
       .collect();
@@ -337,7 +341,8 @@ impl<'a, T: Pixel> CompoundMe<'a, T> {
     };
     // libaom: compound_single_motion_search_interinter,
     // build_second_inter_pred
-    let second = self.single_pred(1 - which, mvs[1 - which], self.default_filters);
+    let second =
+      self.single_pred(1 - which, mvs[1 - which], self.default_filters);
     let (mv, rate) = self.single(which, mvs[which], &second, mask);
     let mut out = mvs;
     out[which] = mv;
@@ -363,7 +368,9 @@ impl<'a, T: Pixel> CompoundMe<'a, T> {
       filters,
     );
     let region = plane.as_region();
-    (0..h).flat_map(|r| region[r][..w].iter().map(|&v| i32::cast_from(v))).collect()
+    (0..h)
+      .flat_map(|r| region[r][..w].iter().map(|&v| i32::cast_from(v)))
+      .collect()
   }
 
   fn pass<'b>(
@@ -374,10 +381,18 @@ impl<'a, T: Pixel> CompoundMe<'a, T> {
     let l = self.limits;
     // libaom: av1_set_mv_search_range
     let mut full = Limits {
-      row_min: l.row_min.max((((ref_mv.0 + 7) >> 3) - MAX_FULL_PEL_VAL).max((MV_LOW >> 3) + 1)),
-      row_max: l.row_max.min(((ref_mv.0 >> 3) + MAX_FULL_PEL_VAL).min((MV_UPP >> 3) - 1)),
-      col_min: l.col_min.max((((ref_mv.1 + 7) >> 3) - MAX_FULL_PEL_VAL).max((MV_LOW >> 3) + 1)),
-      col_max: l.col_max.min(((ref_mv.1 >> 3) + MAX_FULL_PEL_VAL).min((MV_UPP >> 3) - 1)),
+      row_min: l.row_min.max(
+        (((ref_mv.0 + 7) >> 3) - MAX_FULL_PEL_VAL).max((MV_LOW >> 3) + 1),
+      ),
+      row_max: l
+        .row_max
+        .min(((ref_mv.0 >> 3) + MAX_FULL_PEL_VAL).min((MV_UPP >> 3) - 1)),
+      col_min: l.col_min.max(
+        (((ref_mv.1 + 7) >> 3) - MAX_FULL_PEL_VAL).max((MV_LOW >> 3) + 1),
+      ),
+      col_max: l
+        .col_max
+        .min(((ref_mv.1 >> 3) + MAX_FULL_PEL_VAL).min((MV_UPP >> 3) - 1)),
     };
     full.row_max = full.row_max.max(full.row_min);
     full.col_max = full.col_max.max(full.col_min);
@@ -430,7 +445,8 @@ impl<'a, T: Pixel> CompoundMe<'a, T> {
 
   // libaom: mvsad_err_cost
   fn sad_cost(&self, pass: &Pass<'_>, (r, c): Mv) -> u64 {
-    let cost = self.costs.mv_cost((r - pass.full_ref.0) * 8, (c - pass.full_ref.1) * 8);
+    let cost =
+      self.costs.mv_cost((r - pass.full_ref.0) * 8, (c - pass.full_ref.1) * 8);
     (u64::from(cost) * self.sadperbit + 256) >> 9
   }
 
@@ -483,9 +499,10 @@ impl<'a, T: Pixel> CompoundMe<'a, T> {
     let (w, h) = (self.w, self.h);
     let pred = (0..h).flat_map(|i| {
       let row = &slice[i][..w];
-      row.iter().enumerate().map(move |(j, &p)| {
-        Self::blend(pass, i * w + j, i32::cast_from(p))
-      })
+      row
+        .iter()
+        .enumerate()
+        .map(move |(j, &p)| Self::blend(pass, i * w + j, i32::cast_from(p)))
     });
     self.variance(pred) + self.err_cost(pass, (r * 8, c * 8))
   }
@@ -561,16 +578,25 @@ impl<'a, T: Pixel> CompoundMe<'a, T> {
     for _ in 0..rounds {
       let center = best;
       let (cr, cc) = center;
-      let left = self.check_better(pass, (cr, cc - hstep), &mut best, &mut besterr).0;
-      let right = self.check_better(pass, (cr, cc + hstep), &mut best, &mut besterr).0;
-      let up = self.check_better(pass, (cr - hstep, cc), &mut best, &mut besterr).0;
-      let down = self.check_better(pass, (cr + hstep, cc), &mut best, &mut besterr).0;
+      let left =
+        self.check_better(pass, (cr, cc - hstep), &mut best, &mut besterr).0;
+      let right =
+        self.check_better(pass, (cr, cc + hstep), &mut best, &mut besterr).0;
+      let up =
+        self.check_better(pass, (cr - hstep, cc), &mut best, &mut besterr).0;
+      let down =
+        self.check_better(pass, (cr + hstep, cc), &mut best, &mut besterr).0;
       // libaom: get_best_diag_step
       let diag = (
         if up <= down { -hstep } else { hstep },
         if left <= right { -hstep } else { hstep },
       );
-      self.check_better(pass, (cr + diag.0, cc + diag.1), &mut best, &mut besterr);
+      self.check_better(
+        pass,
+        (cr + diag.0, cc + diag.1),
+        &mut best,
+        &mut besterr,
+      );
       // subpel_iters_per_step 1 at speed 2: no second_level_check_v2.
       hstep >>= 1;
     }
@@ -676,7 +702,8 @@ impl<'a, T: Pixel> CompoundMe<'a, T> {
     let sites = NstepSites::new();
     let start = pass.full.clamp(start);
     let start_sad = self.sad_cost(pass, start) + self.sad(pass, start);
-    let (mut best, mut n) = self.diamond(pass, &sites, start, start_sad, step_param);
+    let (mut best, mut n) =
+      self.diamond(pass, &sites, start, start_sad, step_param);
     let mut bestsme = self.var_cost(pass, best);
     let further_steps = NSTEP_STAGES - 1 - step_param;
     while n < further_steps {
@@ -701,7 +728,11 @@ impl<'a, T: Pixel> CompoundMe<'a, T> {
     let pass = self.pass(which, second, mask);
     let (full, _) = self.full_pixel_diamond(&pass, to_full(mv), 5);
     let start = (full.0 * 8, full.1 * 8);
-    let best = if self.force_integer { start } else { self.subpel_tree(&pass, start).0 };
+    let best = if self.force_integer {
+      start
+    } else {
+      self.subpel_tree(&pass, start).0
+    };
     let best = to_mv(best);
     (best, self.bit_cost(best, which))
   }
@@ -768,7 +799,8 @@ struct NstepSites {
 
 impl NstepSites {
   fn new() -> Self {
-    let mut sites: [arrayvec::ArrayVec<Mv, 13>; NSTEP_STAGES] = Default::default();
+    let mut sites: [arrayvec::ArrayVec<Mv, 13>; NSTEP_STAGES] =
+      Default::default();
     let mut radii = [0; NSTEP_STAGES];
     let mut radius = 1i32;
     for stage in 0..NSTEP_STAGES {
@@ -795,7 +827,8 @@ impl NstepSites {
       sites[stage].extend(all[..=num].iter().copied());
       radii[stage] = radius;
       if stage < 12 {
-        radius = (f64::from(radius) * 1.5 + 0.5).max(f64::from(radius + 1)) as i32;
+        radius =
+          (f64::from(radius) * 1.5 + 0.5).max(f64::from(radius + 1)) as i32;
       }
     }
     NstepSites { sites, radius: radii }
@@ -820,7 +853,9 @@ mod tests {
 
   #[test]
   fn rawpel_rounds_like_libaom() {
-    for (x, want) in [(0, 0), (3, 0), (4, 1), (-3, 0), (-4, -1), (-5, -1), (12, 2), (-12, -2)] {
+    for (x, want) in
+      [(0, 0), (3, 0), (4, 1), (-3, 0), (-4, -1), (-5, -1), (12, 2), (-12, -2)]
+    {
       assert_eq!(rawpel(x), want, "{x}");
     }
   }

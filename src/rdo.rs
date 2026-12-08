@@ -847,9 +847,8 @@ fn luma_chroma_mode_rdo<T: Pixel>(
   cw_checkpoint: &ContextWriterCheckpoint, best: &mut PartitionParameters,
   mvs: [MotionVector; 2], ref_frames: [RefType; 2], filters: [FilterMode; 2],
   blend: InterBlend, mode_set_chroma: &[PredictionMode],
-  luma_mode_is_intra: bool,
-  mode_context: usize, mv_stack: &ArrayVec<CandidateMV, 9>,
-  angle_delta: AngleDelta,
+  luma_mode_is_intra: bool, mode_context: usize,
+  mv_stack: &ArrayVec<CandidateMV, 9>, angle_delta: AngleDelta,
 ) {
   let PlaneConfig { xdec, ydec, .. } = ts.input.planes[1].cfg;
 
@@ -1546,16 +1545,16 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
   let tools = crate::compound::CompoundTools::of(&fi.sequence);
   let interintra =
     tools.interintra && crate::compound::interintra_allowed(bsize);
-  let mut wedge_reuse = None; // TEMP-R3
-  let mut block_search = (tools.jnt || tools.masked || interintra).then(|| {
-    compound_search::BlockSearch::new(
-      fi,
-      ts,
-      tile_bo,
-      bsize,
-      inter_cfg.pyramid_depth,
-    )
-  });
+  let mut block_search =
+    (tools.jnt || tools.masked || interintra).then(|| {
+      compound_search::BlockSearch::new(
+        fi,
+        ts,
+        tile_bo,
+        bsize,
+        inter_cfg.pyramid_depth,
+      )
+    });
   let mut scratch = fi
     .is_filter_switchable
     .then(|| Plane::new(bsize.width(), bsize.height(), 0, 0, 0, 0));
@@ -1629,19 +1628,21 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
         mode_contexts[i],
         &mv_stacks[i],
       );
-      let found = if TEMP_R3_OLD_TYPE {
-        let skip = block_search.as_ref().unwrap().cmp_avg[refs[0] as usize][refs[1] as usize];
-        compound_search::search_compound_type_a3(
-          fi, ts, cw, bsize, tile_bo, &cand, me.as_ref(), ref_best_rd, header_rate, skip, &mut wedge_reuse,
-        )
-      } else {
-        compound_search::search_compound_type(
-          fi, ts, cw, bsize, tile_bo, &cand, me.as_ref(), ref_best_rd, header_rate,
-          block_search.as_mut().unwrap(),
-        )
-      };
+      let st = block_search.as_mut().unwrap();
+      let found = compound_search::search_compound_type(
+        fi,
+        ts,
+        cw,
+        bsize,
+        tile_bo,
+        &cand,
+        me.as_ref(),
+        ref_best_rd,
+        header_rate,
+        st,
+      );
       if mode == PredictionMode::NEW_NEWMV {
-        block_search.as_mut().unwrap().set_cmp_mode(refs, found.blend);
+        st.set_cmp_mode(refs, found.blend);
       }
       if found.accept {
         let ranked = rank(ts, cw, &mut scratch, found.mvs, found.blend);
@@ -1659,17 +1660,20 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
       }
     }
     if interintra && !mode.is_compound() {
-      let ii = if TEMP_R3_OLD_II {
-        compound_search::search_interintra_a3(
-          fi, ts, cw, bsize, tile_bo, mode, ref_frames_set[i], mvs, ranked[0], me.as_ref(), ref_best_rd,
-        )
-      } else {
-        compound_search::search_interintra(
-          fi, ts, cw, bsize, tile_bo, mode, ref_frames_set[i], mvs, ranked[0], me.as_ref(), ref_best_rd,
-          block_search.as_mut().unwrap(),
-        )
-      };
-      if let Some((blend, mvs)) = ii {
+      if let Some((blend, mvs)) = compound_search::search_interintra(
+        fi,
+        ts,
+        cw,
+        bsize,
+        tile_bo,
+        mode,
+        ref_frames_set[i],
+        mvs,
+        ranked[0],
+        me.as_ref(),
+        ref_best_rd,
+        block_search.as_ref().unwrap(),
+      ) {
         if evaluate(ts, cw, &mut best, mode, i, mvs, ranked[0], blend) {
           refine = Some((mode, i, mvs, ranked, blend));
         }
@@ -1685,12 +1689,6 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
   search_skip_mode(fi, ts, cw, bsize, tile_bo, cw_checkpoint, &mut best);
   best
 }
-
-
-// TEMP-R3 measurement switches
-const TEMP_R3_OLD_TYPE: bool = false;
-const TEMP_R3_OLD_II: bool = false;
-pub(crate) const TEMP_R3_A: bool = true;
 
 // libaom: rd_pick_skip_mode compares the eligible pair with the current mode.
 fn search_skip_mode<T: Pixel>(

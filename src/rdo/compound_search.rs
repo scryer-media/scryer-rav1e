@@ -17,8 +17,8 @@ use super::{
   clip_visible_bsize, distortion_scale, sse_wxh, RDOType, ScaledDistortion,
 };
 use crate::compound::{
-  diffwtd_mask_pixels, intermediate_to_pixel, interintra_allowed,
-  interintra_blend, mask_blend, ref_distance, smooth_interintra_weight,
+  diffwtd_mask_pixels, interintra_allowed, interintra_blend,
+  intermediate_to_pixel, mask_blend, ref_distance, smooth_interintra_weight,
   wedge_allowed, wedge_mask, wedge_sse_from_residuals, CompoundTools,
   InterBlend,
 };
@@ -39,7 +39,9 @@ use crate::util::{CastFromPrimitive, Pixel};
 
 /// RD cost of a rate in Q9 and a distortion, in the units of
 /// `compute_rd_cost`.
-fn rd<T: Pixel>(fi: &FrameInvariants<T>, rate: u32, dist: ScaledDistortion) -> f64 {
+fn rd<T: Pixel>(
+  fi: &FrameInvariants<T>, rate: u32, dist: ScaledDistortion,
+) -> f64 {
   fi.lambda.mul_add(f64::from(rate) / 512., dist.0 as f64)
 }
 
@@ -353,18 +355,13 @@ pub(super) struct CompoundCandidate {
 }
 
 /// The state the compound and inter-intra searches keep for one block.
-// libaom: HandleInterModeArgs (cmp_mode, inter_intra_mode),
-// MACROBLOCK (top_comp_avg_est_rd, top_smooth_interintra_rd,
+// libaom: HandleInterModeArgs (cmp_mode), MACROBLOCK (top_comp_avg_est_rd,
 // source_variance)
 pub(super) struct BlockSearch {
   /// Whether NEW_NEWMV chose the average for a reference pair.
-  pub(super) cmp_avg: [[bool; 9]; 9],
-  /// The best smooth inter-intra mode of each reference.
-  ii_mode: [Option<InterIntraMode>; 9],
+  cmp_avg: [[bool; 9]; 9],
   /// skip_cmp_using_top_cmp_avg_est_rd_lvl 3: the two best estimates.
   top_comp_avg: [f64; 2],
-  /// skip_interintra_using_top_smooth_rd_lvl 2: TOP_SMOOTH_INTERINTRA_RD_COUNT.
-  top_smooth: [f64; 2],
   source_variance: u32,
   /// prune_comp_type_by_model_rd = boosted ? 0 : 1
   model_prune: bool,
@@ -383,9 +380,7 @@ impl BlockSearch {
     let arf2 = fi.pyramid_level < pyramid_depth;
     BlockSearch {
       cmp_avg: [[false; 9]; 9],
-      ii_mode: [None; 9],
       top_comp_avg: [f64::MAX; 2],
-      top_smooth: [f64::MAX; 2],
       source_variance: source_variance(fi, ts, tile_bo, bsize),
       model_prune: !boosted,
       wedge_newmv: arf2,
@@ -393,7 +388,9 @@ impl BlockSearch {
   }
 
   /// Records the type NEW_NEWMV chose for its pair.
-  pub(super) fn set_cmp_mode(&mut self, refs: [RefType; 2], blend: InterBlend) {
+  pub(super) fn set_cmp_mode(
+    &mut self, refs: [RefType; 2], blend: InterBlend,
+  ) {
     self.cmp_avg[refs[0] as usize][refs[1] as usize] =
       blend == InterBlend::Average;
   }
@@ -463,8 +460,8 @@ fn skip_on_ref_info(
 pub(super) fn search_compound_type<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, bsize: BlockSize, tile_bo: TileBlockOffset,
-  cand: &CompoundCandidate, me: Option<&CompoundMe<'_, T>>,
-  ref_best_rd: f64, header_rate: u32, st: &mut BlockSearch,
+  cand: &CompoundCandidate, me: Option<&CompoundMe<'_, T>>, ref_best_rd: f64,
+  header_rate: u32, st: &mut BlockSearch,
 ) -> CompoundChoice {
   let tools = CompoundTools::of(&fi.sequence);
   let CompoundCandidate { mode, refs, mvs: cur_mv, filters } = *cand;
@@ -523,7 +520,8 @@ pub(super) fn search_compound_type<T: Pixel>(
   // average only.
   let mixed = mode.has_newmv() && mode != PredictionMode::NEW_NEWMV;
   let masked_ok = (tools.jnt || tools.masked)
-    && (!super::TEMP_R3_A || !mixed && !skip_on_ref_info(cw, tile_bo, refs)
+    && !mixed
+    && !skip_on_ref_info(cw, tile_bo, refs)
     // max_mv_length 32
     && cur_mv.iter().all(|mv| mv.row.abs() <= 32 && mv.col.abs() <= 32)
     && {
@@ -540,7 +538,7 @@ pub(super) fn search_compound_type<T: Pixel>(
         })
         .sum();
       sad >= ((w * h * 4) << (bit_depth - 8)) as u64
-    });
+    };
   // get_rd_thresh_from_best_rd with COMP_TYPE_RD_THRESH_SHIFT 4,
   // COMP_TYPE_RD_THRESH_SCALE 11
   let rd_thresh = ref_best_rd / 11. * 16.;
@@ -549,7 +547,7 @@ pub(super) fn search_compound_type<T: Pixel>(
   if masked_ok {
     // SAH: no_sym_dist skips the distance type for the two closest
     // references.
-    let sym = super::TEMP_R3_A && refs == [RefType::LAST_FRAME, RefType::BWDREF_FRAME];
+    let sym = refs == [RefType::LAST_FRAME, RefType::BWDREF_FRAME];
     if tools.jnt && !sym {
       types.push(InterBlend::Distance);
     }
@@ -661,7 +659,8 @@ pub(super) fn search_compound_type<T: Pixel>(
           }
         };
         let rs2 = rate(cw, blend);
-        let best_rd_cur = pick_rd.saturating_add(model.rdcost(rs2 + rate_mv, 0));
+        let best_rd_cur =
+          pick_rd.saturating_add(model.rdcost(rs2 + rate_mv, 0));
         if rd(fi, rs2 + mode_rate, ScaledDistortion::zero()) > thresh {
           continue;
         }
@@ -680,7 +679,8 @@ pub(super) fn search_compound_type<T: Pixel>(
         let mut tmp_rate_mv = rate_mv;
         let mut model_rd: i64;
         let mut prune = false;
-        let newmv = matches!(blend, InterBlend::Wedge { .. }) && st.wedge_newmv;
+        let newmv =
+          matches!(blend, InterBlend::Wedge { .. }) && st.wedge_newmv;
         match me {
           Some(me) if newmv => {
             // wedge_newmv_search
@@ -714,7 +714,8 @@ pub(super) fn search_compound_type<T: Pixel>(
         {
           None
         } else {
-          let tmp_mode_rd = rd(fi, rs2 + tmp_rate_mv, ScaledDistortion::zero());
+          let tmp_mode_rd =
+            rd(fi, rs2 + tmp_rate_mv, ScaledDistortion::zero());
           estimate_luma(fi, ts, cw, bsize, tile_bo, mode, thresh - tmp_mode_rd)
             .map(|(r, d)| {
               (blend, rd(fi, rs2 + tmp_rate_mv + r, d), mvs, model_rd)
@@ -772,7 +773,8 @@ fn pick_wedge<T: Pixel>(
     src.iter().zip(p1).map(|(&s, &p)| (s - p) as i16).collect();
   let diff10: Vec<i16> =
     p1.iter().zip(p0).map(|(&a, &b)| (a - b) as i16).collect();
-  let squares = |r: &[i16]| -> i64 { r.iter().map(|&v| i64::from(v).pow(2)).sum() };
+  let squares =
+    |r: &[i16]| -> i64 { r.iter().map(|&v| i64::from(v).pow(2)).sum() };
   // WEDGE_WEIGHT_BITS 6
   let sign_limit = (squares(&residual0) - squares(&residual1)) * 64 / 2;
   let ds: Vec<i32> = residual0
@@ -793,8 +795,10 @@ fn pick_wedge<T: Pixel>(
       ds.iter().zip(m).map(|(&d, &m)| i64::from(d) * i64::from(m)).sum();
     let sign = acc > sign_limit;
     let mask = wedge_mask(bsize, sign, index.into());
-    let sse =
-      round_sse(wedge_sse_from_residuals(&residual1, &diff10, mask), bit_depth);
+    let sse = round_sse(
+      wedge_sse_from_residuals(&residual1, &diff10, mask),
+      bit_depth,
+    );
     let cost = model.cost(sse, w * h, idx_cost(index));
     if cost < best.0 {
       best = (cost, index, sign);
@@ -843,14 +847,16 @@ const II_MODES: [InterIntraMode; 4] = [
 
 /// Chooses the inter-intra blend of a single-reference candidate. `None`
 /// means inter-intra is not worth evaluating in full.
-// libaom: av1_handle_inter_intra_mode at speed 2 (good quality)
+// libaom: av1_handle_inter_intra_mode at speed 0 (reuse_inter_intra_mode 0,
+// skip_interintra_using_top_smooth_rd_lvl 0, fast_interintra_wedge_search 0,
+// disable_interintra_wedge_var_thresh 0)
 #[allow(clippy::too_many_arguments)]
 pub(super) fn search_interintra<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, bsize: BlockSize, tile_bo: TileBlockOffset,
   mode: PredictionMode, refs: [RefType; 2], mvs: [MotionVector; 2],
   filters: [FilterMode; 2], me: Option<&CompoundMe<'_, T>>, ref_best_rd: f64,
-  st: &mut BlockSearch,
+  st: &BlockSearch,
 ) -> Option<(InterBlend, [MotionVector; 2])> {
   debug_assert!(interintra_allowed(bsize) && !mode.is_compound());
   let (w, h) = (bsize.width(), bsize.height());
@@ -861,448 +867,13 @@ pub(super) fn search_interintra<T: Pixel>(
   // libaom: handle_newmv
   let rate_mv = me.map_or(0, |me| me.bit_cost(mvs[0], 0));
   // interintra_mode_cost, wedge_interintra_cost, wedge_idx_cost
-  let mode_cost = |cw: &ContextWriter, ii_mode| {
-    cw.interintra_mode_rate(bsize, ii_mode)
-  };
+  let mode_cost =
+    |cw: &ContextWriter, ii_mode| cw.interintra_mode_rate(bsize, ii_mode);
   let wedge_flag_cost = |cw: &ContextWriter, wedge: bool| {
-    symbol_cost_q9(&cw.fc.wedge_interintra_cdf[bsize as usize], usize::from(wedge))
-  };
-  let idx_cost = |cw: &ContextWriter, index: u8| {
-    symbol_cost_q9(&cw.fc.wedge_idx_cdf[bsize as usize], usize::from(index))
-  };
-  // enable_wedge_interintra_search, disable_interintra_wedge_var_thresh 100
-  let try_wedge = wedge_allowed(bsize) && st.source_variance > 100;
-  // compute_rd_thresh: INTER_INTRA_RD_THRESH_SHIFT 4,
-  // INTER_INTRA_RD_THRESH_SCALE 9
-  let rd_thresh = |rate: u32| ref_best_rd / 9. * 16. - rd(fi, rate, zero);
-
-  // reuse_inter_intra_mode 1: a mode already chosen for this reference
-  // that cannot pay its own rate ends the search early.
-  let reused = st.ii_mode[refs[0] as usize];
-  if let Some(ii_mode) = reused {
-    let rmode = mode_cost(cw, ii_mode) + wedge_flag_cost(cw, false);
-    if ref_best_rd < f64::MAX && rd_thresh(rmode + rate_mv) < 0. {
-      return None;
-    }
-  }
-
-  // Single reference inter prediction
-  let predict_single = |ts: &mut TileStateMut<'_, T>, mvs| -> Vec<i32> {
-    let mut dst = ts.rec.planes[0].subregion_mut(area);
-    mode.predict_inter(
-      fi,
-      tile_rect,
-      0,
-      po,
-      &mut dst,
-      w,
-      h,
-      refs,
-      mvs,
-      filters,
-      &mut ts.inter_compound_buffers,
-      InterBlend::Average,
-    );
-    (0..h).flat_map(|r| dst[r][..w].iter().map(|&v| i32::cast_from(v))).collect()
-  };
-  let inter = predict_single(ts, mvs);
-  let intra_pred = |ts: &mut TileStateMut<'_, T>, ii_mode| {
-    let mut out = ArrayVec::<T, { 32 * 32 }>::new();
-    interintra_intra_pred(
-      fi,
-      &mut ts.rec.planes[0],
-      tile_rect,
-      tile_bo,
-      bsize,
-      bsize,
-      ii_mode,
-      &mut out,
-    );
-    out
-  };
-  let model = Model::new(fi, ts, cw, tile_bo, bsize);
-
-  // Writes the blend into the reconstruction.
-  let write = |ts: &mut TileStateMut<'_, T>,
-               inter: &[i32],
-               intra: &[T],
-               mask: &dyn Fn(usize, usize) -> u8| {
-    let mut dst = ts.rec.planes[0].subregion_mut(area);
-    for r in 0..h {
-      for c in 0..w {
-        dst[r][c] = T::cast_from(inter[r * w + c]);
-      }
-    }
-    interintra_blend(&mut dst, intra, w, h, mask);
-  };
-
-  // Smooth: the mode with the best model RD, unless one was chosen for
-  // this reference, then an estimate of it.
-  // libaom: handle_smooth_inter_intra_mode, compute_best_interintra_mode
-  let (smooth_mode, intra) = match reused {
-    Some(ii_mode) => (ii_mode, intra_pred(ts, ii_mode)),
-    None => {
-      let mut best_mode = (i64::MAX, II_MODES[0], ArrayVec::new());
-      for &ii_mode in &II_MODES {
-        let intra = intra_pred(ts, ii_mode);
-        write(ts, &inter, &intra, &|r, c| {
-          smooth_interintra_weight(ii_mode, r, c, w, h)
-        });
-        let (sse, n) = visible_sse(fi, ts, tile_bo, bsize);
-        let cost = model.cost(sse, n, mode_cost(cw, ii_mode));
-        if cost < best_mode.0 {
-          best_mode = (cost, ii_mode, intra);
-        }
-      }
-      st.ii_mode[refs[0] as usize] = Some(best_mode.1);
-      (best_mode.1, best_mode.2)
-    }
-  };
-  let smooth = InterBlend::InterIntra { mode: smooth_mode, wedge: None };
-  write(ts, &inter, &intra, &|r, c| {
-    smooth_interintra_weight(smooth_mode, r, c, w, h)
-  });
-  let rmode = mode_cost(cw, smooth_mode) + wedge_flag_cost(cw, false);
-  let total_mode_rate = rmode + rate_mv;
-  let (r, d) = estimate_luma(
-    fi,
-    ts,
-    cw,
-    bsize,
-    tile_bo,
-    mode,
-    rd_thresh(total_mode_rate),
-  )?;
-  let smooth_rd = rd(fi, total_mode_rate + r, d);
-  // push_smooth_interintra_rd, prune_interintra_using_smooth_rd at
-  // skip_interintra_using_top_smooth_rd_lvl 2 (one candidate)
-  let top = &mut st.top_smooth;
-  if smooth_rd < top[0] {
-    top[1] = top[0];
-    top[0] = smooth_rd;
-  } else if smooth_rd < top[1] {
-    top[1] = smooth_rd;
-  }
-  if top[0] != f64::MAX && smooth_rd > top[0] {
-    return None;
-  }
-  if ref_best_rd < f64::MAX && smooth_rd / 16. * 9. > ref_best_rd {
-    return None;
-  }
-  if !try_wedge {
-    return Some((smooth, mvs));
-  }
-
-  // Wedge: the best sign-0 wedge for the smooth mode by model RD, then its
-  // cost, a refinement of a new motion vector, and an estimate.
-  // libaom: handle_wedge_inter_intra_mode (fast_interintra_wedge_search 1),
-  // pick_interintra_wedge, pick_wedge_fixed_sign
-  let bit_depth = fi.sequence.bit_depth;
-  let src = source_luma(ts, tile_bo, w, h);
-  let residual1: Vec<i16> =
-    src.iter().zip(&inter).map(|(&s, &p)| (s - p) as i16).collect();
-  let diff10: Vec<i16> = inter
-    .iter()
-    .zip(&intra)
-    .map(|(&a, &b)| (a - i32::cast_from(b)) as i16)
-    .collect();
-  let mut pick = (i64::MAX, 0u8);
-  for index in 0..16u8 {
-    let mask = wedge_mask(bsize, false, index.into());
-    let sse = round_sse(
-      wedge_sse_from_residuals(&residual1, &diff10, mask),
-      bit_depth,
-    );
-    let cost = model.cost(sse, w * h, idx_cost(cw, index));
-    if cost < pick.0 {
-      pick = (cost, index);
-    }
-  }
-  let index = pick.1;
-  let mut best_rd = pick.0 - model.rdcost(idx_cost(cw, index), 0);
-  let wedge = InterBlend::InterIntra { mode: smooth_mode, wedge: Some(index) };
-  let mask = wedge_mask(bsize, false, index.into());
-  let rate_overhead = mode_cost(cw, smooth_mode)
-    + idx_cost(cw, index)
-    + wedge_flag_cost(cw, true);
-  best_rd += model.rdcost(rate_overhead + rate_mv, 0);
-  let mut wedge_mvs = mvs;
-  let mut tmp_rate_mv = rate_mv;
-  let mut refined = None;
-  // Refine the new motion vector against the intra prediction, the inter
-  // prediction weighted by the negative of the mask.
-  // libaom: av1_compound_single_motion_search
-  if let Some(me) = me {
-    let second: Vec<i32> = intra.iter().map(|&v| i32::cast_from(v)).collect();
-    let neg = wedge_mask(bsize, true, index.into());
-    let (mv, mv_rate) = me.single(0, mvs[0], &second, Some(neg));
-    if mv != mvs[0] {
-      let mut tmp = mvs;
-      tmp[0] = mv;
-      let inter = predict_single(ts, tmp);
-      write(ts, &inter, &intra, &|r, c| mask[r * w + c]);
-      let (sse, n) = visible_sse(fi, ts, tile_bo, bsize);
-      if model.cost(sse, n, mv_rate + rate_overhead) < best_rd {
-        wedge_mvs = tmp;
-        tmp_rate_mv = mv_rate;
-        refined = Some(inter);
-      }
-    }
-  }
-  write(ts, refined.as_deref().unwrap_or(&inter), &intra, &|r, c| {
-    mask[r * w + c]
-  });
-  let mode_rd = rd(fi, rate_overhead + tmp_rate_mv, zero);
-  let wedge_rd =
-    estimate_luma(fi, ts, cw, bsize, tile_bo, mode, smooth_rd - mode_rd)
-      .map(|(r, d)| rd(fi, rate_overhead + tmp_rate_mv + r, d));
-  match wedge_rd {
-    Some(wedge_rd) if wedge_rd < smooth_rd => Some((wedge, wedge_mvs)),
-    _ => Some((smooth, mvs)),
-  }
-}
-
-// TEMP-R3 measurement only
-#[allow(clippy::all)]
-pub(super) fn search_compound_type_a3<T: Pixel>(
-  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
-  cw: &mut ContextWriter, bsize: BlockSize, tile_bo: TileBlockOffset,
-  cand: &CompoundCandidate, me: Option<&CompoundMe<'_, T>>,
-  ref_best_rd: f64, header_rate: u32, skip_wedge: bool,
-  wedge_reuse: &mut Option<(u8, bool)>,
-) -> CompoundChoice {
-  let tools = CompoundTools::of(&fi.sequence);
-  let CompoundCandidate { mode, refs, mvs: cur_mv, filters } = *cand;
-  // libaom: handle_newmv
-  let rate_mv = me.map_or(0, |me| me.rate_mv(mode, cur_mv));
-  // rd_stats->rate
-  let mode_rate = header_rate + rate_mv;
-  let equal = ref_distance(fi, refs[0]) == ref_distance(fi, refs[1]);
-  // The type with its mask, as get_interinter_compound_mask_rate adds it
-  let rate = |cw: &ContextWriter, blend| {
-    cw.compound_type_rate(tile_bo, bsize, blend, tools, equal)
-  };
-  // libaom: get_interinter_compound_mask_rate
-  let mask_rate = |cw: &ContextWriter, blend| match blend {
-    InterBlend::Wedge { index, .. } => {
-      symbol_cost_q9(&cw.fc.wedge_idx_cdf[bsize as usize], usize::from(index))
-        + 512
-    }
-    InterBlend::DiffWtd { .. } => 512,
-    _ => 0,
-  };
-  let (w, h) = (bsize.width(), bsize.height());
-  let tile_rect = ts.tile_rect();
-  let po = tile_bo.plane_offset(ts.rec.planes[0].plane_cfg);
-  let predict = |ts: &mut TileStateMut<'_, T>, blend, mvs| {
-    let mut dst =
-      ts.rec.planes[0].subregion_mut(Area::BlockStartingAt { bo: tile_bo.0 });
-    mode.predict_inter(
-      fi,
-      tile_rect,
-      0,
-      po,
-      &mut dst,
-      w,
-      h,
-      refs,
-      mvs,
-      filters,
-      &mut ts.inter_compound_buffers,
-      blend,
-    );
-  };
-
-  // get_rd_thresh_from_best_rd with COMP_TYPE_RD_THRESH_SHIFT 4,
-  // COMP_TYPE_RD_THRESH_SCALE 11
-  let rd_thresh = ref_best_rd / 11. * 16.;
-  let mut types = ArrayVec::<InterBlend, 4>::new();
-  types.push(InterBlend::Average);
-  if tools.jnt {
-    types.push(InterBlend::Distance);
-  }
-  if tools.masked {
-    if wedge_allowed(bsize) && !skip_wedge {
-      types.push(InterBlend::Wedge { index: 0, sign: false });
-    }
-    types.push(InterBlend::DiffWtd { inverse: false });
-  }
-
-  let mut best: Option<(InterBlend, f64, [MotionVector; 2])> = None;
-  let mut ref_best = ref_best_rd;
-  // The two predictions as intermediates, for the masked types.
-  let mut intermediates: Option<(Vec<i16>, Vec<i16>)> = None;
-  for blend in types {
-    let best_rd = best.map_or(f64::MAX, |(_, rd, _)| rd);
-    ref_best = ref_best.min(best_rd);
-    // masked_type_cost
-    let type_rate = rate(cw, blend) - mask_rate(cw, blend);
-    if rd(fi, type_rate + mode_rate, ScaledDistortion::zero()) >= ref_best {
-      continue;
-    }
-    let found = match blend {
-      InterBlend::Average | InterBlend::Distance => {
-        let (mvs, tmp_rate_mv) = match me {
-          Some(me) => {
-            let weight;
-            let mask = if blend == InterBlend::Distance {
-              weight = vec![
-                4 * crate::compound::distance_weight(fi, refs);
-                w * h
-              ];
-              Some(&weight[..])
-            } else {
-              None
-            };
-            me.interinter(mode, cur_mv, mask)
-          }
-          None => (cur_mv, rate_mv),
-        };
-        predict(ts, blend, mvs);
-        estimate_luma(fi, ts, cw, bsize, tile_bo, mode, f64::MAX)
-          .map(|(r, d)| (blend, rd(fi, type_rate + tmp_rate_mv + r, d), mvs))
-      }
-      InterBlend::Wedge { .. } => {
-        // wedge_newmv_search: disable_interinter_wedge_newmv_search is 0
-        let refine = |blend| match (me, blend) {
-          (Some(me), InterBlend::Wedge { index, sign }) => me.interinter(
-            mode,
-            cur_mv,
-            Some(wedge_mask(bsize, sign, index.into())),
-          ),
-          _ => (cur_mv, rate_mv),
-        };
-        let mut found: Option<(InterBlend, f64, [MotionVector; 2])> = None;
-        match *wedge_reuse {
-          None => {
-            let preds = if me.is_none() {
-              Some(&*intermediates.get_or_insert_with(|| {
-                predict(ts, InterBlend::Average, cur_mv);
-                let (t1, t2, _) = ts.inter_compound_buffers.split_mut();
-                (t1[..w * h].to_vec(), t2[..w * h].to_vec())
-              }))
-            } else {
-              None
-            };
-            let mut best_mask = (0u8, false);
-            for index in 0..16u8 {
-              for sign in [false, true] {
-                let blend = InterBlend::Wedge { index, sign };
-                let rs2 = rate(cw, blend);
-                let mode_rd = rd(fi, rs2 + mode_rate, ScaledDistortion::zero());
-                if mode_rd >= ref_best / 2. {
-                  continue;
-                }
-                let (mvs, tmp_rate_mv) = refine(blend);
-                match preds {
-                  Some((t1, t2)) => {
-                    let mask = wedge_mask(bsize, sign, index.into());
-                    blend_luma(fi, ts, tile_bo, bsize, t1, t2, mask);
-                  }
-                  None => predict(ts, blend, mvs),
-                }
-                let limit =
-                  found.map_or(f64::MAX, |(_, rd, _)| rd).min(ref_best);
-                let Some((r, d)) =
-                  estimate_luma(fi, ts, cw, bsize, tile_bo, mode, limit)
-                else {
-                  continue;
-                };
-                let this_rd = rd(fi, rs2 + tmp_rate_mv + r, d);
-                if found.map_or(true, |(_, rd, _)| this_rd < rd) {
-                  found = Some((blend, this_rd, mvs));
-                  best_mask = (index, sign);
-                }
-              }
-            }
-            // libaom: save_mask_search_results at reuse_mask_search_results 0
-            if mode == PredictionMode::NEW_NEWMV {
-              *wedge_reuse = Some(best_mask);
-            }
-          }
-          Some((index, sign)) => {
-            let blend = InterBlend::Wedge { index, sign };
-            let rs2 = rate(cw, blend);
-            let (mvs, tmp_rate_mv) = refine(blend);
-            predict(ts, blend, mvs);
-            found = estimate_luma(fi, ts, cw, bsize, tile_bo, mode, f64::MAX)
-              .map(|(r, d)| (blend, rd(fi, rs2 + tmp_rate_mv + r, d), mvs));
-          }
-        }
-        found
-      }
-      InterBlend::DiffWtd { .. } => {
-        // comp_type_rd_threshold_mul / div at prune_comp_type_by_comp_avg 0
-        if best_rd < f64::MAX && best_rd / 3. >= ref_best {
-          continue;
-        }
-        // libaom: masked_compound_type_rd
-        let thresh = best_rd.min(rd_thresh);
-        let rs2 = rate(cw, blend);
-        if rd(fi, rs2 + mode_rate, ScaledDistortion::zero()) > thresh {
-          continue;
-        }
-        let (t1, t2) = intermediates.get_or_insert_with(|| {
-          predict(ts, InterBlend::Average, cur_mv);
-          let (t1, t2, _) = ts.inter_compound_buffers.split_mut();
-          (t1[..w * h].to_vec(), t2[..w * h].to_vec())
-        });
-        let p0: Vec<i32> = t1.iter().map(|&t| intermediate_to_pixel(t, fi.sequence.bit_depth)).collect();
-        let p1: Vec<i32> = t2.iter().map(|&t| intermediate_to_pixel(t, fi.sequence.bit_depth)).collect();
-        let inverse = pick_interinter_seg(fi, ts, cw, tile_bo, bsize, &p0, &p1);
-        let blend = InterBlend::DiffWtd { inverse };
-        let rs2 = rate(cw, blend);
-        if rd(fi, rs2 + mode_rate, ScaledDistortion::zero()) > thresh {
-          continue;
-        }
-        predict(ts, blend, cur_mv);
-        let tmp_mode_rd = rd(fi, rs2 + rate_mv, ScaledDistortion::zero());
-        estimate_luma(fi, ts, cw, bsize, tile_bo, mode, thresh - tmp_mode_rd)
-          .map(|(r, d)| (blend, rd(fi, rs2 + rate_mv + r, d), cur_mv))
-      }
-      InterBlend::InterIntra { .. } => unreachable!(),
-    };
-    if let Some((blend, this_rd, mvs)) = found {
-      if this_rd < best_rd {
-        best = Some((blend, this_rd, mvs));
-      }
-    }
-  }
-
-  let accept = match best {
-    Some((_, best_rd, _)) => {
-      ref_best_rd == f64::MAX || best_rd / 16. * 11. <= ref_best_rd
-    }
-    None => ref_best_rd == f64::MAX,
-  };
-  let (blend, mvs) =
-    best.map_or((InterBlend::Average, cur_mv), |(blend, _, mvs)| (blend, mvs));
-  CompoundChoice { blend, mvs, accept }
-}
-
-
-// TEMP-R3 measurement only
-#[allow(clippy::all)]
-pub(super) fn search_interintra_a3<T: Pixel>(
-  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
-  cw: &mut ContextWriter, bsize: BlockSize, tile_bo: TileBlockOffset,
-  mode: PredictionMode, refs: [RefType; 2], mvs: [MotionVector; 2],
-  filters: [FilterMode; 2], me: Option<&CompoundMe<'_, T>>, ref_best_rd: f64,
-) -> Option<(InterBlend, [MotionVector; 2])> {
-  debug_assert!(interintra_allowed(bsize) && !mode.is_compound());
-  let (w, h) = (bsize.width(), bsize.height());
-  let tile_rect = ts.tile_rect();
-  let area = Area::BlockStartingAt { bo: tile_bo.0 };
-  let po = tile_bo.plane_offset(ts.rec.planes[0].plane_cfg);
-  let zero = ScaledDistortion::zero();
-  // libaom: handle_newmv
-  let rate_mv = me.map_or(0, |me| me.bit_cost(mvs[0], 0));
-  // interintra_mode_cost, wedge_interintra_cost, wedge_idx_cost
-  let mode_cost = |cw: &ContextWriter, ii_mode| {
-    cw.interintra_mode_rate(bsize, ii_mode)
-  };
-  let wedge_flag_cost = |cw: &ContextWriter, wedge: bool| {
-    symbol_cost_q9(&cw.fc.wedge_interintra_cdf[bsize as usize], usize::from(wedge))
+    symbol_cost_q9(
+      &cw.fc.wedge_interintra_cdf[bsize as usize],
+      usize::from(wedge),
+    )
   };
   let idx_cost = |cw: &ContextWriter, index: u8| {
     symbol_cost_q9(&cw.fc.wedge_idx_cdf[bsize as usize], usize::from(index))
@@ -1325,7 +896,9 @@ pub(super) fn search_interintra_a3<T: Pixel>(
       &mut ts.inter_compound_buffers,
       InterBlend::Average,
     );
-    (0..h).flat_map(|r| dst[r][..w].iter().map(|&v| i32::cast_from(v))).collect()
+    (0..h)
+      .flat_map(|r| dst[r][..w].iter().map(|&v| i32::cast_from(v)))
+      .collect()
   };
   let inter = predict_single(ts, mvs);
   let mut intra = [(); 4].map(|_| ArrayVec::<T, { 32 * 32 }>::new());
@@ -1341,7 +914,6 @@ pub(super) fn search_interintra_a3<T: Pixel>(
       out,
     );
   }
-  let src = source_luma(ts, tile_bo, w, h);
   let model = Model::new(fi, ts, cw, tile_bo, bsize);
 
   // Writes the blend into the reconstruction.
@@ -1386,6 +958,11 @@ pub(super) fn search_interintra_a3<T: Pixel>(
   if ref_best_rd < f64::MAX && smooth_rd / 16. * 9. > ref_best_rd {
     return None;
   }
+  // enable_wedge_interintra_search: source_variance above
+  // disable_interintra_wedge_var_thresh 0
+  if !(wedge_allowed(bsize) && st.source_variance > 0) {
+    return Some((smooth, mvs));
+  }
 
   // Wedge: for every mode its best sign-0 wedge by model RD, then the best
   // mode with its wedge cost, a refinement of a new motion vector, and an
@@ -1393,6 +970,7 @@ pub(super) fn search_interintra_a3<T: Pixel>(
   // libaom: handle_wedge_inter_intra_mode, compute_best_wedge_interintra,
   // pick_interintra_wedge, pick_wedge_fixed_sign
   let bit_depth = fi.sequence.bit_depth;
+  let src = source_luma(ts, tile_bo, w, h);
   let residual1: Vec<i16> =
     src.iter().zip(&inter).map(|(&s, &p)| (s - p) as i16).collect();
   let mut best_total = i64::MAX;
@@ -1417,8 +995,8 @@ pub(super) fn search_interintra_a3<T: Pixel>(
     }
     let index = pick.1;
     let wedge_rd = pick.0 - model.rdcost(idx_cost(cw, index), 0);
-    let total = wedge_rd
-      + model.rdcost(mode_cost(cw, ii_mode) + idx_cost(cw, index), 0);
+    let total =
+      wedge_rd + model.rdcost(mode_cost(cw, ii_mode) + idx_cost(cw, index), 0);
     if total < best_total {
       best_total = total;
       best_wedge = (wedge_rd, k, index);
@@ -1438,7 +1016,8 @@ pub(super) fn search_interintra_a3<T: Pixel>(
   // prediction weighted by the negative of the mask.
   // libaom: av1_compound_single_motion_search
   if let Some(me) = me {
-    let second: Vec<i32> = intra[k].iter().map(|&v| i32::cast_from(v)).collect();
+    let second: Vec<i32> =
+      intra[k].iter().map(|&v| i32::cast_from(v)).collect();
     let neg = wedge_mask(bsize, true, index.into());
     let (mv, mv_rate) = me.single(0, mvs[0], &second, Some(neg));
     if mv != mvs[0] {

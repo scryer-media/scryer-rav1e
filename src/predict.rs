@@ -417,22 +417,18 @@ impl PredictionMode {
       InterBlend::DiffWtd { inverse } => {
         // Luma is always predicted first and builds the mask for chroma.
         if p == 0 {
-          diffwtd_mask(mask_buf, tmp1, tmp2, width, height, inverse, bit_depth);
+          diffwtd_mask(
+            mask_buf, tmp1, tmp2, width, height, inverse, bit_depth,
+          );
         }
         let mask = &*mask_buf;
         mask_blend(dst, tmp1, tmp2, width, height, bit_depth, |r, c| {
           subsampled_mask(mask, mask_stride, r, c, xdec, ydec)
         });
       }
-      InterBlend::Average | InterBlend::InterIntra { .. } => mc_avg(
-        dst,
-        tmp1,
-        tmp2,
-        width,
-        height,
-        bit_depth,
-        fi.cpu_feature_level,
-      ),
+      InterBlend::Average | InterBlend::InterIntra { .. } => {
+        mc_avg(dst, tmp1, tmp2, width, height, bit_depth, fi.cpu_feature_level)
+      }
     }
   }
 
@@ -509,7 +505,6 @@ impl InterCompoundBuffers {
     let (a, b) = self.data.split_at(Self::BUFFER_SIZE);
     (a, &b[..Self::BUFFER_SIZE], &mut self.mask)
   }
-
 }
 
 impl InterCompoundBuffers {
