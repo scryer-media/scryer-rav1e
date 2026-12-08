@@ -29,6 +29,7 @@ mod aom;
 mod cdef;
 #[cfg(feature = "decode_test_dav1d")]
 mod dav1d;
+mod psy;
 #[cfg(test)]
 mod temporal_filter;
 

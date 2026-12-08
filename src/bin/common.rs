@@ -119,6 +119,16 @@ pub struct CliOptions {
   /// Apply motion-compensated temporal filtering to reference pictures
   #[clap(long, help_heading = "ENCODE SETTINGS")]
   pub temporal_filter: bool,
+  /// Use the reconstruction-based temporal dependency model for frame
+  /// quantizers and block lambdas
+  #[clap(long, help_heading = "ENCODE SETTINGS")]
+  pub tpl_recon: bool,
+  /// Lower the quantizer of flat, dark and gradient superblocks
+  #[clap(long, help_heading = "ENCODE SETTINGS")]
+  pub variance_boost: bool,
+  /// Preserve texture and grain in rate-distortion decisions
+  #[clap(long, help_heading = "ENCODE SETTINGS")]
+  pub psy_rd: bool,
   /// Minimum quantizer (0-255) to use in bitrate mode [default: 0]
   #[clap(long, value_parser, help_heading = "ENCODE SETTINGS")]
   pub min_quantizer: Option<u8>,
@@ -478,6 +488,9 @@ pub fn parse_cli() -> Result<ParsedCliOptions, CliError> {
   let mut enc = enc.map_or_else(|| parse_config(&matches), Ok)?;
   enc.cdef_search |= matches.cdef_search;
   enc.temporal_filter |= matches.temporal_filter;
+  enc.tpl_recon |= matches.tpl_recon;
+  enc.variance_boost |= matches.variance_boost;
+  enc.psy_rd |= matches.psy_rd;
 
   let verbose = if matches.quiet {
     Verboseness::Quiet

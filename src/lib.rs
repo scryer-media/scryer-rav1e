@@ -93,6 +93,7 @@ mod rdo;
 mod rdo_tables;
 #[macro_use]
 mod util;
+mod ac_bias;
 mod cdef;
 #[doc(hidden)]
 pub mod context;
@@ -112,6 +113,7 @@ mod temporal_filter;
 #[doc(hidden)]
 pub mod tiling;
 mod token_cdfs;
+mod variance_boost;
 
 mod api;
 mod frame;

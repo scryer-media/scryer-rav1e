@@ -619,6 +619,14 @@ impl<'a, T: Pixel> IntraEdge<'a, T> {
     Self(left, top_left, above)
   }
 
+  /// Builds an edge from a buffer laid out as left samples (bottom to top),
+  /// the top-left sample, then above samples.
+  pub(crate) fn from_contiguous(buf: &'a [T], n_left: usize) -> Self {
+    let (left, rest) = buf.split_at(n_left);
+    let (top_left, above) = rest.split_at(1);
+    Self(left, top_left, above)
+  }
+
   pub const fn as_slices(&self) -> (&'a [T], &'a [T], &'a [T]) {
     (self.0, self.1, self.2)
   }

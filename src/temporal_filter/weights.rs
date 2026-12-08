@@ -112,37 +112,6 @@ pub(super) fn noise_levels<T: Pixel>(
   })
 }
 
-// SAH: compute_b64_variance, compute_picture_spatial_statistics.
-// BLOCK_MEAN_PREC_SUB samples every other row of the eight-bit luma plane.
-pub(super) fn average_variance<T: Pixel>(
-  frame: &Frame<T>, width: usize, height: usize, bit_depth: usize,
-) -> u32 {
-  let plane = &frame.planes[0];
-  let mut total = 0u64;
-  let mut count = 0;
-  for by in (0..height).step_by(64) {
-    for bx in (0..width).step_by(64) {
-      let mut sums = [0u64; 4];
-      let mut squares = 0u64;
-      for y in (0..64).step_by(2) {
-        let offset = (by + y).min(height - 1) * plane.cfg.stride;
-        for x in 0..64 {
-          let v = u64::from(u32::cast_from(
-            plane.data_origin()[offset + (bx + x).min(width - 1)],
-          )) >> (bit_depth - 8);
-          sums[(y / 32) * 2 + x / 32] += v;
-          squares += v * v;
-        }
-      }
-      // Two preceding 2x2 reductions preserve full precision; truncate the 32x32 means before the last reduction.
-      let mean_fp8 = sums.iter().map(|v| v >> 1).sum::<u64>() >> 2;
-      total += ((squares << 5) - mean_fp8 * mean_fp8) >> 16;
-      count += 1;
-    }
-  }
-  total.checked_div(count).unwrap_or(0) as u32
-}
-
 // SAH: filt_unfilt_dist. The stored eight-bit luma SSE is averaged per 64x64 block.
 pub(super) fn key_difference<T: Pixel>(
   original: &Frame<T>, filtered: &Frame<T>, width: usize, height: usize,
@@ -201,20 +170,17 @@ fn filter_qindex(
 }
 
 // SAH: svt_aom_tf_n_decay_fp10, svt_av1_calculate_decay_factor, produce_temporally_filtered_pic.
+// SAH: derive_vq_params; the default tune leaves sharpness_ctrls.tf off.
 pub(super) fn decay(
-  noise: [i32; 3], key_diff: u32, variance: u32, visual: bool, key: bool,
-  level: usize, levels: u64, base: u8, bit_depth: usize,
+  noise: [i32; 3], key_diff: u32, key: bool, level: usize, levels: u64,
+  base: u8, bit_depth: usize,
 ) -> [u32; 3] {
   let q =
     filter_qindex(base, bit_depth, if key { 0 } else { level + 1 }, levels);
   let q_decay = if q >= 128 { q * q >> 5 } else { (q << 2).max(1) };
   let ratio =
     key_diff.wrapping_mul(100).checked_div(noise[0] as u32).unwrap_or(0);
-  let controls = if visual && noise[0] >= 15000 && variance < 1000 {
-    [1, 1, 1]
-  } else {
-    [3 + i64::from(!key && ratio > 150), 6, 6]
-  };
+  let controls = [3 + i64::from(!key && ratio > 150), 6, 6];
   std::array::from_fn(|p| {
     let n = controls[p] * (45875 + i64::from(noise[p].max(0))) / 64;
     // Reference defaults enable_tf=1, tf_strength=1 and kf_tf_strength=1.
@@ -304,8 +270,6 @@ mod tests {
           v + u16::from(x == 64) * 8 + 3;
       }
     }
-    // The first block has half 0s and half 200s. The second is constant.
-    assert_eq!(average_variance(&a, w, h, 10), 5000);
     // Eight aligned edge columns differ by two in the eight-bit luma plane.
     assert_eq!(key_difference(&a, &b, w, h, 10), 8 * 64 * 4 / 2);
   }
@@ -319,18 +283,19 @@ mod tests {
         let index =
           if key && depth == 8 { 110 } else { [111, 142, 173][offset] };
         assert_eq!(filter_qindex(192, depth, offset, 2), index);
+        // decay_control [3, 6, 6] whatever the noise: n_decay_fp10 is
+        // 3 * (45875 + 73261) / 64 = 5584 for luma and 6 * 45875 / 64 = 4300
+        // for chroma (V's noise floors to 0). The key frame's q_decay_fp8 is
+        // 4 * 110 = 440 at 8 bits and 4 * 111 = 444 above, so luma is
+        // 5584^2 * 440 >> 13 = 1674763 and chroma 4300^2 * 440 >> 13 = 993115.
         let expected = match (key, level, depth) {
-          (true, _, 8) => [186018, 27535, 27535],
-          (true, _, _) => [187709, 27785, 27785],
+          (true, _, 8) => [1674763, 993115, 993115],
+          (true, _, _) => [1689988, 1002143, 1002143],
           (false, 0, _) => [2397957, 1421960, 1421960],
           _ => [6328018, 2110369, 2110369],
         };
         let diff = if level == 1 { 200_000 } else { 0 };
-        let variance = if key { 999 } else { 1000 };
-        assert_eq!(
-          decay(noise, diff, variance, true, key, level, 2, 192, depth),
-          expected
-        );
+        assert_eq!(decay(noise, diff, key, level, 2, 192, depth), expected);
       }
     }
   }

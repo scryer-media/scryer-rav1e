@@ -216,6 +216,8 @@ pub struct BlockContextCheckpoint {
   x: usize,
   chroma_sampling: ChromaSampling,
   cdef_coded: bool,
+  code_deltas: bool,
+  current_qidx: u8,
   above_partition_context: [u8; MIB_SIZE >> 1],
   // left context is also at 8x8 granularity
   left_partition_context: [u8; MIB_SIZE >> 1],
@@ -228,6 +230,9 @@ pub struct BlockContextCheckpoint {
 pub struct BlockContext<'a> {
   pub cdef_coded: bool,
   pub code_deltas: bool,
+  /// The decoder's `CurrentQIndex`: the quantizer index set by the last
+  /// coded delta-q in this tile.
+  pub current_qidx: u8,
   pub update_seg: bool,
   pub preskip_segid: bool,
   pub above_partition_context: [u8; PARTITION_CONTEXT_MAX_WIDTH],
@@ -244,6 +249,7 @@ impl<'a> BlockContext<'a> {
     BlockContext {
       cdef_coded: false,
       code_deltas: false,
+      current_qidx: 0,
       update_seg: false,
       preskip_segid: false,
       above_partition_context: [0; PARTITION_CONTEXT_MAX_WIDTH],
@@ -268,6 +274,8 @@ impl<'a> BlockContext<'a> {
       x,
       chroma_sampling,
       cdef_coded: self.cdef_coded,
+      code_deltas: self.code_deltas,
+      current_qidx: self.current_qidx,
       above_partition_context: [0; MIB_SIZE >> 1],
       left_partition_context: self.left_partition_context,
       above_tx_context: [0; MIB_SIZE],
@@ -299,6 +307,8 @@ impl<'a> BlockContext<'a> {
   pub fn rollback(&mut self, checkpoint: &BlockContextCheckpoint) {
     let x = checkpoint.x & (COEFF_CONTEXT_MAX_WIDTH - MIB_SIZE);
     self.cdef_coded = checkpoint.cdef_coded;
+    self.code_deltas = checkpoint.code_deltas;
+    self.current_qidx = checkpoint.current_qidx;
     self.above_partition_context[(x >> 1)..][..(MIB_SIZE >> 1)]
       .copy_from_slice(&checkpoint.above_partition_context);
     self.left_partition_context = checkpoint.left_partition_context;
@@ -1769,6 +1779,25 @@ impl ContextWriter<'_> {
       if abs > 0 {
         w.bool(delta < 0, 16384);
       }
+    }
+  }
+
+  /// Write `delta_qindex` in units of the frame's delta-q resolution.
+  pub fn write_delta_qindex<W: Writer>(&mut self, w: &mut W, delta: i32) {
+    let abs = delta.unsigned_abs();
+    symbol_with_update!(
+      self,
+      w,
+      cmp::min(abs, DELTA_Q_SMALL),
+      &self.fc.delta_q_cdf
+    );
+    if abs >= DELTA_Q_SMALL {
+      let bits = msb(abs as i32 - 1) as u32;
+      w.literal(3, bits - 1);
+      w.literal(bits as u8, abs - (1 << bits) - 1);
+    }
+    if abs > 0 {
+      w.bool(delta < 0, 16384);
     }
   }
 

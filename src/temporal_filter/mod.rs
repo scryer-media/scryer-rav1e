@@ -287,14 +287,12 @@ impl FilterState {
       }
       return;
     }
-    let variance = weights::average_variance(centre, w, h, bd);
     let filtered = filter::filter_frame(
       fi,
       centre,
       &neighbours,
       noise,
       self.key_difference,
-      variance,
       layers.group,
     );
     if key {

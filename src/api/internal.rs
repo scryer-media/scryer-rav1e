@@ -11,6 +11,10 @@
 use crate::activity::ActivityMask;
 use crate::api::deep::{self, DeepState};
 use crate::api::lookahead::*;
+use crate::api::tpl::{
+  crf_qindex_calc, r0_flags, CrfRefs, TplCoded, TplFrame, TplParams, TplRef,
+  TplState,
+};
 use crate::api::{
   EncoderConfig, EncoderStatus, FrameType, Opaque, Packet, T35,
 };
@@ -23,9 +27,11 @@ use crate::rate::{
   RCState, FRAME_NSUBTYPES, FRAME_SUBTYPE_I, FRAME_SUBTYPE_P,
   FRAME_SUBTYPE_SEF,
 };
+use crate::rdo::DistortionScale;
 use crate::stats::EncoderStats;
 use crate::tiling::Area;
 use crate::util::Pixel;
+use crate::variance_boost::TplSbModel;
 use arrayvec::ArrayVec;
 use av_scenechange::SceneChangeDetector;
 use std::cmp;
@@ -299,6 +305,8 @@ pub(crate) struct ContextInner<T: Pixel> {
   t35_q: BTreeMap<u64, Box<[T35]>>,
   /// The group planner, when deep groups are used.
   pub(super) deep: Option<DeepState>,
+  /// Reconstruction-based temporal dependency model state
+  tpl: TplState<T>,
 }
 
 impl<T: Pixel> ContextInner<T> {
@@ -379,6 +387,7 @@ impl<T: Pixel> ContextInner<T> {
         let dg = enc.bitrate == 0 && enc.width * enc.height < 0x53_5200;
         DeepState::new(dg, enc.width, enc.height)
       }),
+      tpl: TplState::default(),
     }
   }
 
@@ -503,9 +512,29 @@ impl<T: Pixel> ContextInner<T> {
   /// Indicates whether more frames need to be processed into `FrameInvariants`
   /// in order for FI lookahead to be full.
   pub fn needs_more_fi_lookahead(&self) -> bool {
-    let ready_frames = self.get_rdo_lookahead_frames().count();
-    ready_frames < self.rdo_lookahead_frames() + 1
+    let needed = self.fi_lookahead_frames();
+    let ready_frames = self
+      .frame_data
+      .range(self.output_frameno..)
+      .filter_map(|(_, data)| data.as_ref())
+      .filter(|data| !data.fi.is_show_existing_frame())
+      .take(needed + 1)
+      .count();
+    ready_frames < needed + 1
       && self.needs_more_frames(self.next_lookahead_frame)
+  }
+
+  /// The number of coded frames after the current one whose
+  /// `FrameInvariants` must exist before it is coded: the RDO lookahead,
+  /// or with the model over deep groups, two whole groups.
+  // SAH: store_extended_group; tpl_lad_mg = 1 adds one mini-GOP of lookahead.
+  fn fi_lookahead_frames(&self) -> usize {
+    let frames = self.rdo_lookahead_frames();
+    if self.inter_cfg.deep && self.config.tpl_recon {
+      frames.max(2 * deep::MAX_GROUP_LEN as usize)
+    } else {
+      frames
+    }
   }
 
   /// Whether key frame placement covers every future source the temporal
@@ -1146,6 +1175,27 @@ impl<T: Pixel> ContextInner<T> {
     Some(Layers { sequence, group: deep::ceil_log2(len), past: 0 })
   }
 
+  /// The quantizer index of a frame coded with deep pyramids in
+  ///  constant-quality mode, or `None` when rate control or the default
+  ///  pyramid chooses it.
+  ///
+  /// With `tpl_recon`, a frame the model has valid statistics for takes
+  ///  [`Self::deep_tpl_qindex`] (SAH with TPL). Every other frame returns
+  ///  `None` and keeps the default quantizer path.
+  fn deep_cq_qindex(
+    &self, fi: &FrameInvariants<T>, output_frameno: u64,
+  ) -> Option<u8> {
+    if self.deep.is_none() || self.config.bitrate > 0 {
+      return None;
+    }
+    // The join point of the two quantizer paths: a frame the model has
+    //  valid statistics for takes its quantizer from them.
+    if self.config.tpl_recon {
+      return self.deep_tpl_qindex(fi, output_frameno);
+    }
+    None
+  }
+
   #[profiling::function]
   pub fn compute_frame_invariants(&mut self) {
     while self.set_frame_properties(self.next_lookahead_output_frameno).is_ok()
@@ -1338,6 +1388,263 @@ impl<T: Pixel> ContextInner<T> {
           bottom_right_block_fraction,
         );
       });
+  }
+
+  /// Leaf-layer quantizer index the model and the frame quantizer start from.
+  fn tpl_leaf_qindex(&self, output_frameno: u64) -> usize {
+    let fti = cmp::min(
+      FRAME_SUBTYPE_P + self.inter_cfg.pyramid_depth as usize,
+      FRAME_SUBTYPE_SEF - 1,
+    );
+    self.rc_state.select_qi(self, output_frameno, fti, None, 0).ac_qi[0]
+      as usize
+  }
+
+  /// Quantizer index the model and the frame quantizer start from: the
+  /// configured index with deep groups, the leaf quantizer otherwise.
+  // SAH: tpl_mc_flow_dispenser and crf_qindex_calc start from the CRF
+  //  qindex (active_worst_quality).
+  fn tpl_cq(&self, output_frameno: u64) -> usize {
+    if self.deep.is_some() {
+      self.config.quantizer
+    } else {
+      self.tpl_leaf_qindex(output_frameno)
+    }
+  }
+
+  /// Hierarchy levels of the mini-GOP a frame belongs to; a key frame
+  /// takes those of the group coded after it.
+  // SAH: hierarchical_levels; a delayed-intra key frame is part of the next
+  //  mini-GOP.
+  fn tpl_levels(&self, fi: &FrameInvariants<T>, output_frameno: u64) -> usize {
+    if self.deep.is_none() {
+      return self.inter_cfg.pyramid_depth as usize;
+    }
+    let group = if fi.frame_type == FrameType::KEY {
+      self
+        .frame_data
+        .get(&(output_frameno + 1))
+        .and_then(|d| d.as_ref())
+        .and_then(|d| d.fi.deep_group)
+    } else {
+      fi.deep_group
+    };
+    // A one-frame group is coded low-delay at one level.
+    group.map_or(
+      0,
+      |(len, _)| if len == 1 { 1 } else { deep::ceil_log2(len) as usize },
+    )
+  }
+
+  /// Runs the reconstruction-based temporal dependency model when the
+  /// current output frame starts a new model window.
+  // SAH: tpl_mc_flow
+  fn run_tpl(&mut self) {
+    let cur = self.output_frameno;
+    let Some(cur_fd) = self.frame_data.get(&cur).and_then(|d| d.as_ref())
+    else {
+      return;
+    };
+    let cur_fi = &cur_fd.fi;
+    if cur_fi.is_show_existing_frame() {
+      return;
+    }
+    let cur_key = cur_fi.frame_type == FrameType::KEY;
+    if !cur_key && cur_fi.pyramid_level != 0 {
+      return;
+    }
+    if self.tpl.last_run_ofn == Some(cur) {
+      return;
+    }
+    // SAH: store_extended_group; the window holds the picture's mini-GOP
+    //  and one more (tpl_lad_mg = 1), at most two mini-GOPs of the
+    //  picture's size, plus the key frame itself.
+    let deep = self.deep.is_some();
+    let group = if deep {
+      1usize << self.tpl_levels(cur_fi, cur)
+    } else {
+      self.inter_cfg.group_input_len as usize
+    };
+    let cap = if cur_key { 1 + 2 * group } else { 2 * group };
+
+    // SAH: input_padded_pic shares its luma with enhanced_pic, so a
+    //  filtered reference is searched in its filtered picture.
+    let source_of = |ofn: u64| -> Option<Arc<Frame<T>>> {
+      Some(self.frame_data.get(&ofn)?.as_ref()?.fs.input.clone())
+    };
+
+    let mut frames = Vec::with_capacity(cap);
+    let mut mini_gops = 0;
+    for (&ofn, data) in self.frame_data.range(cur..) {
+      if frames.len() >= cap {
+        break;
+      }
+      let Some(fd) = data.as_ref() else { break };
+      let fi = &fd.fi;
+      if fi.is_show_existing_frame() {
+        continue;
+      }
+      if ofn != cur && fi.frame_type == FrameType::KEY {
+        break;
+      }
+      // A deep group's base frame is coded first and opens its mini-GOP.
+      if deep && fi.deep_group.is_some_and(|(len, offset)| offset == len) {
+        mini_gops += 1;
+        if mini_gops > 2 {
+          break;
+        }
+      }
+      // SAH: enhanced_pic; the frame is modelled from its filtered picture
+      //  and later frames search the same picture.
+      let source = fd.fs.input.clone();
+      let intra = fi.frame_type == FrameType::KEY || fi.intra_only;
+      let mut refs = ArrayVec::new();
+      if !intra {
+        let mut seen = ArrayVec::<u8, 7>::new();
+        for (mv_index, &rec_index) in fi.ref_frames.iter().enumerate() {
+          if seen.contains(&rec_index) {
+            continue;
+          }
+          seen.push(rec_index);
+          let Some(r) = fi.rec_buffer.frames[rec_index as usize].as_ref()
+          else {
+            continue;
+          };
+          let frame =
+            source_of(r.output_frameno).unwrap_or_else(|| r.frame.clone());
+          refs.push(TplRef { ofn: r.output_frameno, mv_index, frame });
+        }
+      }
+      frames.push(TplFrame {
+        ofn,
+        intra,
+        layer: fi.pyramid_level as usize,
+        hl: self.tpl_levels(fi, ofn),
+        source,
+        refs,
+        me: if intra { None } else { Some(fd.fs.frame_me_stats.clone()) },
+      });
+    }
+    if frames.is_empty() {
+      return;
+    }
+    let params = TplParams {
+      w: self.config.width,
+      h: self.config.height,
+      bd: self.config.bit_depth,
+      cq: self.tpl_cq(cur),
+      cpu: cur_fi.cpu_feature_level,
+    };
+    self.tpl.run(&frames, &params);
+  }
+
+  /// Frame quantizer from the model.
+  // SAH: crf_qindex_calc
+  fn tpl_frame_qps(
+    &self, fi: &FrameInvariants<T>, output_frameno: u64, fti: usize,
+  ) -> crate::rate::QuantizerParameters {
+    let r0 = self
+      .tpl
+      .results
+      .get(&output_frameno)
+      .filter(|r| r.valid)
+      .map(|r| (r.r0, r.group_size));
+    let q = self.tpl_crf_qindex(fi, output_frameno, r0);
+    crate::rate::QuantizerParameters::new_from_base_q_idx(
+      q as u8,
+      self.config.bit_depth,
+      self.config.chroma_sampling,
+      fti == FRAME_SUBTYPE_I,
+    )
+  }
+
+  /// The quantizer index of a deep-group frame from the model, or `None`
+  /// when the model has no valid statistics for the frame. This is the
+  /// value [`Self::deep_cq_qindex`] returns with `tpl_recon`.
+  // SAH: svt_av1_rc_calc_qindex_crf_cqp calls crf_qindex_calc when TPL is
+  //  enabled and cqp_qindex_calc otherwise.
+  fn deep_tpl_qindex(
+    &self, fi: &FrameInvariants<T>, output_frameno: u64,
+  ) -> Option<u8> {
+    let r0 = self
+      .tpl
+      .results
+      .get(&output_frameno)
+      .filter(|r| r.valid)
+      .map(|r| (r.r0, r.group_size))?;
+    Some(self.tpl_crf_qindex(fi, output_frameno, Some(r0)) as u8)
+  }
+
+  // SAH: crf_qindex_calc
+  fn tpl_crf_qindex(
+    &self, fi: &FrameInvariants<T>, output_frameno: u64,
+    r0: Option<(f64, usize)>,
+  ) -> usize {
+    let intra = fi.frame_type == FrameType::KEY || fi.intra_only;
+    let hl = self.tpl_levels(fi, output_frameno);
+    let layer = fi.pyramid_level as usize;
+    let cq = self.tpl_cq(output_frameno);
+    let mut refs = CrfRefs::default();
+    if !intra {
+      let coded_ref = |idx: usize| {
+        let r = fi.rec_buffer.frames[fi.ref_frames[idx] as usize].as_ref()?;
+        self.tpl.coded.get(&r.output_frameno).copied()
+      };
+      if let Some(c) = coded_ref(0) {
+        refs.l0_q = Some(c.q);
+        refs.l0_layer = c.layer;
+      }
+      if let Some(c) = (4..7)
+        .filter_map(coded_ref)
+        .find(|c| c.input_frameno > fi.input_frameno)
+      {
+        refs.l1_q = Some(c.q);
+        refs.l1_layer = Some(c.layer);
+      }
+    }
+    let best = cmp::max(1, self.config.min_quantizer as usize);
+    crf_qindex_calc(
+      cq,
+      hl,
+      layer,
+      intra,
+      r0,
+      refs,
+      best,
+      255,
+      self.config.bit_depth,
+    )
+  }
+
+  /// Hands the model's superblock results to the frame when its layer
+  /// derives superblock quantizers and block lambdas from them. The
+  /// lookahead's temporal distortion scales are not used.
+  // SAH: svt_aom_sb_qp_derivation_tpl_la
+  fn tpl_apply_lambda(
+    &self, frame_data: &mut FrameData<T>, output_frameno: u64, base_q: usize,
+  ) {
+    let fi = &mut frame_data.fi;
+    let intra = fi.frame_type == FrameType::KEY || fi.intra_only;
+    let hl = self.tpl_levels(fi, output_frameno);
+    let layer = fi.pyramid_level as usize;
+    let (_, md, signal) = r0_flags(hl, layer, intra);
+    fi.tpl_model = if md && base_q != 0 {
+      self.tpl.results.get(&output_frameno).filter(|r| r.valid).map(|r| {
+        Arc::new(TplSbModel {
+          beta: r.beta.clone(),
+          factors: r.factors.clone(),
+          cols: r.grid.cols,
+          rows: r.grid.rows,
+          intra,
+          signal,
+        })
+      })
+    } else {
+      None
+    };
+    if let Some(coded_data) = fi.coded_frame_data.as_mut() {
+      coded_data.distortion_scales.fill(DistortionScale::default());
+    }
   }
 
   /// Computes the block importances for the current output frame.
@@ -1612,8 +1919,42 @@ impl<T: Pixel> ContextInner<T> {
 
     let mut log_isqrt_mean_scale = 0i64;
 
-    if let Some(coded_data) = frame_data.fi.coded_frame_data.as_mut() {
-      if self.config.tune == Tune::Psychovisual {
+    let tpl_recon = self.config.tpl_recon;
+    if tpl_recon {
+      if let Some(coded_data) = frame_data.fi.coded_frame_data.as_mut() {
+        // Variance boost replaces activity masking, which the reference does
+        // not have.
+        if self.config.tune == Tune::Psychovisual
+          && !self.config.variance_boost
+        {
+          let frame =
+            self.frame_q[&frame_data.fi.input_frameno].as_ref().unwrap();
+          coded_data.activity_mask =
+            ActivityMask::from_plane(&frame.planes[0]);
+          coded_data.activity_mask.fill_scales(
+            frame_data.fi.sequence.bit_depth,
+            &mut coded_data.activity_scales,
+          );
+          let inv_mean =
+            DistortionScale::inv_mean(&coded_data.activity_scales);
+          for scale in coded_data.activity_scales.iter_mut() {
+            *scale *= inv_mean;
+          }
+          coded_data
+            .spatiotemporal_scores
+            .clone_from(&coded_data.activity_scales);
+        } else {
+          coded_data.activity_mask = ActivityMask::default();
+          coded_data.spatiotemporal_scores =
+            vec![DistortionScale::default(); coded_data.activity_scales.len()]
+              .into_boxed_slice();
+        }
+      }
+    } else if let Some(coded_data) = frame_data.fi.coded_frame_data.as_mut() {
+      // Variance boost replaces activity masking, which the reference does
+      // not have.
+      if self.config.tune == Tune::Psychovisual && !self.config.variance_boost
+      {
         let frame =
           self.frame_q[&frame_data.fi.input_frameno].as_ref().unwrap();
         coded_data.activity_mask = ActivityMask::from_plane(&frame.planes[0]);
@@ -1651,14 +1992,39 @@ impl<T: Pixel> ContextInner<T> {
     }
 
     let fti = frame_data.fi.get_frame_subtype();
-    let mut qps = self.rc_state.select_qi(
-      self,
-      cur_output_frameno,
-      fti,
-      self.maybe_prev_log_base_q,
-      log_isqrt_mean_scale,
-    );
+    // Deep groups take the model's quantizer through deep_cq_qindex.
+    let tpl_qps =
+      if tpl_recon && self.deep.is_none() && self.rc_state.quantizer_mode() {
+        Some(self.tpl_frame_qps(&frame_data.fi, cur_output_frameno, fti))
+      } else {
+        None
+      };
+    let mut qps = match tpl_qps {
+      Some(qps) => qps,
+      None => match self.deep_cq_qindex(&frame_data.fi, cur_output_frameno) {
+        // The index is final: no activity scale moves it again.
+        Some(qindex) => self.rc_state.select_qindex_qi(
+          qindex,
+          self.config.bit_depth,
+          self.config.chroma_sampling,
+        ),
+        None => self.rc_state.select_qi(
+          self,
+          cur_output_frameno,
+          fti,
+          self.maybe_prev_log_base_q,
+          log_isqrt_mean_scale,
+        ),
+      },
+    };
     frame_data.fi.set_quantizers(&qps);
+    if tpl_recon {
+      self.tpl_apply_lambda(
+        &mut frame_data,
+        cur_output_frameno,
+        qps.ac_qi[0] as usize,
+      );
+    }
 
     if self.rc_state.needs_trial_encode(fti) {
       let mut trial_fs = frame_data.fs.clone();
@@ -1680,6 +2046,13 @@ impl<T: Pixel> ContextInner<T> {
         log_isqrt_mean_scale,
       );
       frame_data.fi.set_quantizers(&adjusted);
+      if tpl_recon {
+        self.tpl_apply_lambda(
+          &mut frame_data,
+          cur_output_frameno,
+          adjusted.ac_qi[0] as usize,
+        );
+      }
       if self.rc_state.is_second_pass() {
         // Charge the final encode at the quantizer used after the calibration trial.
         qps = adjusted;
@@ -1688,6 +2061,16 @@ impl<T: Pixel> ContextInner<T> {
 
     let data =
       encode_frame(&mut frame_data.fi, &mut frame_data.fs, &self.inter_cfg);
+    if tpl_recon {
+      self.tpl.coded.insert(
+        cur_output_frameno,
+        TplCoded {
+          q: frame_data.fi.base_q_idx as usize,
+          layer: frame_data.fi.pyramid_level as usize,
+          input_frameno: frame_data.fi.input_frameno,
+        },
+      );
+    }
     #[cfg(feature = "dump_lookahead_data")]
     {
       let input_frameno = frame_data.fi.input_frameno;
@@ -1796,7 +2179,9 @@ impl<T: Pixel> ContextInner<T> {
       return Err(EncoderStatus::LimitReached);
     }
 
-    if self.config.temporal_rdo() {
+    if self.config.tpl_recon {
+      self.run_tpl();
+    } else if self.config.temporal_rdo() {
       // Compute the block importances for the current output frame.
       self.compute_block_importances();
     }

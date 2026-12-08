@@ -256,6 +256,7 @@ pub const fn clip_visible_bsize(
 fn compute_distortion<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, bsize: BlockSize,
   is_chroma_block: bool, tile_bo: TileBlockOffset, luma_only: bool,
+  tx_size: TxSize,
 ) -> ScaledDistortion {
   let area = Area::BlockStartingAt { bo: tile_bo.0 };
   let input_region = ts.input_tile.planes[0].subregion(area);
@@ -274,6 +275,7 @@ fn compute_distortion<T: Pixel>(
   if visible_w == 0 || visible_h == 0 {
     return ScaledDistortion::zero();
   }
+  let cb_scale = coding_block_scale(fi, frame_bo, bsize);
 
   let mut distortion = match fi.config.tune {
     Tune::Psychovisual => cdef_dist_wxh(
@@ -283,11 +285,13 @@ fn compute_distortion<T: Pixel>(
       visible_h,
       fi.sequence.bit_depth,
       |bias_area, bsize| {
-        distortion_scale(
-          fi,
-          input_region.subregion(bias_area).frame_block_offset(),
-          bsize,
-        )
+        cb_scale.unwrap_or_else(|| {
+          distortion_scale(
+            fi,
+            input_region.subregion(bias_area).frame_block_offset(),
+            bsize,
+          )
+        })
       },
       fi.cpu_feature_level,
     ),
@@ -297,16 +301,32 @@ fn compute_distortion<T: Pixel>(
       visible_w,
       visible_h,
       |bias_area, bsize| {
-        distortion_scale(
-          fi,
-          input_region.subregion(bias_area).frame_block_offset(),
-          bsize,
-        )
+        cb_scale.unwrap_or_else(|| {
+          distortion_scale(
+            fi,
+            input_region.subregion(bias_area).frame_block_offset(),
+            bsize,
+          )
+        })
       },
       fi.sequence.bit_depth,
       fi.cpu_feature_level,
     ),
   } * fi.dist_scale[0];
+
+  if fi.config.psy_rd {
+    distortion += psy_rd_distortion(
+      fi,
+      0,
+      &input_region,
+      &rec_region,
+      visible_w,
+      visible_h,
+      tx_size.width(),
+      tx_size.height(),
+      cb_scale,
+    ) * fi.dist_scale[0];
+  }
 
   if is_chroma_block
     && !luma_only
@@ -323,6 +343,7 @@ fn compute_distortion<T: Pixel>(
     } else {
       (4 + visible_h + ydec) >> ydec
     };
+    let uv_tx_size = bsize.largest_chroma_tx_size(xdec, ydec);
 
     for p in 1..3 {
       let input_region = ts.input_tile.planes[p].subregion(area);
@@ -333,18 +354,103 @@ fn compute_distortion<T: Pixel>(
         chroma_w,
         chroma_h,
         |bias_area, bsize| {
-          distortion_scale(
-            fi,
-            input_region.subregion(bias_area).frame_block_offset(),
-            bsize,
-          )
+          cb_scale.unwrap_or_else(|| {
+            distortion_scale(
+              fi,
+              input_region.subregion(bias_area).frame_block_offset(),
+              bsize,
+            )
+          })
         },
         fi.sequence.bit_depth,
         fi.cpu_feature_level,
       ) * fi.dist_scale[p];
+      if fi.config.psy_rd {
+        distortion += psy_rd_distortion(
+          fi,
+          p,
+          &input_region,
+          &rec_region,
+          chroma_w,
+          chroma_h,
+          uv_tx_size.width(),
+          uv_tx_size.height(),
+          cb_scale,
+        ) * fi.dist_scale[p];
+      }
     }
   }
   distortion
+}
+
+/// The psychovisual ("AC bias") distortion term of a `w`x`h` area coded
+/// with `tx_w`x`tx_h` transform blocks, in the units of a squared error and
+/// with the same per-area bias as the squared error.
+///
+/// The term is computed and rounded for each transform block, at its
+/// visible size.
+// SAH: full_loop_core, tx_type_search, svt_aom_full_loop_uv
+fn psy_rd_distortion<T: Pixel>(
+  fi: &FrameInvariants<T>, plane: usize, src: &PlaneRegion<'_, T>,
+  rec: &PlaneRegion<'_, T>, w: usize, h: usize, tx_w: usize, tx_h: usize,
+  uniform_scale: Option<DistortionScale>,
+) -> Distortion {
+  use crate::ac_bias::{effective_ac_bias, psy_distortion, psy_energy_gap};
+
+  let ac_bias =
+    effective_ac_bias(!fi.frame_type.has_inter(), fi.pyramid_level);
+  let bit_depth = fi.sequence.bit_depth;
+  let src_energy = fi.psy_source.as_deref().map(|e| &e.planes[plane]);
+  let bias_at = |x: usize, y: usize| {
+    distortion_scale(
+      fi,
+      src
+        .subregion(Area::StartingAt { x: x as isize, y: y as isize })
+        .frame_block_offset(),
+      BlockSize::BLOCK_8X8,
+    )
+  };
+
+  let mut sum = Distortion::zero();
+  for ty in (0..h).step_by(tx_h) {
+    for tx in (0..w).step_by(tx_w) {
+      let (bw, bh) = ((w - tx).min(tx_w), (h - ty).min(tx_h));
+      if uniform_scale.is_some() || !fi.config.temporal_rdo() {
+        // The coding block has one bias.
+        let gap =
+          psy_energy_gap(src, rec, tx, ty, bw, bh, bit_depth, src_energy);
+        let scale = uniform_scale.unwrap_or_else(|| bias_at(0, 0));
+        sum += RawDistortion(psy_distortion(gap, ac_bias)) * scale;
+        continue;
+      }
+      // The bias varies by 8x8 area: weigh each area's share of the energy
+      // gap by its bias. A transform block narrower or shorter than 8 uses
+      // 4x4 energies, which tile it the same way at any area size.
+      let mut gap = 0u64;
+      let mut weighted = 0u64;
+      for y in (0..bh).step_by(8) {
+        for x in (0..bw).step_by(8) {
+          let g = psy_energy_gap(
+            src,
+            rec,
+            tx + x,
+            ty + y,
+            (bw - x).min(8),
+            (bh - y).min(8),
+            bit_depth,
+            src_energy,
+          );
+          gap += g;
+          weighted += g * u64::from(bias_at(tx + x, ty + y).0);
+        }
+      }
+      if gap > 0 {
+        let scale = DistortionScale(((weighted + gap / 2) / gap) as u32);
+        sum += RawDistortion(psy_distortion(gap, ac_bias)) * scale;
+      }
+    }
+  }
+  sum
 }
 
 // Compute the transform-domain distortion for an encode
@@ -374,6 +480,8 @@ fn compute_tx_distortion<T: Pixel>(
   if visible_w == 0 || visible_h == 0 {
     return ScaledDistortion::zero();
   }
+  let cb_scale =
+    coding_block_scale(fi, ts.to_frame_block_offset(tile_bo), bsize);
 
   let mut distortion = if skip {
     sse_wxh(
@@ -382,11 +490,13 @@ fn compute_tx_distortion<T: Pixel>(
       visible_w,
       visible_h,
       |bias_area, bsize| {
-        distortion_scale(
-          fi,
-          input_region.subregion(bias_area).frame_block_offset(),
-          bsize,
-        )
+        cb_scale.unwrap_or_else(|| {
+          distortion_scale(
+            fi,
+            input_region.subregion(bias_area).frame_block_offset(),
+            bsize,
+          )
+        })
       },
       fi.sequence.bit_depth,
       fi.cpu_feature_level,
@@ -421,11 +531,13 @@ fn compute_tx_distortion<T: Pixel>(
         chroma_w,
         chroma_h,
         |bias_area, bsize| {
-          distortion_scale(
-            fi,
-            input_region.subregion(bias_area).frame_block_offset(),
-            bsize,
-          )
+          cb_scale.unwrap_or_else(|| {
+            distortion_scale(
+              fi,
+              input_region.subregion(bias_area).frame_block_offset(),
+              bsize,
+            )
+          })
         },
         fi.sequence.bit_depth,
         fi.cpu_feature_level,
@@ -433,6 +545,26 @@ fn compute_tx_distortion<T: Pixel>(
     }
   }
   distortion
+}
+
+/// With per-superblock quantizers, the distortion scale of a whole coding
+/// block: it follows the rate-distortion multiplier of the superblock's
+/// quantizer and, where propagation statistics tune the block lambdas, of
+/// the 16x16 blocks the coding block covers. `None` without variance boost
+/// or per-superblock quantizers.
+// SAH: av1_lambda_assign_md, svt_aom_set_tuned_blk_lambda
+pub fn coding_block_scale<T: Pixel>(
+  fi: &FrameInvariants<T>, frame_bo: PlaneBlockOffset, bsize: BlockSize,
+) -> Option<DistortionScale> {
+  let Some(sbq) = fi.sb_quantizers.as_deref() else {
+    return fi.config.variance_boost.then(DistortionScale::default);
+  };
+  let sb = sbq.dist_scale[fi.sb_index(frame_bo)];
+  let x = frame_bo.0.x >> IMPORTANCE_BLOCK_TO_BLOCK_SHIFT;
+  let y = frame_bo.0.y >> IMPORTANCE_BLOCK_TO_BLOCK_SHIFT;
+  let w = (bsize.width() >> 3).max(1);
+  let h = (bsize.height() >> 3).max(1);
+  Some(sbq.coding_block_scale(x, y, w, h).map_or(sb, |block| sb * block))
 }
 
 /// Compute a scaling factor to multiply the distortion of a block by,
@@ -445,6 +577,13 @@ fn compute_tx_distortion<T: Pixel>(
 pub fn distortion_scale<T: Pixel>(
   fi: &FrameInvariants<T>, frame_bo: PlaneBlockOffset, bsize: BlockSize,
 ) -> DistortionScale {
+  let x = frame_bo.0.x >> IMPORTANCE_BLOCK_TO_BLOCK_SHIFT;
+  let y = frame_bo.0.y >> IMPORTANCE_BLOCK_TO_BLOCK_SHIFT;
+
+  // Variance boost replaces the temporal scales below.
+  if let Some(scale) = coding_block_scale(fi, frame_bo, bsize) {
+    return scale;
+  }
   if !fi.config.temporal_rdo() {
     return DistortionScale::default();
   }
@@ -452,9 +591,6 @@ pub fn distortion_scale<T: Pixel>(
   // where distortion is computed on > 8x8 blocks, so we should never hit this
   // assert.
   assert!(bsize <= BlockSize::BLOCK_8X8);
-
-  let x = frame_bo.0.x >> IMPORTANCE_BLOCK_TO_BLOCK_SHIFT;
-  let y = frame_bo.0.y >> IMPORTANCE_BLOCK_TO_BLOCK_SHIFT;
 
   let coded_data = fi.coded_frame_data.as_ref().unwrap();
   coded_data.distortion_scales[y * coded_data.w_in_imp_b + x]
@@ -486,6 +622,20 @@ pub fn spatiotemporal_scale<T: Pixel>(
   }
 
   let mut sum = 0;
+  if fi.config.tpl_recon {
+    // The model's per-block scales are lambda scales only; delta-q from the
+    // model is a separate hook, so segments follow activity alone.
+    for y in y0..y1 {
+      sum += take_slice(
+        &coded_data.activity_scales[y * coded_data.w_in_imp_b..][x0..x1],
+        MAX_SB_IN_IMP_B,
+      )
+      .iter()
+      .map(|a| (a.0 as u64) << DistortionScale::SHIFT)
+      .sum::<u64>();
+    }
+    return DistortionScale(((sum + (den >> 1)) / den) as u32);
+  }
   for y in y0..y1 {
     sum += take_slice(
       &coded_data.distortion_scales[y * coded_data.w_in_imp_b..][x0..x1],
@@ -919,7 +1069,15 @@ fn luma_chroma_mode_rdo<T: Pixel>(
             false,
           )
         } else {
-          compute_distortion(fi, ts, bsize, is_chroma_block, tile_bo, false)
+          compute_distortion(
+            fi,
+            ts,
+            bsize,
+            is_chroma_block,
+            tile_bo,
+            false,
+            tx_size,
+          )
         };
         let is_zero_dist = distortion.0 == 0;
         let rd = compute_rd_cost(fi, rate, distortion);
@@ -1079,8 +1237,15 @@ pub fn rdo_mode_decision<T: Pixel>(
         let rate = wr.tell_frac() - tell;
 
         // For CFL, tx-domain distortion is not an option.
-        let distortion =
-          compute_distortion(fi, ts, bsize, is_chroma_block, tile_bo, false);
+        let distortion = compute_distortion(
+          fi,
+          ts,
+          bsize,
+          is_chroma_block,
+          tile_bo,
+          false,
+          best.tx_size,
+        );
         let rd = compute_rd_cost(fi, rate, distortion);
         if rd < best.rd_cost {
           best.rd_cost = rd;
@@ -1927,7 +2092,15 @@ pub fn rdo_tx_type_decision<T: Pixel>(
         true,
       )
     } else {
-      compute_distortion(fi, ts, bsize, is_chroma_block, tile_bo, true)
+      compute_distortion(
+        fi,
+        ts,
+        bsize,
+        is_chroma_block,
+        tile_bo,
+        true,
+        tx_size,
+      )
     };
     cw.rollback(cw_checkpoint.as_ref().unwrap());
 
@@ -2196,7 +2369,14 @@ pub(crate) fn frame_loop_plane_error<T: Pixel>(
         // area)
         let frame_bo =
           base.with_offset(loop_bo.0.x as isize, loop_bo.0.y as isize);
-        let bias = distortion_scale(fi, frame_bo, BlockSize::BLOCK_8X8);
+        // With variance boost the reference searches loop filters with
+        // the frame lambda.
+        // SAH: svt_aom_lambda_assign
+        let bias = if fi.config.variance_boost {
+          DistortionScale::default()
+        } else {
+          distortion_scale(fi, frame_bo, BlockSize::BLOCK_8X8)
+        };
 
         let src_region =
           src_plane.subregion(Area::BlockStartingAt { bo: loop_bo.0 });

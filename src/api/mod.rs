@@ -23,6 +23,8 @@ pub(crate) mod deep;
 pub(crate) mod internal;
 /// Lookahead-specific methods
 pub(crate) mod lookahead;
+/// Reconstruction-based temporal dependency model
+pub(crate) mod tpl;
 
 mod util;
 

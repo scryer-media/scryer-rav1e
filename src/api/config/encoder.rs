@@ -99,6 +99,18 @@ pub struct EncoderConfig {
   /// Apply motion-compensated temporal filtering to reference pictures.
   #[cfg_attr(feature = "serialize", serde(default))]
   pub temporal_filter: bool,
+  /// Drive frame quantizers and block lambdas from a quantizer-aware,
+  /// reconstruction-based temporal dependency model.
+  #[cfg_attr(feature = "serialize", serde(default))]
+  pub tpl_recon: bool,
+  /// Lower the quantizer of low-variance (flat, dark, gradient) superblocks
+  /// with per-superblock delta-q.
+  #[cfg_attr(feature = "serialize", serde(default))]
+  pub variance_boost: bool,
+  /// Add an AC energy-preservation term to rate-distortion decisions so
+  /// texture and grain are kept instead of smoothed.
+  #[cfg_attr(feature = "serialize", serde(default))]
+  pub psy_rd: bool,
   /// The minimum allowed base quantizer to use in bitrate mode.
   pub min_quantizer: u8,
   /// The target bitrate for the bitrate mode.
@@ -183,6 +195,9 @@ impl EncoderConfig {
       quantizer: 100,
       cdef_search: false,
       temporal_filter: false,
+      tpl_recon: false,
+      variance_boost: false,
+      psy_rd: false,
       bitrate: 0,
       tune: Tune::default(),
       film_grain_params: None,
