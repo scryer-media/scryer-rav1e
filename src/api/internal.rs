@@ -1514,12 +1514,12 @@ impl<T: Pixel> ContextInner<T> {
   }
 
   /// Quantizer index the model and the frame quantizer start from: the
-  /// configured index with deep groups, the leaf quantizer otherwise.
+  /// sequence quantizer with deep groups, the leaf quantizer otherwise.
   // SAH: tpl_mc_flow_dispenser and crf_qindex_calc start from the CRF
   //  qindex (active_worst_quality).
   fn tpl_cq(&self, output_frameno: u64) -> usize {
     if self.deep.is_some() {
-      self.config.quantizer
+      crate::seq_qp::sequence_quantizer(&self.config)
     } else {
       self.tpl_leaf_qindex(output_frameno)
     }

@@ -157,7 +157,9 @@ pub(super) fn filter_frame<T: Pixel>(
     fi.intra_only,
     fi.pyramid_level as usize,
     levels,
-    weights::configured_tf_qindex(fi.config.quantizer as u8),
+    weights::configured_tf_qindex(
+      crate::seq_qp::sequence_quantizer(&fi.config) as u8,
+    ),
     depth,
   );
   // SAH: svt_av1_init_temporal_filtering.

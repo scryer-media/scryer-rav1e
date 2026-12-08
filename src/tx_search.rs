@@ -171,7 +171,9 @@ fn qp_th_scale(qp: u32) -> (u32, u32) {
 impl Controls {
   fn new<T: Pixel>(fi: &FrameInvariants<T>) -> Self {
     // SAH: the 0..63 qp maps to qindex 4 * qp, with 63 at 255.
-    let qp = (fi.config.quantizer as u32).div_ceil(4).min(63);
+    let qp = (crate::seq_qp::sequence_quantizer(&fi.config) as u32)
+      .div_ceil(4)
+      .min(63);
     let is_base = fi.pyramid_level == 0;
     let is_last_layer = fi.pyramid_level >= 2;
 

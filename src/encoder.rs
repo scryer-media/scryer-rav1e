@@ -5584,7 +5584,7 @@ fn variance_boost_quantizers<T: Pixel>(
     &stats,
     fi.sb_width,
     fi.base_q_idx,
-    fi.config.quantizer.min(255) as u8,
+    crate::seq_qp::sequence_quantizer(&fi.config).min(255) as u8,
     fi.sequence.bit_depth,
     curve,
     kind,

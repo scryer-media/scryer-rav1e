@@ -115,6 +115,7 @@ mod rate;
 mod recon_intra;
 mod scan_order;
 mod segmentation;
+mod seq_qp;
 mod stats;
 mod temporal_filter;
 #[doc(hidden)]
