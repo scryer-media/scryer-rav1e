@@ -60,6 +60,14 @@ macro_rules! tile_blocks_common {
         cols: usize,
         rows: usize,
       ) -> Self {
+        // `cols` and `rows` of `FrameBlocks` are public, so the last row is
+        // checked through its bounds-checked indexing against the storage.
+        assert!(x.checked_add(cols).is_some_and(|end| end <= frame_blocks.cols));
+        let end_row = y.checked_add(rows).expect("rows overflow");
+        assert!(end_row.checked_mul(frame_blocks.cols).is_some());
+        if rows > 0 {
+          let _ = &frame_blocks[end_row - 1];
+        }
         Self {
           data: & $($opt_mut)? frame_blocks[y][x],
           x,
@@ -339,5 +347,25 @@ impl IndexMut<TileBlockOffset> for TileBlocksMut<'_> {
   #[inline(always)]
   fn index_mut(&mut self, bo: TileBlockOffset) -> &mut Self::Output {
     &mut self[bo.0.y][bo.0.x]
+  }
+}
+
+#[cfg(test)]
+mod test {
+  use super::*;
+
+  #[test]
+  #[should_panic]
+  fn new_rejects_cols_past_frame() {
+    let fb = FrameBlocks::new(8, 8);
+    let _ = TileBlocks::new(&fb, 4, 0, 8, 8);
+  }
+
+  #[test]
+  #[should_panic]
+  fn new_checks_rows_against_storage() {
+    let mut fb = FrameBlocks::new(8, 8);
+    fb.rows = 64;
+    let _ = TileBlocksMut::new(&mut fb, 0, 0, 8, 64);
   }
 }

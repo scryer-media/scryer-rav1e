@@ -48,9 +48,8 @@ pub struct TileRestorationUnitsMut<'a> {
 // common impl for TileRestorationUnits and TileRestorationUnitsMut
 macro_rules! tile_restoration_units_common {
   // $name: TileRestorationUnits or TileRestorationUnitsMut
-  // $null: null or null_mut
   // $opt_mut: nothing or mut
-  ($name:ident, $null:ident $(,$opt_mut:tt)?) => {
+  ($name:ident $(,$opt_mut:tt)?) => {
     impl<'a> $name<'a> {
 
       #[inline(always)]
@@ -61,18 +60,28 @@ macro_rules! tile_restoration_units_common {
         cols: usize,
         rows: usize,
       ) -> Self {
+        assert!(x.checked_add(cols).is_some_and(|end| end <= frame_units.cols));
+        let end_row = y.checked_add(rows).expect("rows overflow");
+        let (data, stride) = if x < frame_units.cols && y < frame_units.rows {
+          // `cols` and `rows` of `FrameRestorationUnits` are public, so the
+          // last row is checked through its bounds-checked indexing.
+          assert!(end_row.checked_mul(frame_units.cols).is_some());
+          if rows > 0 {
+            let _ = &frame_units[end_row - 1];
+          }
+          (& $($opt_mut)? frame_units[y][x] as _, frame_units.cols)
+        } else {
+          // on edges, a tile may contain no restoration units
+          assert!(cols == 0 || rows == 0);
+          (ptr::NonNull::dangling().as_ptr() as _, 0)
+        };
         Self {
-          data: if x < frame_units.cols && y < frame_units.rows {
-            & $($opt_mut)? frame_units[y][x]
-          } else {
-            // on edges, a tile may contain no restoration units
-            ptr::$null()
-          },
+          data,
           x,
           y,
           cols,
           rows,
-          stride: frame_units.cols,
+          stride,
           phantom: PhantomData,
         }
       }
@@ -117,8 +126,8 @@ macro_rules! tile_restoration_units_common {
   }
 }
 
-tile_restoration_units_common!(TileRestorationUnits, null);
-tile_restoration_units_common!(TileRestorationUnitsMut, null_mut, mut);
+tile_restoration_units_common!(TileRestorationUnits);
+tile_restoration_units_common!(TileRestorationUnitsMut, mut);
 
 impl TileRestorationUnitsMut<'_> {
   #[inline(always)]
@@ -422,5 +431,24 @@ impl TileRestorationStateMut<'_> {
         self.planes[2].as_const(),
       ],
     }
+  }
+}
+
+#[cfg(test)]
+mod test {
+  use super::*;
+
+  #[test]
+  #[should_panic]
+  fn units_reject_cols_past_frame() {
+    let units = FrameRestorationUnits::new(2, 2);
+    let _ = TileRestorationUnits::new(&units, 1, 0, 2, 1);
+  }
+
+  #[test]
+  fn units_past_the_frame_edge_are_empty() {
+    let mut units = FrameRestorationUnits::new(2, 2);
+    let tile = TileRestorationUnitsMut::new(&mut units, 2, 0, 0, 2);
+    assert!(tile[1].is_empty());
   }
 }
