@@ -19,5 +19,6 @@ pub mod obmc;
 pub mod predict;
 pub mod psy;
 pub mod quantize;
+mod quantize_kernels;
 pub mod transform;
 pub mod warp;

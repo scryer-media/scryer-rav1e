@@ -16,6 +16,20 @@ use crate::transform::TxSize;
 pub(crate) fn quant_matrix(
   level: u8, is_chroma: bool, tx_size: TxSize,
 ) -> Option<&'static [u8]> {
+  weights(level, is_chroma, tx_size, false)
+}
+
+/// The forward quantization weights `(1024 + w / 2) / w` of the inverse
+/// weights `w` of `quant_matrix`, in the same order.
+pub(crate) fn forward_quant_matrix(
+  level: u8, is_chroma: bool, tx_size: TxSize,
+) -> Option<&'static [u8]> {
+  weights(level, is_chroma, tx_size, true)
+}
+
+fn weights(
+  level: u8, is_chroma: bool, tx_size: TxSize, forward: bool,
+) -> Option<&'static [u8]> {
   use TxSize::*;
 
   if level == 15 {
@@ -23,23 +37,70 @@ pub(crate) fn quant_matrix(
   }
   let level = usize::from(level);
   let plane = usize::from(is_chroma);
+  macro_rules! pick {
+    ($inverse:ident, $forward:ident) => {
+      if forward {
+        &$forward[level][plane][..]
+      } else {
+        &$inverse[level][plane][..]
+      }
+    };
+  }
   Some(match tx_size {
-    TX_4X4 => &QM_4X4[level][plane],
-    TX_8X8 => &QM_8X8[level][plane],
-    TX_16X16 => &QM_16X16[level][plane],
-    TX_32X32 | TX_32X64 | TX_64X32 | TX_64X64 => &QM_32X32[level][plane],
-    TX_4X8 => &QM_4X8[level][plane],
-    TX_8X4 => &QM_8X4[level][plane],
-    TX_8X16 => &QM_8X16[level][plane],
-    TX_16X8 => &QM_16X8[level][plane],
-    TX_16X32 | TX_16X64 => &QM_16X32[level][plane],
-    TX_32X16 | TX_64X16 => &QM_32X16[level][plane],
-    TX_4X16 => &QM_4X16[level][plane],
-    TX_16X4 => &QM_16X4[level][plane],
-    TX_8X32 => &QM_8X32[level][plane],
-    TX_32X8 => &QM_32X8[level][plane],
+    TX_4X4 => pick!(QM_4X4, FQM_4X4),
+    TX_8X8 => pick!(QM_8X8, FQM_8X8),
+    TX_16X16 => pick!(QM_16X16, FQM_16X16),
+    TX_32X32 | TX_32X64 | TX_64X32 | TX_64X64 => pick!(QM_32X32, FQM_32X32),
+    TX_4X8 => pick!(QM_4X8, FQM_4X8),
+    TX_8X4 => pick!(QM_8X4, FQM_8X4),
+    TX_8X16 => pick!(QM_8X16, FQM_8X16),
+    TX_16X8 => pick!(QM_16X8, FQM_16X8),
+    TX_16X32 | TX_16X64 => pick!(QM_16X32, FQM_16X32),
+    TX_32X16 | TX_64X16 => pick!(QM_32X16, FQM_32X16),
+    TX_4X16 => pick!(QM_4X16, FQM_4X16),
+    TX_16X4 => pick!(QM_16X4, FQM_16X4),
+    TX_8X32 => pick!(QM_8X32, FQM_8X32),
+    TX_32X8 => pick!(QM_32X8, FQM_32X8),
   })
 }
+
+const fn forward<const N: usize>(
+  inverse: &[[[u8; N]; 2]; 15],
+) -> [[[u8; N]; 2]; 15] {
+  let mut out = [[[0; N]; 2]; 15];
+  let mut level = 0;
+  while level < 15 {
+    let mut plane = 0;
+    while plane < 2 {
+      let mut i = 0;
+      while i < N {
+        let w = inverse[level][plane][i] as u32;
+        let f = (1024 + w / 2) / w;
+        assert!(f <= u8::MAX as u32);
+        out[level][plane][i] = f as u8;
+        i += 1;
+      }
+      plane += 1;
+    }
+    level += 1;
+  }
+  out
+}
+
+static FQM_4X4: [[[u8; 16]; 2]; 15] = forward(&QM_4X4);
+static FQM_8X8: [[[u8; 64]; 2]; 15] = forward(&QM_8X8);
+static FQM_16X16: [[[u8; 256]; 2]; 15] = forward(&QM_16X16);
+static FQM_32X32: [[[u8; 1024]; 2]; 15] = forward(&QM_32X32);
+static FQM_4X8: [[[u8; 32]; 2]; 15] = forward(&QM_4X8);
+static FQM_8X4: [[[u8; 32]; 2]; 15] = forward(&QM_8X4);
+static FQM_8X16: [[[u8; 128]; 2]; 15] = forward(&QM_8X16);
+static FQM_16X8: [[[u8; 128]; 2]; 15] = forward(&QM_16X8);
+static FQM_16X32: [[[u8; 512]; 2]; 15] = forward(&QM_16X32);
+static FQM_32X16: [[[u8; 512]; 2]; 15] = forward(&QM_32X16);
+static FQM_4X16: [[[u8; 64]; 2]; 15] = forward(&QM_4X16);
+static FQM_16X4: [[[u8; 64]; 2]; 15] = forward(&QM_16X4);
+static FQM_8X32: [[[u8; 256]; 2]; 15] = forward(&QM_8X32);
+static FQM_32X8: [[[u8; 256]; 2]; 15] = forward(&QM_32X8);
 
 #[cfg(test)]
 mod test {
@@ -68,6 +129,29 @@ mod test {
       }
     }
     assert_eq!(sizes, TxSize::TX_SIZES_ALL);
+  }
+
+  #[test]
+  fn forward_quant_matrix_inverts_each_weight() {
+    for i in 0..TxSize::TX_SIZES_ALL {
+      // SAFETY: TxSize is a fieldless u8 enum with TX_SIZES_ALL variants.
+      let tx = unsafe { std::mem::transmute::<u8, TxSize>(i as u8) };
+      for chroma in [false, true] {
+        assert!(forward_quant_matrix(15, chroma, tx).is_none());
+        for level in 0..15 {
+          let inverse = quant_matrix(level, chroma, tx);
+          let forward = forward_quant_matrix(level, chroma, tx).unwrap();
+          assert_eq!(forward.len(), inverse.unwrap().len());
+          for (pos, &f) in forward.iter().enumerate() {
+            assert_eq!(
+              u32::from(f),
+              crate::quantize::forward_weight(inverse, pos),
+              "{tx:?} level {level} chroma {chroma} pos {pos}"
+            );
+          }
+        }
+      }
+    }
   }
 
   #[test]

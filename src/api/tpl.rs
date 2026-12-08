@@ -25,6 +25,7 @@ use crate::predict::{
   dispatch_predict_intra, intra_mode_to_angle, PredictionMode,
   PredictionVariant,
 };
+use crate::quantize::optimize::FpQuant;
 use crate::quantize::{ac_q, dc_q};
 use crate::scan_order::av1_scan_orders;
 use crate::tiling::*;
@@ -495,57 +496,31 @@ pub(crate) fn tpl_frame_qindex(
 /// Quantizer of the model.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TplQuant {
-  dequant: [i64; 2],
-  quant_fp: [i64; 2],
-  round_fp: [i64; 2],
-  bd: usize,
+  fp: FpQuant,
 }
 
 impl TplQuant {
   // libaom: av1_build_quantizer
   pub(crate) fn new(qindex: usize, bd: usize) -> Self {
-    let dc = dcq(qindex, bd);
-    let ac = acq(qindex, bd);
-    TplQuant {
-      dequant: [dc, ac],
-      quant_fp: [(1 << 16) / dc, (1 << 16) / ac],
-      round_fp: [(64 * dc) >> 7, (64 * ac) >> 7],
-      bd,
-    }
+    Self::from_dequant([dcq(qindex, bd) as u32, acq(qindex, bd) as u32], bd)
+  }
+
+  fn from_dequant(dequant: [u32; 2], bd: usize) -> Self {
+    TplQuant { fp: FpQuant::new(dequant, 0, bd) }
   }
 }
 
 // libaom: quantize_fp_helper_c
 pub(crate) fn quantize_fp(
-  coeff: &[i32; 256], q: &TplQuant, scan: &[u16], qcoeff: &mut [i32; 256],
-  dqcoeff: &mut [i32; 256],
+  coeff: &[i32; 256], q: &TplQuant, iscan: &[u16], qcoeff: &mut [i32; 256],
+  dqcoeff: &mut [i32; 256], cpu: CpuFeatureLevel,
 ) -> usize {
-  qcoeff.fill(0);
-  dqcoeff.fill(0);
-  let mut eob: isize = -1;
-  for (i, &rc) in scan.iter().enumerate().take(256) {
-    let rc = rc as usize;
-    let k = (rc != 0) as usize;
-    let c = coeff[rc] as i64;
-    let abs = c.abs();
-    let mut tmp = 0i64;
-    if (abs << 1) >= q.dequant[k] {
-      let mut a = abs + q.round_fp[k];
-      if q.bd == 8 {
-        a = a.clamp(i16::MIN as i64, i16::MAX as i64);
-      }
-      tmp = (a * q.quant_fp[k]) >> 16;
-      if tmp != 0 {
-        let sign = if c < 0 { -1 } else { 1 };
-        qcoeff[rc] = (sign * tmp) as i32;
-        dqcoeff[rc] = (sign * tmp * q.dequant[k]) as i32;
-      }
-    }
-    if tmp != 0 {
-      eob = i as isize;
-    }
+  let eob = q.fp.quantize_dispatch(&coeff[..], &mut qcoeff[..], iscan, None, cpu);
+  for (pos, (dq, &level)) in dqcoeff.iter_mut().zip(qcoeff.iter()).enumerate() {
+    let dequant = i64::from(q.fp.dequant[usize::from(pos != 0)]);
+    *dq = (i64::from(level) * dequant) as i32;
   }
-  (eob + 1) as usize
+  usize::from(eob)
 }
 
 // SAH: get_quantize_error
@@ -1051,9 +1026,9 @@ impl<T: Pixel> TplState<T> {
     let grid = TplGrid::new(p.w, p.h);
     let qindex = tpl_frame_qindex(p.cq, f.hl, f.layer, f.intra);
     let quant = TplQuant::new(qindex, p.bd);
-    let scan = av1_scan_orders[TxSize::TX_16X16 as usize]
-      [TxType::DCT_DCT as usize]
-      .scan;
+    let order = &av1_scan_orders[TxSize::TX_16X16 as usize]
+      [TxType::DCT_DCT as usize];
+    let (scan, iscan) = (order.scan, order.iscan);
     let src = &f.source.planes[0];
     let refs = f.refs.iter().map(|r| self.ref_source(r)).collect::<Vec<_>>();
     let me_guard = f.me.as_ref().map(|m| m.read().expect("poisoned lock"));
@@ -1115,7 +1090,8 @@ impl<T: Pixel> TplState<T> {
       if newmv {
         best_coeff = inter_coeff;
       }
-      let eob = quantize_fp(&best_coeff, &quant, scan, &mut qc, &mut dqc);
+      let eob =
+        quantize_fp(&best_coeff, &quant, iscan, &mut qc, &mut dqc, p.cpu);
       let err = block_error(&best_coeff, &dqc, p.bd);
       let rate = rate_estimator(&qc, eob, scan);
       out[by * grid.cols + bx] = Some(SrcBlock {
@@ -1138,9 +1114,9 @@ impl<T: Pixel> TplState<T> {
     let grid = TplGrid::new(p.w, p.h);
     let qindex = tpl_frame_qindex(p.cq, f.hl, f.layer, f.intra);
     let quant = TplQuant::new(qindex, p.bd);
-    let scan = av1_scan_orders[TxSize::TX_16X16 as usize]
-      [TxType::DCT_DCT as usize]
-      .scan;
+    let order = &av1_scan_orders[TxSize::TX_16X16 as usize]
+      [TxType::DCT_DCT as usize];
+    let (scan, iscan) = (order.scan, order.iscan);
     let src = &f.source.planes[0];
     let refs = f.refs.iter().map(|r| self.ref_source(r)).collect::<Vec<_>>();
     let mut rec = src.clone();
@@ -1175,7 +1151,7 @@ impl<T: Pixel> TplState<T> {
         );
       }
       fdct(src, x, y, &pred, &mut coeff, p.bd, p.cpu);
-      let eob = quantize_fp(&coeff, &quant, scan, &mut qc, &mut dqc);
+      let eob = quantize_fp(&coeff, &quant, iscan, &mut qc, &mut dqc, p.cpu);
       let err = block_error(&coeff, &dqc, p.bd);
       let rate = rate_estimator(&qc, eob, scan);
       {
@@ -1425,12 +1401,10 @@ mod test {
     let scan = av1_scan_orders[TxSize::TX_16X16 as usize]
       [TxType::DCT_DCT as usize]
       .scan;
-    let q = TplQuant {
-      dequant: [8, 10],
-      quant_fp: [8192, 6553],
-      round_fp: [4, 5],
-      bd: 8,
-    };
+    let iscan = av1_scan_orders[TxSize::TX_16X16 as usize]
+      [TxType::DCT_DCT as usize]
+      .iscan;
+    let q = TplQuant::from_dequant([8, 10], 8);
     let mut coeff = [0i32; 256];
     coeff[scan[0] as usize] = 20;
     coeff[scan[1] as usize] = -23;
@@ -1438,7 +1412,14 @@ mod test {
     coeff[scan[7] as usize] = 6;
     let mut qc = [0; 256];
     let mut dqc = [0; 256];
-    let eob = quantize_fp(&coeff, &q, scan, &mut qc, &mut dqc);
+    let eob = quantize_fp(
+      &coeff,
+      &q,
+      iscan,
+      &mut qc,
+      &mut dqc,
+      CpuFeatureLevel::default(),
+    );
     assert_eq!(eob, 8);
     assert_eq!(qc[scan[0] as usize], 3);
     assert_eq!(dqc[scan[0] as usize], 24);

@@ -19,6 +19,11 @@ use crate::transform::TxSize;
 use crate::util::*;
 use std::mem::MaybeUninit;
 
+use super::quantize_kernels::dequantize_widened;
+pub(crate) use super::quantize_kernels::{dequantize_levels, quantize_fp};
+#[cfg(test)]
+pub(crate) use super::quantize_kernels::{fp_kernel, FpKernel};
+
 type DequantizeFn = unsafe fn(
   qindex: u8,
   coeffs_ptr: *const i16,
@@ -35,6 +40,36 @@ cpu_function_lookup_table!(
   default: None,
   [(AVX2, Some(dequantize_avx2))]
 );
+
+/// The kernel that runs for a plain dequantization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DqKernel {
+  /// 16-bit coefficients in 16-bit lanes.
+  Avx2,
+  /// 32-bit lanes.
+  WidenedSse41,
+  WidenedAvx2,
+}
+
+/// The kernel `dequantize` runs for `n` coefficients at `cpu`, if any.
+pub(crate) fn dequantize_kernel<T: Coefficient>(
+  n: usize, cpu: CpuFeatureLevel,
+) -> Option<DqKernel> {
+  let wide = <T::Pixel as Pixel>::type_enum() == PixelType::U16;
+  if !wide && DEQUANTIZE_FNS[cpu.as_index()].is_some() {
+    return Some(DqKernel::Avx2);
+  }
+  if n == 0 || n % 8 != 0 {
+    return None;
+  }
+  if cpu >= CpuFeatureLevel::AVX2 {
+    Some(DqKernel::WidenedAvx2)
+  } else if cpu >= CpuFeatureLevel::SSE4_1 {
+    Some(DqKernel::WidenedSse41)
+  } else {
+    None
+  }
+}
 
 #[inline(always)]
 pub fn dequantize<T: Coefficient>(
@@ -57,27 +92,54 @@ pub fn dequantize<T: Coefficient>(
     copy
   };
 
-  match T::Pixel::type_enum() {
-    PixelType::U8 => {
-      if let Some(func) = DEQUANTIZE_FNS[cpu.as_index()] {
-        // SAFETY: Calls Assembly code.
-        unsafe {
-          (func)(
-            qindex,
-            coeffs.as_ptr() as *const _,
-            eob,
-            rcoeffs.as_mut_ptr() as *mut _,
-            tx_size,
-            bit_depth,
-            dc_delta_q,
-            ac_delta_q,
-          )
-        }
-      } else {
-        call_rust(rcoeffs)
+  let n = coeffs.len().min(rcoeffs.len());
+  let quants = [
+    i32::from(dc_q(qindex, dc_delta_q, bit_depth).get()),
+    i32::from(ac_q(qindex, ac_delta_q, bit_depth).get()),
+  ];
+  let log_tx_scale = get_log_tx_scale(tx_size);
+  match (dequantize_kernel::<T>(n, cpu), DEQUANTIZE_FNS[cpu.as_index()]) {
+    (Some(DqKernel::Avx2), Some(func)) => {
+      // SAFETY: Calls Assembly code.
+      unsafe {
+        (func)(
+          qindex,
+          coeffs.as_ptr() as *const _,
+          eob,
+          rcoeffs.as_mut_ptr() as *mut _,
+          tx_size,
+          bit_depth,
+          dc_delta_q,
+          ac_delta_q,
+        )
       }
     }
-    PixelType::U16 => call_rust(rcoeffs),
+    (Some(kernel @ (DqKernel::WidenedSse41 | DqKernel::WidenedAvx2)), _) => {
+      let avx2 = kernel == DqKernel::WidenedAvx2;
+      // SAFETY: every load and store lies in the first `n` elements of both
+      // slices, and the kernel's CPU level was checked.
+      unsafe {
+        match <T::Pixel as Pixel>::type_enum() {
+          PixelType::U8 => dequantize_widened(
+            avx2,
+            coeffs.as_ptr() as *const i16,
+            rcoeffs.as_mut_ptr() as *mut i16,
+            quants,
+            log_tx_scale,
+            n,
+          ),
+          PixelType::U16 => dequantize_widened(
+            avx2,
+            coeffs.as_ptr() as *const i32,
+            rcoeffs.as_mut_ptr() as *mut i32,
+            quants,
+            log_tx_scale,
+            n,
+          ),
+        }
+      }
+    }
+    _ => call_rust(rcoeffs),
   }
 
   #[cfg(any(feature = "check_asm", test))]
