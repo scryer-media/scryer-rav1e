@@ -3694,6 +3694,73 @@ mod psy_rd_test {
 }
 
 #[cfg(test)]
+mod intra_tx_cache_test {
+  use super::*;
+  use crate::encoder::{FrameState, Sequence};
+  use std::sync::Arc;
+
+  #[test]
+  fn filter_intra_does_not_reuse_the_dc_search() {
+    let (w, h) = (64, 64);
+    let config = EncoderConfig {
+      width: w,
+      height: h,
+      chroma_sampling: ChromaSampling::Cs400,
+      ..EncoderConfig::with_speed_preset(2)
+    };
+    let seq = Arc::new(Sequence::new(&config));
+    let fi = FrameInvariants::<u8>::new_key_frame(
+      Arc::new(config),
+      seq,
+      0,
+      Box::new([]),
+    );
+    let mut input = Frame::<u8>::new(w, h, ChromaSampling::Cs400);
+    let stride = input.planes[0].cfg.stride;
+    for y in 0..h {
+      for x in 0..w {
+        input.planes[0].data_origin_mut()[y * stride + x] =
+          (100 + ((x * 7 + y * 13) % 41)) as u8;
+      }
+    }
+    let mut fs = FrameState::new_with_frame(&fi, Arc::new(input));
+    let mut frame_blocks = FrameBlocks::new(fi.w_in_b, fi.h_in_b);
+    let mut blocks = frame_blocks.as_tile_blocks_mut();
+    let mut fc = CDFContext::new(fi.base_q_idx);
+    let mut cw = ContextWriter::new(&mut fc, BlockContext::new(&mut blocks));
+    cw.bc.partition_already_coded = true;
+
+    let (bsize, tx_size) = (BlockSize::BLOCK_8X8, TxSize::TX_8X8);
+    let tile_bo = TileBlockOffset(BlockOffset { x: 0, y: 0 });
+    let tx_set = get_tx_set(tx_size, false, fi.use_reduced_tx_set);
+    let len = fs.apply_tile_state_mut(|ts| {
+      for filter_intra in [None, Some(FilterIntraMode::FILTER_PAETH_PRED)] {
+        rdo_tx_type_decision(
+          &fi,
+          ts,
+          &mut cw,
+          &mut None,
+          PredictionMode::DC_PRED,
+          filter_intra,
+          [INTRA_FRAME, NONE_FRAME],
+          [MotionVector::default(); 2],
+          [fi.default_filter; 2],
+          bsize,
+          tile_bo,
+          tx_size,
+          tx_set,
+          RAV1E_TX_TYPES,
+          f64::MAX,
+        );
+      }
+      ts.intra_tx_results.len()
+    });
+    // The filtered prediction differs from DC_PRED, so it is searched anew.
+    assert_eq!(len, 2);
+  }
+}
+
+#[cfg(test)]
 mod block_lambda_test {
   use super::compound_me::block_rdmult;
   use super::*;
@@ -4306,6 +4373,7 @@ struct IntraTxSearch {
   set: usize,
   types: &'static [TxType],
   bound: f64,
+  filter_intra: Option<FilterIntraMode>,
 }
 
 #[derive(Debug)]
@@ -4365,6 +4433,7 @@ pub fn rdo_tx_type_decision<T: Pixel>(
       set: tx_set as usize,
       types,
       bound: cur_best_rd,
+      filter_intra,
     })
   } else {
     None
