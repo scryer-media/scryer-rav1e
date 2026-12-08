@@ -506,8 +506,9 @@ pub enum CompoundType {
   COMPOUND_TYPES,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd)]
 pub enum MotionMode {
+  #[default]
   SIMPLE_TRANSLATION,
   OBMC_CAUSAL,   // 2-sided OBMC
   WARPED_CAUSAL, // 2-sided WARPED

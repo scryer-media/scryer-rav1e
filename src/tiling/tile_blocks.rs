@@ -283,6 +283,13 @@ impl TileBlocksMut<'_> {
     self.for_each(bo, bsize, |block| block.interp_filters = filters);
   }
 
+  pub(crate) fn set_motion_mode(
+    &mut self, bo: TileBlockOffset, bsize: BlockSize,
+    motion_mode: Option<crate::predict::MotionMode>,
+  ) {
+    self.for_each(bo, bsize, |block| block.motion_mode = motion_mode);
+  }
+
   #[inline(always)]
   pub fn set_motion_vectors(
     &mut self, bo: TileBlockOffset, bsize: BlockSize, mvs: [MotionVector; 2],

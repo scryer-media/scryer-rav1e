@@ -322,6 +322,7 @@ impl ProgressInfo {
     self.print_frame_type_summary(FrameType::INTER);
     self.print_frame_type_summary(FrameType::INTRA_ONLY);
     self.print_frame_type_summary(FrameType::SWITCH);
+    self.print_motion_mode_summary();
     if verbose {
       self.print_block_type_summary();
       self.print_transform_type_summary();
@@ -334,6 +335,21 @@ impl ProgressInfo {
         self.print_video_psnr();
         self.print_video_all();
       }
+    }
+  }
+
+  fn print_motion_mode_summary(&self) {
+    let mut counts = [0usize; 3];
+    for frame in &self.frame_info {
+      for (s, v) in counts.iter_mut().zip(frame.enc_stats.motion_mode_counts) {
+        *s += v;
+      }
+    }
+    if counts.iter().sum::<usize>() > 0 {
+      info!(
+        "Motion modes      simple: {} | obmc: {} | warped: {}",
+        counts[0], counts[1], counts[2]
+      );
     }
   }
 

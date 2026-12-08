@@ -336,7 +336,7 @@ fn save_me_stats<T: Pixel>(
   }
 }
 
-fn get_mv_range(
+pub(crate) fn get_mv_range(
   w_in_b: usize, h_in_b: usize, bo: PlaneBlockOffset, blk_w: usize,
   blk_h: usize,
 ) -> (isize, isize, isize, isize) {
@@ -1517,7 +1517,7 @@ fn full_search<T: Pixel>(
 }
 
 #[inline(always)]
-fn get_mv_rate(
+pub(crate) fn get_mv_rate(
   a: MotionVector, b: MotionVector, allow_high_precision_mv: bool,
 ) -> u32 {
   #[inline(always)]

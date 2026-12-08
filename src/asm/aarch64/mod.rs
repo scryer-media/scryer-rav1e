@@ -10,5 +10,7 @@
 pub mod cdef;
 pub mod dist;
 pub mod mc;
+pub mod obmc;
 pub mod predict;
 pub mod transform;
+pub mod warp;
