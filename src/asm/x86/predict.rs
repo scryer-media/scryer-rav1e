@@ -942,3 +942,376 @@ pub(crate) fn pred_cfl_ac<T: Pixel, const XDEC: usize, const YDEC: usize>(
     }
   }
 }
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+mod x86_abi {
+  use super::*;
+  use crate::asm::x86::abi::check;
+  use crate::util::Aligned;
+
+  /// Every AV1 transform size, the block sizes the intra kernels predict.
+  const SIZES: [(usize, usize); 19] = [
+    (4, 4),
+    (8, 8),
+    (16, 16),
+    (32, 32),
+    (64, 64),
+    (4, 8),
+    (8, 4),
+    (8, 16),
+    (16, 8),
+    (16, 32),
+    (32, 16),
+    (32, 64),
+    (64, 32),
+    (4, 16),
+    (16, 4),
+    (8, 32),
+    (32, 8),
+    (16, 64),
+    (64, 16),
+  ];
+  /// Plain angles, and z1/z2/z3 angles with the edge filter flags the
+  /// dispatcher packs above bit 8.
+  const ANGLES: [usize; 9] = [
+    90,
+    180,
+    45,
+    67 | 1 << 10,
+    113 | 1 << 10 | 1 << 9,
+    135,
+    157 | 1 << 10,
+    203,
+    225 | 1 << 10 | 1 << 9,
+  ];
+  const EDGE: usize = 512;
+
+  type Kernel = (&'static str, *const ());
+
+  fn level_at_least(level: CpuFeatureLevel) -> bool {
+    CpuFeatureLevel::default() >= level
+  }
+
+  #[test]
+  fn intra_prediction_x86_abi() {
+    let edge = Aligned::new([0x80u8; 2 * EDGE]);
+    let edge16 = Aligned::new([0x200u16; 2 * EDGE]);
+    let mut dst = Aligned::new([0u8; 64 * 64]);
+    let mut dst16 = Aligned::new([0u16; 64 * 64]);
+    let tl = edge.data[EDGE..].as_ptr() as usize;
+    let tl16 = edge16.data[EDGE..].as_ptr() as usize;
+    let d = dst.data.as_mut_ptr() as usize;
+    let d16 = dst16.data.as_mut_ptr() as usize;
+
+    let mut low: Vec<Kernel> = Vec::new();
+    let mut high: Vec<Kernel> = Vec::new();
+    macro_rules! push {
+      ($v:ident, $($f:ident),+) => {
+        $($v.push((stringify!($f), $f as *const ()));)+
+      };
+    }
+    if level_at_least(CpuFeatureLevel::SSSE3) {
+      push!(
+        low,
+        rav1e_ipred_h_8bpc_ssse3,
+        rav1e_ipred_v_8bpc_ssse3,
+        rav1e_ipred_dc_8bpc_ssse3,
+        rav1e_ipred_dc_left_8bpc_ssse3,
+        rav1e_ipred_dc_128_8bpc_ssse3,
+        rav1e_ipred_dc_top_8bpc_ssse3,
+        rav1e_ipred_smooth_v_8bpc_ssse3,
+        rav1e_ipred_smooth_h_8bpc_ssse3,
+        rav1e_ipred_smooth_8bpc_ssse3,
+        rav1e_ipred_z1_8bpc_ssse3,
+        rav1e_ipred_z2_8bpc_ssse3,
+        rav1e_ipred_z3_8bpc_ssse3,
+        rav1e_ipred_paeth_8bpc_ssse3
+      );
+      push!(
+        high,
+        rav1e_ipred_h_16bpc_ssse3,
+        rav1e_ipred_v_16bpc_ssse3,
+        rav1e_ipred_dc_16bpc_ssse3,
+        rav1e_ipred_dc_left_16bpc_ssse3,
+        rav1e_ipred_dc_128_16bpc_ssse3,
+        rav1e_ipred_dc_top_16bpc_ssse3,
+        rav1e_ipred_smooth_v_16bpc_ssse3,
+        rav1e_ipred_smooth_h_16bpc_ssse3,
+        rav1e_ipred_smooth_16bpc_ssse3,
+        rav1e_ipred_z1_16bpc_ssse3,
+        rav1e_ipred_z2_16bpc_ssse3,
+        rav1e_ipred_z3_16bpc_ssse3,
+        rav1e_ipred_paeth_16bpc_ssse3
+      );
+    }
+    if level_at_least(CpuFeatureLevel::AVX2) {
+      push!(
+        low,
+        rav1e_ipred_h_8bpc_avx2,
+        rav1e_ipred_v_8bpc_avx2,
+        rav1e_ipred_dc_8bpc_avx2,
+        rav1e_ipred_dc_left_8bpc_avx2,
+        rav1e_ipred_dc_128_8bpc_avx2,
+        rav1e_ipred_dc_top_8bpc_avx2,
+        rav1e_ipred_smooth_v_8bpc_avx2,
+        rav1e_ipred_smooth_h_8bpc_avx2,
+        rav1e_ipred_smooth_8bpc_avx2,
+        rav1e_ipred_z1_8bpc_avx2,
+        rav1e_ipred_z2_8bpc_avx2,
+        rav1e_ipred_z3_8bpc_avx2,
+        rav1e_ipred_paeth_8bpc_avx2
+      );
+      push!(
+        high,
+        rav1e_ipred_h_16bpc_avx2,
+        rav1e_ipred_v_16bpc_avx2,
+        rav1e_ipred_dc_16bpc_avx2,
+        rav1e_ipred_dc_left_16bpc_avx2,
+        rav1e_ipred_dc_128_16bpc_avx2,
+        rav1e_ipred_dc_top_16bpc_avx2,
+        rav1e_ipred_smooth_v_16bpc_avx2,
+        rav1e_ipred_smooth_h_16bpc_avx2,
+        rav1e_ipred_smooth_16bpc_avx2,
+        rav1e_ipred_z1_16bpc_avx2,
+        rav1e_ipred_z2_16bpc_avx2,
+        rav1e_ipred_z3_16bpc_avx2,
+        rav1e_ipred_paeth_16bpc_avx2
+      );
+    }
+    if level_at_least(CpuFeatureLevel::AVX512ICL) {
+      push!(
+        low,
+        rav1e_ipred_h_8bpc_avx512icl,
+        rav1e_ipred_v_8bpc_avx512icl,
+        rav1e_ipred_dc_8bpc_avx512icl,
+        rav1e_ipred_dc_left_8bpc_avx512icl,
+        rav1e_ipred_dc_128_8bpc_avx512icl,
+        rav1e_ipred_dc_top_8bpc_avx512icl,
+        rav1e_ipred_smooth_v_8bpc_avx512icl,
+        rav1e_ipred_smooth_h_8bpc_avx512icl,
+        rav1e_ipred_smooth_8bpc_avx512icl,
+        rav1e_ipred_z1_8bpc_avx512icl,
+        rav1e_ipred_z2_8bpc_avx512icl,
+        rav1e_ipred_z3_8bpc_avx512icl,
+        rav1e_ipred_paeth_8bpc_avx512icl
+      );
+      push!(
+        high,
+        rav1e_ipred_smooth_v_16bpc_avx512icl,
+        rav1e_ipred_smooth_h_16bpc_avx512icl,
+        rav1e_ipred_smooth_16bpc_avx512icl,
+        rav1e_ipred_z1_16bpc_avx512icl,
+        rav1e_ipred_z2_16bpc_avx512icl,
+        rav1e_ipred_z3_16bpc_avx512icl,
+        rav1e_ipred_paeth_16bpc_avx512icl
+      );
+    }
+
+    for (w, h) in SIZES {
+      for angle in ANGLES {
+        let base = angle & 0x1ff;
+        for &(name, f) in &low {
+          // The directional kernels only see the angles of their zone.
+          let zone_ok = if name.contains("_z1_") {
+            base < 90
+          } else if name.contains("_z2_") {
+            base > 90 && base < 180
+          } else if name.contains("_z3_") {
+            base > 180
+          } else {
+            angle == base
+          };
+          if !zone_ok {
+            continue;
+          }
+          // SAFETY: The edge buffer covers 512 samples on both sides of
+          // the top-left sample and the destination covers 64x64.
+          unsafe {
+            check(
+              f,
+              [d, 64, tl, w, h, angle, w, h, 0, 0],
+              &format!("{name} {w}x{h} angle {angle}"),
+            );
+          }
+        }
+        for &(name, f) in &high {
+          let zone_ok = if name.contains("_z1_") {
+            base < 90
+          } else if name.contains("_z2_") {
+            base > 90 && base < 180
+          } else if name.contains("_z3_") {
+            base > 180
+          } else {
+            angle == base
+          };
+          if !zone_ok {
+            continue;
+          }
+          // The z2 kernels take the frame-edge distances; the others take
+          // zeroes in those slots, as the dispatcher passes them.
+          let (a6, a7) = if name.contains("_z2_") { (w, h) } else { (0, 0) };
+          // SAFETY: As above, for 16-bit samples.
+          unsafe {
+            check(
+              f,
+              [d16, 128, tl16, w, h, angle, a6, a7, 1023, 0],
+              &format!("{name} {w}x{h} angle {angle}"),
+            );
+          }
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn chroma_from_luma_x86_abi() {
+    let luma = Aligned::new([0x80u8; 128 * 128]);
+    let luma16 = Aligned::new([0x200u16; 128 * 128]);
+    let edge = Aligned::new([0x80u8; 2 * EDGE]);
+    let edge16 = Aligned::new([0x200u16; 2 * EDGE]);
+    let mut ac = Aligned::new([MaybeUninit::new(0i16); 32 * 32]);
+    let mut dst = Aligned::new([0u8; 32 * 32]);
+    let mut dst16 = Aligned::new([0u16; 32 * 32]);
+    let tl = edge.data[EDGE..].as_ptr() as usize;
+    let tl16 = edge16.data[EDGE..].as_ptr() as usize;
+
+    let mut ac_low: Vec<Kernel> = Vec::new();
+    let mut ac_high: Vec<Kernel> = Vec::new();
+    let mut pred_low: Vec<Kernel> = Vec::new();
+    let mut pred_high: Vec<Kernel> = Vec::new();
+    macro_rules! push {
+      ($v:ident, $($f:ident),+) => {
+        $($v.push((stringify!($f), $f as *const ()));)+
+      };
+    }
+    if level_at_least(CpuFeatureLevel::SSSE3) {
+      push!(
+        ac_low,
+        rav1e_ipred_cfl_ac_420_8bpc_ssse3,
+        rav1e_ipred_cfl_ac_422_8bpc_ssse3,
+        rav1e_ipred_cfl_ac_444_8bpc_ssse3
+      );
+      push!(
+        ac_high,
+        rav1e_ipred_cfl_ac_420_16bpc_ssse3,
+        rav1e_ipred_cfl_ac_422_16bpc_ssse3,
+        rav1e_ipred_cfl_ac_444_16bpc_ssse3
+      );
+      push!(
+        pred_low,
+        rav1e_ipred_cfl_8bpc_ssse3,
+        rav1e_ipred_cfl_left_8bpc_ssse3,
+        rav1e_ipred_cfl_top_8bpc_ssse3,
+        rav1e_ipred_cfl_128_8bpc_ssse3
+      );
+      push!(
+        pred_high,
+        rav1e_ipred_cfl_16bpc_ssse3,
+        rav1e_ipred_cfl_left_16bpc_ssse3,
+        rav1e_ipred_cfl_top_16bpc_ssse3,
+        rav1e_ipred_cfl_128_16bpc_ssse3
+      );
+    }
+    if level_at_least(CpuFeatureLevel::AVX2) {
+      push!(
+        ac_low,
+        rav1e_ipred_cfl_ac_420_8bpc_avx2,
+        rav1e_ipred_cfl_ac_422_8bpc_avx2,
+        rav1e_ipred_cfl_ac_444_8bpc_avx2
+      );
+      push!(
+        ac_high,
+        rav1e_ipred_cfl_ac_420_16bpc_avx2,
+        rav1e_ipred_cfl_ac_422_16bpc_avx2,
+        rav1e_ipred_cfl_ac_444_16bpc_avx2
+      );
+      push!(
+        pred_low,
+        rav1e_ipred_cfl_8bpc_avx2,
+        rav1e_ipred_cfl_left_8bpc_avx2,
+        rav1e_ipred_cfl_top_8bpc_avx2,
+        rav1e_ipred_cfl_128_8bpc_avx2
+      );
+      push!(
+        pred_high,
+        rav1e_ipred_cfl_16bpc_avx2,
+        rav1e_ipred_cfl_left_16bpc_avx2,
+        rav1e_ipred_cfl_top_16bpc_avx2,
+        rav1e_ipred_cfl_128_16bpc_avx2
+      );
+    }
+
+    for (w, h) in SIZES {
+      if w > 32 || h > 32 {
+        continue;
+      }
+      let a = ac.data.as_mut_ptr() as usize;
+      for &(name, f) in &ac_low {
+        // SAFETY: The luma buffer covers twice the block in each direction
+        // and the AC buffer covers 32x32.
+        unsafe {
+          check(
+            f,
+            [a, luma.data.as_ptr() as usize, 128, 0, 0, w, h, 0, 0, 0],
+            &format!("{name} {w}x{h}"),
+          );
+        }
+      }
+      for &(name, f) in &ac_high {
+        // SAFETY: As above, for 16-bit luma.
+        unsafe {
+          check(
+            f,
+            [a, luma16.data.as_ptr() as usize, 256, 0, 0, w, h, 0, 0, 0],
+            &format!("{name} {w}x{h}"),
+          );
+        }
+      }
+      ac.data.fill(MaybeUninit::new(5));
+      for alpha in [5usize, (-3isize) as usize] {
+        for &(name, f) in &pred_low {
+          // SAFETY: The edges, AC values and destination cover the block.
+          unsafe {
+            check(
+              f,
+              [
+                dst.data.as_mut_ptr() as usize,
+                32,
+                tl,
+                w,
+                h,
+                a,
+                alpha,
+                0,
+                0,
+                0,
+              ],
+              &format!("{name} {w}x{h} alpha {}", alpha as isize),
+            );
+          }
+        }
+        for &(name, f) in &pred_high {
+          // SAFETY: As above, for 16-bit samples.
+          unsafe {
+            check(
+              f,
+              [
+                dst16.data.as_mut_ptr() as usize,
+                64,
+                tl16,
+                w,
+                h,
+                a,
+                alpha,
+                1023,
+                0,
+                0,
+              ],
+              &format!("{name} {w}x{h} alpha {}", alpha as isize),
+            );
+          }
+        }
+      }
+    }
+  }
+}

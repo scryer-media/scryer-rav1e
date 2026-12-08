@@ -288,6 +288,7 @@ pub(crate) struct ContextInner<T: Pixel> {
   seq: Arc<Sequence>,
   pub(crate) rc_state: RCState,
   maybe_prev_log_base_q: Option<i64>,
+  temporal_filter: crate::temporal_filter::FilterState,
   /// The next `input_frameno` to be processed by lookahead.
   next_lookahead_frame: u64,
   /// The next `output_frameno` to be computed by lookahead.
@@ -368,11 +369,16 @@ impl<T: Pixel> ContextInner<T> {
         inter_cfg.deep,
       ),
       maybe_prev_log_base_q: None,
+      temporal_filter: Default::default(),
       next_lookahead_frame: 1,
       next_lookahead_output_frameno: 0,
       opaque_q: BTreeMap::new(),
       t35_q: BTreeMap::new(),
-      deep: if inter_cfg.deep { Some(DeepState::new()) } else { None },
+      // SAH: enable_dg is off with a bitrate target and from 4K up.
+      deep: inter_cfg.deep.then(|| {
+        let dg = enc.bitrate == 0 && enc.width * enc.height < 0x53_5200;
+        DeepState::new(dg, enc.width, enc.height)
+      }),
     }
   }
 
@@ -502,6 +508,18 @@ impl<T: Pixel> ContextInner<T> {
       && self.needs_more_frames(self.next_lookahead_frame)
   }
 
+  /// Whether key frame placement covers every future source the temporal
+  /// filter may use for `input_frameno`, so it can run before lookahead.
+  fn temporal_filter_window_known(&self, input_frameno: u64) -> bool {
+    // SAH: derive_tf_window_params takes at most one mini-GOP of future pictures.
+    // In deep groups, the next group's length for a key frame is also known.
+    let end = input_frameno + (1 << self.inter_cfg.pyramid_depth);
+    !self.config.temporal_filter
+      || self.next_lookahead_frame > end
+      || !self.needs_more_frames(self.next_lookahead_frame)
+      || matches!(self.frame_q.values().next_back(), Some(None))
+  }
+
   pub fn needs_more_frames(&self, frame_count: u64) -> bool {
     self.limit.map(|limit| frame_count < limit).unwrap_or(true)
   }
@@ -605,7 +623,9 @@ impl<T: Pixel> ContextInner<T> {
       self.gop_input_frameno_start[&output_frameno],
     );
 
-    if self.needs_more_frame_q_lookahead(input_frameno) {
+    if self.needs_more_frame_q_lookahead(input_frameno)
+      || !self.temporal_filter_window_known(input_frameno)
+    {
       return Err(EncoderStatus::NeedMoreData);
     }
 
@@ -750,6 +770,17 @@ impl<T: Pixel> ContextInner<T> {
         Next::Group((next_keyframe - 1 - base).min(deep::MAX_GROUP_LEN))
       }
     };
+
+    // The temporal filter reads the frames after the next coded frame.
+    let filtered = match next {
+      Next::Planned => deep_state.pending.front().map(|f| f.input_frameno),
+      Next::Key(input_frameno) => Some(input_frameno),
+      // The anchor, coded first, is at most len_cap frames on.
+      Next::Group(len_cap) => Some(deep_state.base + len_cap),
+    };
+    if filtered.is_some_and(|f| !self.temporal_filter_window_known(f)) {
+      return Err(EncoderStatus::NeedMoreData);
+    }
 
     let bit_depth = self.config.bit_depth;
     let deep_state = self.deep.as_mut().unwrap();
@@ -1017,7 +1048,30 @@ impl<T: Pixel> ContextInner<T> {
       return;
     }
 
-    let fi = &fd.unwrap().fi;
+    let fd = fd.unwrap();
+    let fi = &fd.fi;
+    // SAH: TPL intra costs of a filtered frame come from the filtered picture,
+    // so the scene detector's cost of the source does not apply.
+    let filtered = fd.fs.unfiltered_input.is_some();
+    let cached = self
+      .keyframe_detector
+      .intra_costs
+      .as_mut()
+      .and_then(|intra_costs| intra_costs.remove(&(fi.input_frameno as usize)))
+      .filter(|_| !filtered);
+    let costs = cached.unwrap_or_else(|| {
+      // We use the cached values from scenechange above if available,
+      // otherwise we need to calculate them here.
+      let frame = &fd.fs.input;
+      let mut temp_plane = frame.planes[0].clone();
+
+      estimate_intra_costs(
+        &mut temp_plane,
+        &**frame,
+        fi.sequence.bit_depth,
+        fi.cpu_feature_level,
+      )
+    });
 
     self
       .frame_data
@@ -1029,24 +1083,7 @@ impl<T: Pixel> ContextInner<T> {
       .coded_frame_data
       .as_mut()
       .unwrap()
-      .lookahead_intra_costs = self
-      .keyframe_detector
-      .intra_costs
-      .as_mut()
-      .and_then(|intra_costs| intra_costs.remove(&(fi.input_frameno as usize)))
-      .unwrap_or_else(|| {
-        // We use the cached values from scenechange above if available,
-        // otherwise we need to calculate them here.
-        let frame = self.frame_q[&fi.input_frameno].as_ref().unwrap();
-        let mut temp_plane = frame.planes[0].clone();
-
-        estimate_intra_costs(
-          &mut temp_plane,
-          &**frame,
-          fi.sequence.bit_depth,
-          fi.cpu_feature_level,
-        )
-      });
+      .lookahead_intra_costs = costs;
   }
 
   #[profiling::function]
@@ -1068,10 +1105,70 @@ impl<T: Pixel> ContextInner<T> {
     *next_lookahead_frame += 1;
   }
 
+  /// The hierarchy the temporal filter sees for an output frame.
+  // SAH: copy_tf_params and derive_tf_window_params read the picture's
+  //  mini-GOP; a delayed-intra key frame takes the next mini-GOP's levels.
+  fn temporal_filter_layers(
+    &mut self, output_frameno: u64,
+  ) -> Option<crate::temporal_filter::Layers> {
+    use crate::temporal_filter::Layers;
+    let fi = &self.frame_data.get(&output_frameno)?.as_ref()?.fi;
+    let sequence = self.inter_cfg.pyramid_depth;
+    if self.deep.is_none() {
+      let past = (1u64 << sequence.saturating_sub(fi.pyramid_level)) - 1;
+      return Some(Layers { sequence, group: sequence, past });
+    }
+    if let Some((len, offset)) = fi.deep_group {
+      let group = deep::ceil_log2(len);
+      return Some(Layers { sequence, group, past: offset - 1 });
+    }
+    if fi.frame_type != FrameType::KEY {
+      return None;
+    }
+    // The length build_deep_frame_properties chooses for the group after
+    //  the key frame.
+    let base = fi.input_frameno;
+    if self.limit.is_some_and(|limit| base + 1 >= limit) {
+      return Some(Layers { sequence, group: sequence, past: 0 });
+    }
+    let next_keyframe = self.next_keyframe_input_frameno(base, false);
+    let len_cap = (next_keyframe - 1 - base).min(deep::MAX_GROUP_LEN);
+    if len_cap == 0
+      || !(base..=base + len_cap)
+        .all(|f| matches!(self.frame_q.get(&f), Some(Some(_))))
+    {
+      return Some(Layers { sequence, group: sequence, past: 0 });
+    }
+    let bit_depth = self.config.bit_depth;
+    let deep_state = self.deep.as_mut().unwrap();
+    debug_assert_eq!(deep_state.base, base);
+    let len = deep_state.choose_group_len(&self.frame_q, len_cap, bit_depth);
+    Some(Layers { sequence, group: deep::ceil_log2(len), past: 0 })
+  }
+
   #[profiling::function]
   pub fn compute_frame_invariants(&mut self) {
     while self.set_frame_properties(self.next_lookahead_output_frameno).is_ok()
     {
+      // SAH: mctf_frame filters the source before the TPL and pa-reference
+      // statistics read it, so lookahead sees the coded picture.
+      if self.config.temporal_filter {
+        let layers =
+          self.temporal_filter_layers(self.next_lookahead_output_frameno);
+        if let (Some(Some(data)), Some(layers)) = (
+          self.frame_data.get_mut(&self.next_lookahead_output_frameno),
+          layers,
+        ) {
+          self.temporal_filter.prepare(
+            data,
+            &self.frame_q,
+            &self.keyframes,
+            &self.keyframes_forced,
+            self.next_lookahead_frame,
+            layers,
+          );
+        }
+      }
       self
         .compute_lookahead_motion_vectors(self.next_lookahead_output_frameno);
       if self.config.temporal_rdo() {
@@ -1318,7 +1415,8 @@ impl<T: Pixel> ContextInner<T> {
         let fi = &output_frame_data.fi;
         let fs = &output_frame_data.fs;
 
-        let frame = self.frame_q[&fi.input_frameno].as_ref().unwrap();
+        // SAH: TPL reads the filtered picture of a filtered frame.
+        let frame = &fs.input;
 
         // There can be at most 3 of these in the default structure, and one
         //  per reference type in deep groups.
@@ -1564,7 +1662,8 @@ impl<T: Pixel> ContextInner<T> {
 
     if self.rc_state.needs_trial_encode(fti) {
       let mut trial_fs = frame_data.fs.clone();
-      let data = encode_frame(&frame_data.fi, &mut trial_fs, &self.inter_cfg);
+      let data =
+        encode_frame(&mut frame_data.fi, &mut trial_fs, &self.inter_cfg);
       self.rc_state.update_state(
         (data.len() * 8) as i64,
         fti,
@@ -1588,7 +1687,7 @@ impl<T: Pixel> ContextInner<T> {
     }
 
     let data =
-      encode_frame(&frame_data.fi, &mut frame_data.fs, &self.inter_cfg);
+      encode_frame(&mut frame_data.fi, &mut frame_data.fs, &self.inter_cfg);
     #[cfg(feature = "dump_lookahead_data")]
     {
       let input_frameno = frame_data.fi.input_frameno;
@@ -2024,7 +2123,14 @@ impl<T: Pixel> ContextInner<T> {
         (base, gop_start) = (next_keyframe, next_keyframe);
         continue;
       }
-      let len = (next_keyframe - 1 - base).min(deep_state.last_group_len);
+      // Full windows are assumed to repeat the latest group length; fewer
+      //  frames before a keyframe take the powers of two they add up to.
+      let remaining = next_keyframe - 1 - base;
+      let len = if remaining >= deep::MAX_GROUP_LEN {
+        deep_state.last_group_len
+      } else {
+        1 << (u64::BITS - 1 - remaining.leading_zeros())
+      };
       for gf in deep::plan_group(len) {
         if c.full() {
           break;

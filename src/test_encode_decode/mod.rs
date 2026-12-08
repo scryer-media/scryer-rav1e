@@ -25,8 +25,12 @@ use std::collections::VecDeque;
 
 #[cfg(feature = "decode_test")]
 mod aom;
+#[cfg(test)]
+mod cdef;
 #[cfg(feature = "decode_test_dav1d")]
 mod dav1d;
+#[cfg(test)]
+mod temporal_filter;
 
 #[cfg(feature = "decode_test")]
 use aom::AomDecoder;
@@ -1108,12 +1112,32 @@ mod deep_pyramids {
     chroma_sampling: ChromaSampling, bitrate: i32, error_resilient: bool,
     tile_cols_log2: usize, tile_rows_log2: usize,
   ) {
+    encode_decode_deep_filtered::<T>(
+      decoder,
+      limit,
+      cuts,
+      bit_depth,
+      chroma_sampling,
+      bitrate,
+      error_resilient,
+      tile_cols_log2,
+      tile_rows_log2,
+      false,
+    );
+  }
+
+  fn encode_decode_deep_filtered<T: Pixel>(
+    decoder: &str, limit: usize, cuts: &[usize], bit_depth: usize,
+    chroma_sampling: ChromaSampling, bitrate: i32, error_resilient: bool,
+    tile_cols_log2: usize, tile_rows_log2: usize, temporal_filter: bool,
+  ) {
     let (w, h) = (64, 80);
     let mut enc = EncoderConfig::with_speed_preset(10);
     enc.quantizer = 100;
     enc.min_key_frame_interval = 0;
     enc.max_key_frame_interval = 240;
     enc.deep_pyramids = true;
+    enc.temporal_filter = temporal_filter;
     enc.error_resilient = error_resilient;
     enc.width = w;
     enc.height = h;
@@ -1230,6 +1254,37 @@ mod deep_pyramids {
       false,
       0,
       0,
+    );
+  }
+
+  #[cfg_attr(feature = "decode_test", interpolate_test(aom, "aom"))]
+  #[cfg_attr(feature = "decode_test_dav1d", interpolate_test(dav1d, "dav1d"))]
+  fn temporal_filter(decoder: &str) {
+    for (limit, cuts) in [(2, &[][..]), (40, &[]), (70, &[20, 45])] {
+      encode_decode_deep_filtered::<u8>(
+        decoder,
+        limit,
+        cuts,
+        8,
+        ChromaSampling::Cs420,
+        0,
+        false,
+        0,
+        0,
+        true,
+      );
+    }
+    encode_decode_deep_filtered::<u16>(
+      decoder,
+      40,
+      &[],
+      10,
+      ChromaSampling::Cs420,
+      0,
+      false,
+      1,
+      0,
+      true,
     );
   }
 

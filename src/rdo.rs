@@ -24,7 +24,9 @@ use crate::deblock::*;
 use crate::dist::*;
 use crate::ec::{Writer, WriterCounter, OD_BITRES};
 use crate::encode_block_with_modes;
-use crate::encoder::{FrameInvariants, IMPORTANCE_BLOCK_SIZE};
+use crate::encoder::{
+  CDEFSearchMethod, FrameInvariants, IMPORTANCE_BLOCK_SIZE,
+};
 use crate::frame::*;
 use crate::header::ReferenceMode;
 use crate::lrf::*;
@@ -1168,7 +1170,8 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
   let mut mv_stacks = ArrayVec::<_, MAX_REF_SETS>::new();
   let mut mode_contexts = ArrayVec::<_, MAX_REF_SETS>::new();
 
-  for (i, &ref_frames) in ref_frames_set.iter().enumerate() {
+  let mut me_sads = ArrayVec::<u32, INTER_REFS_PER_FRAME>::new();
+  for &ref_frames in ref_frames_set.iter() {
     let mut mv_stack = ArrayVec::<CandidateMV, 9>::new();
     mode_contexts.push(cw.find_mvrefs(
       tile_bo,
@@ -1201,10 +1204,30 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
       None,
     )
     .unwrap_or_else(MotionSearchResult::empty);
-    let b_me = res.mv;
 
-    mvs_from_me.push([b_me, MotionVector::default()]);
+    mvs_from_me.push([res.mv, MotionVector::default()]);
+    me_sads.push(res.rd.sad);
+    mv_stacks.push(mv_stack);
+  }
 
+  // Which references keep candidates built from their own search (NEWMV and
+  //  the NEW halves of compound modes). Every reference does by default.
+  let me_kept = if inter_cfg.deep {
+    deep_me_kept_refs(
+      fi,
+      ts,
+      tile_bo,
+      &ref_frames_set,
+      &fwdrefs,
+      &bwdrefs,
+      &me_sads,
+    )
+  } else {
+    [true; INTER_REFS_PER_FRAME]
+  };
+
+  for i in 0..ref_frames_set.len() {
+    let mv_stack = &mv_stacks[i];
     for &x in RAV1E_INTER_MODES_MINIMAL {
       inter_mode_set.push((x, i));
     }
@@ -1232,11 +1255,10 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
       .take(if include_near_mvs { 4 } else { 2 })
       .any(same_row_col)
       && (mvs_from_me[i][0].row != 0 || mvs_from_me[i][0].col != 0)
+      && me_kept[i]
     {
       inter_mode_set.push((PredictionMode::NEWMV, i));
     }
-
-    mv_stacks.push(mv_stack);
   }
 
   let sz = bsize.width_mi().min(bsize.height_mi());
@@ -1253,8 +1275,19 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
       .flat_map(|&r0| bwdrefs.iter().map(move |&r1| (r0, r1)))
       .take(npairs)
       .collect::<ArrayVec<_, 12>>();
-    for (r0, r1) in pairs {
+    for (pair_idx, (r0, r1)) in pairs.into_iter().enumerate() {
       {
+        // SAH: construct_me_candidate_array (only_l_bwd)
+        // Both vectors come from the search only for the nearest forward and
+        //  backward pair; a NEW half needs its own reference kept.
+        let new_allowed = |x: PredictionMode| match x {
+          PredictionMode::NEW_NEWMV => {
+            pair_idx == 0 && me_kept[r0] && me_kept[r1]
+          }
+          PredictionMode::NEW_NEARESTMV => me_kept[r0],
+          PredictionMode::NEAREST_NEWMV => me_kept[r1],
+          _ => true,
+        };
         let ref_frames = [ref_frames_set[r0][0], ref_frames_set[r1][0]];
         ref_frames_set.push(ref_frames);
         let mv0 = mvs_from_me[r0][0];
@@ -1271,8 +1304,9 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
         ));
         for &x in RAV1E_INTER_COMPOUND_MODES {
           // exclude any NEAR mode based on speed setting
-          if fi.config.speed_settings.motion.include_near_mvs
-            || !x.has_nearmv()
+          if (fi.config.speed_settings.motion.include_near_mvs
+            || !x.has_nearmv())
+            && new_allowed(x)
           {
             let mv_stack_idx = ref_frames_set.len() - 1;
             // exclude NEAR modes if the mv_stack is too short
@@ -1404,6 +1438,89 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
   );
 
   best
+}
+
+// SAH: svt_aom_set_me_hme_ref_prune_ctrls (prune_ref_if_me_sad_dev_bigger_than_th,
+//  level 5 above the base layer; level 1 on the base layer leaves it off)
+const ME_PRUNE_REF_TH: u64 = 60;
+// SAH: svt_aom_sig_deriv_me (prune_me_candidates_th)
+const PRUNE_ME_CANDIDATES_TH: u64 = 65;
+
+/// Sum of the finest tile-search distortions over the 64x64 block that holds
+///  `tile_bo`, for one reference.
+// SAH: me_prune_ref (the block's distortion is the sum of its sub-block
+//  search distortions; the tile search here stops at 16x16)
+fn sb_me_distortion<T: Pixel>(
+  ts: &TileStateMut<'_, T>, ref_frame: RefType, tile_bo: TileBlockOffset,
+) -> u64 {
+  // 16x16 blocks, in units of 4x4.
+  const STEP: usize = 4;
+  let x0 = tile_bo.0.x & !(MIB_SIZE - 1);
+  let y0 = tile_bo.0.y & !(MIB_SIZE - 1);
+  let stats = &ts.me_stats[ref_frame.to_index()];
+  let mut sum = 0;
+  for y in (y0..(y0 + MIB_SIZE).min(ts.mi_height)).step_by(STEP) {
+    let h = (ts.height - y * MI_SIZE).min(STEP * MI_SIZE);
+    for x in (x0..(x0 + MIB_SIZE).min(ts.mi_width)).step_by(STEP) {
+      let w = (ts.width - x * MI_SIZE).min(STEP * MI_SIZE);
+      // The stored distortion is normalized to a 128x128 block.
+      sum += (u64::from(stats[y][x].normalized_sad) * (w * h) as u64)
+        >> (2 * MAX_SB_SIZE_LOG2);
+    }
+  }
+  sum
+}
+
+/// Which single references, by index into `ref_frames_set`, keep candidates
+///  built from their own motion search in a deep group.
+// SAH: me_prune_ref, construct_me_candidate_array
+fn deep_me_kept_refs<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, tile_bo: TileBlockOffset,
+  ref_frames_set: &[[RefType; 2]], fwdrefs: &[usize], bwdrefs: &[usize],
+  me_sads: &[u32],
+) -> [bool; INTER_REFS_PER_FRAME] {
+  let n = me_sads.len();
+  // The 64x64 pruning applies above the base layer only.
+  let sb = (fi.pyramid_level > 0).then(|| {
+    ref_frames_set[..n]
+      .iter()
+      .map(|r| sb_me_distortion(ts, r[0], tile_bo))
+      .collect::<ArrayVec<u64, INTER_REFS_PER_FRAME>>()
+  });
+  me_kept_refs(sb.as_deref(), fwdrefs, bwdrefs, me_sads)
+}
+
+/// `sb`: per reference, the 64x64 block's search distortion, when the
+///  64x64 pruning applies; `me_sads`: per reference, this block's.
+fn me_kept_refs(
+  sb: Option<&[u64]>, fwdrefs: &[usize], bwdrefs: &[usize], me_sads: &[u32],
+) -> [bool; INTER_REFS_PER_FRAME] {
+  let mut kept = [true; INTER_REFS_PER_FRAME];
+  let n = me_sads.len();
+  if let Some(sb) = sb {
+    // SAH: me_prune_ref
+    // The nearest reference of each list is always kept.
+    let best = sb.iter().copied().min().unwrap_or(0);
+    for list in [fwdrefs, bwdrefs] {
+      for &i in list.iter().skip(1) {
+        if (sb[i] - best) * 100 > ME_PRUNE_REF_TH * best {
+          kept[i] = false;
+        }
+      }
+    }
+  }
+  // SAH: construct_me_candidate_array (prune_me_candidates_th)
+  let best = (0..n).filter(|&i| kept[i]).map(|i| u64::from(me_sads[i])).min();
+  if let Some(best) = best {
+    for i in 0..n {
+      if kept[i]
+        && (u64::from(me_sads[i]) - best) * 100 > PRUNE_ME_CANDIDATES_TH * best
+      {
+        kept[i] = false;
+      }
+    }
+  }
+  kept
 }
 
 #[profiling::function]
@@ -2045,6 +2162,17 @@ fn rdo_loop_plane_error<T: Pixel>(
   sb_w: usize, sb_h: usize, fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>,
   blocks: &TileBlocks<'_>, test: &Frame<T>, src: &Tile<'_, T>, pli: usize,
 ) -> ScaledDistortion {
+  let base = ts.to_frame_block_offset(base_sbo.block_offset(0, 0));
+  ScaledDistortion(frame_loop_plane_error(
+    base, offset_sbo, sb_w, sb_h, fi, blocks, test, src, pli,
+  ))
+}
+
+pub(crate) fn frame_loop_plane_error<T: Pixel>(
+  base: PlaneBlockOffset, offset_sbo: TileSuperBlockOffset, sb_w: usize,
+  sb_h: usize, fi: &FrameInvariants<T>, blocks: &TileBlocks<'_>,
+  test: &Frame<T>, src: &Tile<'_, T>, pli: usize,
+) -> u64 {
   let sb_w_blocks =
     if fi.sequence.use_128x128_superblock { 16 } else { 8 } * sb_w;
   let sb_h_blocks =
@@ -2066,12 +2194,9 @@ fn rdo_loop_plane_error<T: Pixel>(
         // Frame-absolute addressing, so we need a block offset
         // relative to the full frame origin (not the tile or analysis
         // area)
-        let frame_bo = (base_sbo + offset_sbo).block_offset(bx << 1, by << 1);
-        let bias = distortion_scale(
-          fi,
-          ts.to_frame_block_offset(frame_bo),
-          BlockSize::BLOCK_8X8,
-        );
+        let frame_bo =
+          base.with_offset(loop_bo.0.x as isize, loop_bo.0.y as isize);
+        let bias = distortion_scale(fi, frame_bo, BlockSize::BLOCK_8X8);
 
         let src_region =
           src_plane.subregion(Area::BlockStartingAt { bo: loop_bo.0 });
@@ -2105,7 +2230,7 @@ fn rdo_loop_plane_error<T: Pixel>(
       }
     }
   }
-  err * fi.dist_scale[pli]
+  (err * fi.dist_scale[pli]).0
 }
 
 /// Passed in a superblock offset representing the upper left corner of
@@ -2204,7 +2329,9 @@ pub fn rdo_loop_decision<T: Pixel, W: Writer>(
   // to setting up for cdef.
   let mut cdef_skip = [true; MAX_SB_SIZE * MAX_SB_SIZE];
   let mut cdef_skip_all = true;
-  if fi.sequence.enable_cdef {
+  if fi.sequence.enable_cdef
+    && fi.cdef_search_method != CDEFSearchMethod::FullSearch
+  {
     for sby in 0..sb_h {
       for sbx in 0..sb_w {
         let blocks = tileblocks_subset.subregion(16 * sbx, 16 * sby, 16, 16);
@@ -2765,4 +2892,31 @@ pub fn rdo_loop_decision<T: Pixel, W: Writer>(
 #[test]
 fn estimate_rate_test() {
   assert_eq!(estimate_rate(0, TxSize::TX_4X4, 0), RDO_RATE_TABLE[0][0][0]);
+}
+
+#[test]
+fn me_kept_refs_follows_the_pruning_thresholds() {
+  // References 0..4 forward (0 nearest), 4..7 backward (4 nearest).
+  let fwd = [0, 1, 2, 3];
+  let bwd = [4, 5, 6];
+  let kept = |sb: Option<&[u64]>, sads: &[u32]| {
+    me_kept_refs(sb, &fwd, &bwd, sads)[..sads.len()].to_vec()
+  };
+
+  // Block distortions: best 100; 165 is the last one kept (65%).
+  let sads = [100, 165, 166, 200, 120, 400, 165];
+  assert_eq!(kept(None, &sads), [true, true, false, false, true, false, true]);
+
+  // The 64x64 pruning drops a non-nearest reference past 60% of the best,
+  //  never the nearest of a list, and the block pruning then measures
+  //  against the best kept reference.
+  let sb = [1000, 1600, 1601, 9000, 5000, 1000, 1700];
+  let sads = [100, 100, 10, 100, 150, 160, 10];
+  assert_eq!(
+    kept(Some(&sb), &sads),
+    [true, true, false, false, true, true, false]
+  );
+
+  // A zero best keeps only references that also have zero distortion.
+  assert_eq!(kept(None, &[0, 0, 1]), [true, true, false]);
 }

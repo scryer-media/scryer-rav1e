@@ -31,6 +31,12 @@ pub struct EncoderStats {
   /// Stores count of pixels belonging to each chroma prediction mode in this frame
   #[serde(with = "BigArray")]
   pub chroma_pred_mode_counts: [usize; PREDICTION_MODES],
+  #[cfg(test)]
+  #[serde(skip)]
+  pub(crate) cdef_indices_used: u8,
+  #[cfg(test)]
+  #[serde(skip)]
+  pub(crate) perceptual_distortion: u64,
 }
 
 impl Default for EncoderStats {
@@ -43,6 +49,10 @@ impl Default for EncoderStats {
       tx_type_counts: [0; TX_TYPES],
       luma_pred_mode_counts,
       chroma_pred_mode_counts,
+      #[cfg(test)]
+      cdef_indices_used: 0,
+      #[cfg(test)]
+      perceptual_distortion: 0,
     }
   }
 }
@@ -83,5 +93,10 @@ impl AddAssign<&Self> for EncoderStats {
       *s += v;
     }
     self.skip_block_count += rhs.skip_block_count;
+    #[cfg(test)]
+    {
+      self.cdef_indices_used |= rhs.cdef_indices_used;
+      self.perceptual_distortion += rhs.perceptual_distortion;
+    }
   }
 }

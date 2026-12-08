@@ -2126,6 +2126,8 @@ fn log_q_exp_overflow() {
     low_latency: false,
     deep_pyramids: false,
     quantizer: 100,
+    cdef_search: false,
+    temporal_filter: false,
     min_quantizer: 64,
     bitrate: 1,
     tune: Tune::Psychovisual,
@@ -2204,6 +2206,8 @@ fn guess_frame_subtypes_assert() {
     low_latency: false,
     deep_pyramids: false,
     quantizer: 100,
+    cdef_search: false,
+    temporal_filter: false,
     min_quantizer: 0,
     bitrate: 16384,
     tune: Tune::Psychovisual,
@@ -2389,9 +2393,7 @@ mod deep_pyramids {
   use crate::api::deep::{plan_group, DeepState, GroupFrame, MAX_GROUP_LEN};
   use crate::header::ReferenceMode;
   use crate::partition::RefType::*;
-  use crate::partition::{
-    RefType, ALL_INTER_REFS, INTER_REFS_PER_FRAME, REF_FRAMES,
-  };
+  use crate::partition::{INTER_REFS_PER_FRAME, REF_FRAMES};
 
   /// (offset, level, show_existing_frame, show_frame, past, future)
   fn group_tuples(
@@ -2610,7 +2612,7 @@ mod deep_pyramids {
   /// Simulates the reference slots across a sequence of groups, checks
   ///  every planned frame against them, and returns the coded frames.
   fn check_planned_groups(lens: &[u64]) -> Vec<PlannedRefs> {
-    let mut state = DeepState::new();
+    let mut state = DeepState::new(true, 64, 64);
     state.start_gop(0);
     // (input frame number, level) per slot.
     let mut slots = [Some((0u64, 0u64)); REF_FRAMES];
@@ -2634,17 +2636,6 @@ mod deep_pyramids {
           continue;
         }
         let input = f.input_frameno;
-        let held: Vec<(u64, u64)> = {
-          let mut h: Vec<_> = slots
-            .iter()
-            .flatten()
-            .copied()
-            .filter(|&(p, _)| p.abs_diff(input) <= 127)
-            .collect();
-          h.sort_unstable();
-          h.dedup();
-          h
-        };
         let refs = f.ref_frames.map(|s| slots[s as usize].unwrap().0);
         for &r in &refs {
           assert_ne!(r, input);
@@ -2652,46 +2643,13 @@ mod deep_pyramids {
         }
         // The nearest lower-level neighbours.
         assert_eq!(refs[LAST_FRAME.to_index()], base + gf.past);
-        let distinct = |types: &[RefType]| {
-          let mut d: Vec<u64> =
-            types.iter().map(|t| refs[t.to_index()]).collect();
-          d.sort_unstable();
-          d.dedup();
-          d
-        };
-        let npast = held.iter().filter(|&&(p, _)| p < input).count();
-        let nfuture = held.iter().filter(|&&(p, _)| p > input).count();
-        let past_types = [LAST_FRAME, LAST2_FRAME, LAST3_FRAME, GOLDEN_FRAME];
-        let future_types = [BWDREF_FRAME, ALTREF2_FRAME, ALTREF_FRAME];
         if let Some(future) = gf.future {
           assert!(f.reference_select);
           assert_eq!(refs[BWDREF_FRAME.to_index()], base + future);
-          assert!(future_types.iter().all(|t| refs[t.to_index()] > input));
-          assert!(past_types.iter().all(|t| refs[t.to_index()] < input));
-          // As many distinct pictures as the slots hold, nearest first.
-          assert_eq!(distinct(&past_types).len(), npast.min(4));
-          assert_eq!(distinct(&future_types).len(), nfuture.min(3));
-          let futures: Vec<u64> =
-            future_types.iter().map(|t| refs[t.to_index()]).collect();
-          assert!(futures.windows(2).all(|w| w[0] <= w[1]));
         } else {
-          // The anchor of a group.
           assert!(!f.reference_select);
-          assert_eq!((input, f.level), (base + len, 0));
-          assert_eq!(nfuture, 0);
-          assert_eq!(distinct(&ALL_INTER_REFS).len(), npast.min(7));
+          assert_eq!(input, base + len);
         }
-        // GOLDEN is the keyframe when it is held and not LAST.
-        if refs[0] != 0 && held.iter().any(|&(p, _)| p == 0) {
-          assert_eq!(refs[GOLDEN_FRAME.to_index()], 0);
-        }
-        // The primary reference is a listed picture of the closest level.
-        let level_of = |p: u64| held.iter().find(|h| h.0 == p).unwrap().1;
-        let primary = refs[f.primary_ref_frame as usize];
-        assert_eq!(
-          level_of(primary).abs_diff(f.level),
-          refs.iter().map(|&r| level_of(r).abs_diff(f.level)).min().unwrap()
-        );
         let stored = f.refresh_frame_flags != 0;
         if stored {
           assert_eq!(f.refresh_frame_flags.count_ones(), 1);
@@ -2699,9 +2657,9 @@ mod deep_pyramids {
           assert_eq!(f.frame_to_show_map_idx as usize, slot);
           slots[slot] = Some((input, f.level));
         } else {
-          // Only leaves are not stored.
+          // Only the top layer of a 32-frame group is not stored.
           assert!(f.show_frame);
-          assert!(gf.offset % 2 == 1 || len == 1 || gf.level > 0);
+          assert_eq!((len, f.level), (32, 5));
         }
         if f.show_frame {
           assert_eq!(input, displayed + 1);
@@ -2714,7 +2672,7 @@ mod deep_pyramids {
           input,
           level: f.level,
           refs,
-          primary,
+          primary: refs[f.primary_ref_frame as usize],
           stored,
         });
       }
@@ -2727,33 +2685,48 @@ mod deep_pyramids {
   fn planned_reference_slots() {
     check_planned_groups(&[32; 12]);
     check_planned_groups(&[4, 8, 16, 32, 16, 8, 4, 32, 32, 32, 32, 32]);
-    check_planned_groups(&[1, 2, 3, 5, 17, 31, 32, 7, 1, 1, 32, 9, 32, 32]);
-    for len in 1..=MAX_GROUP_LEN {
-      check_planned_groups(&[len, 32, len, len, 32]);
+    check_planned_groups(&[1]);
+    check_planned_groups(&[16, 16, 32, 16, 8, 4, 2, 1]);
+    // A one-frame group is coded at layer 1 and only ever ends a GOP (the
+    //  window rule leaves it as the last frame before a keyframe).
+    for len in [2, 4, 8, 16, 32] {
+      check_planned_groups(&[32, len, 32, 16, 16, len, len, 32]);
+      check_planned_groups(&[32, len, 1]);
     }
   }
 
+  // SAH: av1_generate_rps_info, set_ref_list_counts, prune_refs
   #[test]
   fn planned_reference_lists() {
-    // The second of two 32-frame groups, one frame per level: past pictures
-    //  fill LAST..GOLDEN nearest first, future ones BWDREF..ALTREF.
+    // The second of two 32-frame groups, one frame per level. After the
+    //  first group, slots 0..8 hold 0 (keyframe), 32, 0, 0, 16, 24, 28, 30,
+    //  with the latest level-0 frame in slot 1 and level-1 frame in slot 4.
     let planned = check_planned_groups(&[32, 32]);
     let refs = |input: u64| {
       let p = planned.iter().find(|p| p.input == input).unwrap();
       (p.level, p.refs, p.primary, p.stored)
     };
-    assert_eq!(refs(64), (0, [32, 30, 28, 26, 24, 22, 20], 32, true));
-    assert_eq!(refs(48), (1, [32, 30, 28, 26, 64, 64, 64], 64, true));
-    assert_eq!(refs(40), (2, [32, 30, 28, 26, 48, 64, 64], 48, true));
-    assert_eq!(refs(36), (3, [32, 24, 30, 28, 40, 48, 64], 28, true));
-    assert_eq!(refs(34), (4, [32, 28, 30, 26, 36, 40, 48], 30, true));
-    assert_eq!(refs(33), (5, [32, 30, 28, 32, 34, 36, 40], 34, false));
-    assert_eq!(refs(37), (5, [36, 34, 30, 32, 38, 40, 48], 38, false));
-    // The keyframe stays GOLDEN while it is held.
-    assert_eq!(refs(22), (4, [20, 16, 12, 18, 24, 32, 32], 18, true));
-    assert_eq!(refs(13).1[GOLDEN_FRAME.to_index()], 0);
-    // Leaves are not stored; each other frame refreshes one slot.
+    // The anchor: LAST2 is the keyframe, LAST3 repeats it and is pruned to
+    //  LAST, ALTREF2 is the latest level-1 frame.
+    assert_eq!(refs(64), (0, [32, 0, 32, 32, 32, 16, 32], 32, true));
+    // GOLDEN would repeat LAST3 (the keyframe) and is pruned to LAST. The
+    //  primary reference is the first of the highest layer not above 1.
+    assert_eq!(refs(48), (1, [32, 16, 0, 32, 64, 24, 28], 16, true));
+    assert_eq!(refs(40), (2, [32, 24, 16, 32, 48, 64, 28], 24, true));
+    assert_eq!(refs(36), (3, [32, 28, 16, 0, 40, 48, 64], 28, true));
+    assert_eq!(refs(34), (4, [32, 30, 16, 64, 36, 40, 48], 30, true));
+    assert_eq!(refs(33), (5, [32, 16, 48, 64, 34, 36, 40], 34, false));
+    // The top layer is not stored.
     assert_eq!(planned.iter().filter(|p| !p.stored).count(), 32);
+
+    // A single frame before a keyframe, after a 32-frame group: low-delay
+    //  references, no future list.
+    let planned = check_planned_groups(&[32, 1]);
+    let p = planned.last().unwrap();
+    assert_eq!(
+      (p.input, p.refs, p.primary, p.stored),
+      (33, [32, 16, 0, 32, 32, 32, 32], 16, true)
+    );
   }
 
   fn deep_encoder(
@@ -2817,13 +2790,10 @@ mod deep_pyramids {
         assert_ne!(r, input);
         assert!(r.abs_diff(input) <= 127);
       }
-      let alt =
-        slots[fi.ref_frames[ALTREF_FRAME.to_index()] as usize].unwrap();
-      assert_eq!(fi.reference_mode == ReferenceMode::SELECT, alt > input);
-      for t in [BWDREF_FRAME, ALTREF2_FRAME] {
-        let r = slots[fi.ref_frames[t.to_index()] as usize].unwrap();
-        assert_eq!(fi.reference_mode == ReferenceMode::SELECT, r > input);
-      }
+      // Compound prediction is allowed when BWDREF is a future frame.
+      let bwd =
+        slots[fi.ref_frames[BWDREF_FRAME.to_index()] as usize].unwrap();
+      assert_eq!(fi.reference_mode == ReferenceMode::SELECT, bwd > input);
       // A leaf no later frame references is not stored.
       if fi.refresh_frame_flags == 0 {
         assert!(fi.show_frame);
@@ -2941,6 +2911,101 @@ mod deep_pyramids {
     send_frames(&mut ctx, limit, 0);
     ctx.flush();
     check_stream(&collect(ctx), limit, &[0, 20, 40]);
+  }
+
+  /// Encodes a moving noisy texture with deep groups and the temporal
+  ///  filter, receiving packets after every frame or only after the flush.
+  fn deep_filtered_encode(
+    limit: u64, interleave: bool,
+  ) -> (Vec<(u64, Vec<u8>)>, Vec<(u64, u64, Option<(u64, u64)>, bool)>) {
+    let mut cfg = setup_config(
+      64,
+      80,
+      10,
+      100,
+      8,
+      ChromaSampling::Cs420,
+      0,
+      240,
+      0,
+      false,
+      0,
+      true,
+      10,
+      None,
+    );
+    cfg.enc.deep_pyramids = true;
+    cfg.enc.temporal_filter = true;
+    let mut ctx: Context<u8> = cfg.new_context().unwrap();
+    let mut packets = Vec::new();
+    let mut filtered = Vec::new();
+    let drain =
+      |ctx: &mut Context<u8>,
+       packets: &mut Vec<_>,
+       filtered: &mut Vec<(u64, u64, Option<(u64, u64)>, bool)>| {
+        loop {
+          for data in ctx.inner.frame_data.values().flatten() {
+            let fi = &data.fi;
+            if !fi.is_show_existing_frame()
+              && !filtered.iter().any(|f| f.0 == fi.input_frameno)
+            {
+              filtered.push((
+                fi.input_frameno,
+                fi.pyramid_level,
+                fi.deep_group,
+                data.fs.unfiltered_input.is_some(),
+              ));
+            }
+          }
+          match ctx.receive_packet() {
+            Ok(pkt) => packets.push((pkt.input_frameno, pkt.data)),
+            Err(EncoderStatus::Encoded) => {}
+            Err(_) => break,
+          }
+        }
+      };
+    let mut seed = 1u32;
+    for t in 0..limit as usize {
+      let mut frame = ctx.new_frame();
+      for plane in frame.planes.iter_mut() {
+        let stride = plane.cfg.stride;
+        for (y, row) in plane.data.chunks_mut(stride).enumerate() {
+          for (x, pixel) in row.iter_mut().enumerate() {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *pixel =
+              ((x + t + y * 2) % 128 + 60) as u8 + ((seed >> 16) % 12) as u8;
+          }
+        }
+      }
+      ctx.send_frame(Arc::new(frame)).unwrap();
+      if interleave {
+        drain(&mut ctx, &mut packets, &mut filtered);
+      }
+    }
+    ctx.flush();
+    drain(&mut ctx, &mut packets, &mut filtered);
+    (packets, filtered)
+  }
+
+  #[test]
+  fn temporal_filter_layers_and_arrival() {
+    let limit = 45;
+    let (all, frames) = deep_filtered_encode(limit, false);
+    let (interleaved, _) = deep_filtered_encode(limit, true);
+    // The filter waits for its window, so arrival does not change the output.
+    assert_eq!(all, interleaved);
+    assert_eq!(frames.len(), limit as usize);
+    // SAH: copy_tf_params. Key frames, anchors and L1 pictures, except a
+    //  group's top layer.
+    for &(input, level, group, filtered) in &frames {
+      let expected = match group {
+        None => true,
+        Some((len, _)) => {
+          level <= 1 && level < crate::api::deep::ceil_log2(len)
+        }
+      };
+      assert_eq!(filtered, expected, "input {input} level {level} {group:?}");
+    }
   }
 
   #[test]

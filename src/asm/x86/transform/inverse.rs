@@ -561,3 +561,84 @@ cpu_function_lookup_table!(
   default: [[None; TX_TYPES_PLUS_LL]; TxSize::TX_SIZES_ALL],
   [SSE2, AVX2]
 );
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+mod x86_abi {
+  use super::*;
+  use crate::asm::x86::abi::{check, levels};
+  use crate::util::Aligned;
+  use TxSize::*;
+
+  const SIZES: [TxSize; TxSize::TX_SIZES_ALL] = [
+    TX_4X4, TX_8X8, TX_16X16, TX_32X32, TX_64X64, TX_4X8, TX_8X4, TX_8X16,
+    TX_16X8, TX_16X32, TX_32X16, TX_32X64, TX_64X32, TX_4X16, TX_16X4,
+    TX_8X32, TX_32X8, TX_16X64, TX_64X16,
+  ];
+
+  #[test]
+  fn inverse_transform_x86_abi() {
+    let mut dst = Aligned::new([0x80u8; 64 * 64]);
+    let mut dst16 = Aligned::new([0x200u16; 64 * 64]);
+    let mut coeffs = Aligned::new([0i16; 32 * 32]);
+    for level in levels() {
+      let l = level.as_index();
+      for tx_size in SIZES {
+        let n = tx_size.width().min(32) * tx_size.height().min(32);
+        for tx_type in 0..TX_TYPES_PLUS_LL {
+          for eob in [0, n - 1] {
+            let label =
+              format!("{level:?} {tx_size:?} type {tx_type} eob {eob}");
+            let tables = [
+              (INV_TXFM_HBD_FNS_10[l][tx_size as usize][tx_type], 1023, "10"),
+              (INV_TXFM_HBD_FNS_12[l][tx_size as usize][tx_type], 4095, "12"),
+            ];
+            // SAFETY: The coefficients cover the coded area of the largest
+            // transform and the destinations cover 64x64 samples.
+            unsafe {
+              if let Some(f) = INV_TXFM_FNS[l][tx_size as usize][tx_type] {
+                coeffs.data.fill(3);
+                check(
+                  f as *const (),
+                  [
+                    dst.data.as_mut_ptr() as usize,
+                    64,
+                    coeffs.data.as_mut_ptr() as usize,
+                    eob,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                  ],
+                  &format!("inverse {label}"),
+                );
+              }
+              for (f, max, depth) in tables {
+                if let Some(f) = f {
+                  coeffs.data.fill(3);
+                  check(
+                    f as *const (),
+                    [
+                      dst16.data.as_mut_ptr() as usize,
+                      128,
+                      coeffs.data.as_mut_ptr() as usize,
+                      eob,
+                      max,
+                      0,
+                      0,
+                      0,
+                      0,
+                      0,
+                    ],
+                    &format!("inverse {depth}-bit {label}"),
+                  );
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

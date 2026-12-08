@@ -7,6 +7,8 @@
 // Media Patent License 1.0 was not distributed with this source code in the
 // PATENTS file, you can obtain it at www.aomedia.org/license/patent.
 
+#[cfg(all(test, any(windows, target_os = "linux")))]
+pub(crate) mod abi;
 pub mod cdef;
 pub mod dist;
 pub mod ec;
