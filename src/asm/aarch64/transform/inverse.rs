@@ -320,3 +320,39 @@ cpu_function_lookup_table!(
   default: [[None; TX_TYPES_PLUS_LL]; TxSize::TX_SIZES_ALL],
   [NEON]
 );
+
+#[test]
+fn inverse_transform_abi() {
+  use crate::util::Aligned;
+  let mut coefficients = Aligned::new([0i32; 32 * 32]);
+  let mut dst = Aligned::new([0u16; 64 * 64]);
+  let index = CpuFeatureLevel::NEON.as_index();
+  let args = [
+    dst.data.as_mut_ptr() as usize,
+    128,
+    coefficients.data.as_mut_ptr() as usize,
+    15,
+    1023,
+    0,
+    0,
+    0,
+  ];
+  // SAFETY: The buffers cover the largest transform's output and coded
+  // coefficients at either depth. A zero-based EOB of 15 fits every size.
+  unsafe {
+    for f in INV_TXFM_FNS[index].iter().flatten().flatten() {
+      super::super::dist::abi::check(
+        *f as *const (),
+        args,
+        "inverse transform",
+      );
+    }
+    for f in INV_TXFM_HBD_FNS[index].iter().flatten().flatten() {
+      super::super::dist::abi::check(
+        *f as *const (),
+        args,
+        "inverse transform HBD",
+      );
+    }
+  }
+}

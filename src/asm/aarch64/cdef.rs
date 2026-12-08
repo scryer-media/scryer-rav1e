@@ -412,3 +412,28 @@ cpu_function_lookup_table!(
   default: None,
   [(NEON, Some(rav1e_cdef_find_dir_16bpc_neon))]
 );
+
+#[test]
+fn cdef_direction_abi() {
+  let samples = [32u16; 64];
+  let mut variance = 0u32;
+  for (kernel, stride, max) in [
+    (rav1e_cdef_find_dir_8bpc_neon as *const (), 8, 255),
+    (rav1e_cdef_find_dir_16bpc_neon as *const (), 16, 1023),
+  ] {
+    let args = [
+      samples.as_ptr() as usize,
+      stride,
+      &mut variance as *mut _ as usize,
+      max,
+      0,
+      0,
+      0,
+      0,
+    ];
+    // SAFETY: Each direction kernel reads an 8x8 block and writes one variance.
+    unsafe {
+      super::dist::abi::check(kernel, args, "CDEF direction");
+    }
+  }
+}

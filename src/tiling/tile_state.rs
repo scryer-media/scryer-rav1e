@@ -48,6 +48,7 @@ use std::sync::Arc;
 #[derive(Debug)]
 pub struct TileStateMut<'a, T: Pixel> {
   pub sbo: PlaneSuperBlockOffset,
+  pub(crate) skip_mode_present: bool,
   pub sb_size_log2: usize,
   pub sb_width: usize,
   pub sb_height: usize,
@@ -68,6 +69,7 @@ pub struct TileStateMut<'a, T: Pixel> {
   pub coded_block_info: MiTileState,
   pub integral_buffer: IntegralImageBuffer,
   pub inter_compound_buffers: InterCompoundBuffers,
+  pub(crate) intra_tx_results: Vec<crate::rdo::IntraTxResult>,
 }
 
 /// Contains information for a coded block that is
@@ -151,6 +153,7 @@ impl<'a, T: Pixel> TileStateMut<'a, T> {
     let sb_height = height.align_power_of_two_and_shift(sb_size_log2);
 
     Self {
+      skip_mode_present: false,
       sbo,
       sb_size_log2,
       sb_width,
@@ -194,6 +197,7 @@ impl<'a, T: Pixel> TileStateMut<'a, T> {
       // `encode_tile` allocates these for the tile it encodes.
       integral_buffer: IntegralImageBuffer::zeroed(0),
       inter_compound_buffers: InterCompoundBuffers::empty(),
+      intra_tx_results: Vec::new(),
     }
   }
 

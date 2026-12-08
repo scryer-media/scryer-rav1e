@@ -617,3 +617,33 @@ cpu_function_lookup_table!(
   default: None,
   [(NEON, Some(rav1e_avg_16bpc_neon))]
 );
+
+#[test]
+fn motion_compensation_abi() {
+  let mut dst = [0u16; 64];
+  let src = [20u16; 32 * 32];
+  let mut tmp = [0i16; 64];
+  // Offset leaves an eight-pixel border for filter taps on both sides.
+  let source = src[8 * 32 + 8..].as_ptr() as usize;
+  let tmp = tmp.as_mut_ptr() as usize;
+  let dst = dst.as_mut_ptr() as usize;
+  let cpu = CpuFeatureLevel::default().as_index();
+  for level in 1..=cpu {
+    let put = [dst, 8, source, 32, 8, 8, 3, 5];
+    let prep = [tmp, source, 32, 8, 8, 3, 5, 0];
+    let prep_hbd = [tmp, source, 64, 8, 8, 3, 5, 1023];
+    // SAFETY: Each table specifies the corresponding argument layout. The
+    // destination holds all 8x8 output samples and the source includes padding.
+    unsafe {
+      for f in PUT_FNS[level].iter().flatten() {
+        super::dist::abi::check(*f as *const (), put, "MC put");
+      }
+      for f in PREP_FNS[level].iter().flatten() {
+        super::dist::abi::check(*f as *const (), prep, "MC prep");
+      }
+      for f in PREP_HBD_FNS[level].iter().flatten() {
+        super::dist::abi::check(*f as *const (), prep_hbd, "MC prep HBD");
+      }
+    }
+  }
+}

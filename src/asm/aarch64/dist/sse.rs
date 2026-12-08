@@ -250,3 +250,25 @@ cpu_function_lookup_table!(
   default: [None; DIST_FNS_LENGTH],
   [NEON]
 );
+
+#[test]
+fn weighted_sse_abi() {
+  use super::abi::{check_distortion, Kernel};
+  for i in 0..BlockSize::BLOCK_SIZES_ALL {
+    // SAFETY: These are the low- and high-bit-depth SSE tables.
+    unsafe {
+      check_distortion(
+        Kernel::WeightedSse,
+        i,
+        8,
+        SSE_FNS_NEON[i].unwrap() as *const (),
+      );
+      check_distortion(
+        Kernel::WeightedSse,
+        i,
+        12,
+        SSE_HBD_FNS_NEON[i].unwrap() as *const (),
+      );
+    }
+  }
+}

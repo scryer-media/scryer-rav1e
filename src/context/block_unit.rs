@@ -11,7 +11,11 @@ use std::mem::MaybeUninit;
 
 use super::*;
 
-use crate::predict::PredictionMode;
+#[cfg(test)]
+use crate::ec::WriterCounter;
+use crate::global_motion::global_mvs;
+use crate::mc::FilterMode;
+use crate::predict::{MotionMode, PredictionMode};
 
 pub const MAX_PLANES: usize = 3;
 
@@ -161,12 +165,23 @@ impl TileBlockOffset {
   }
 }
 
+// Diagnostic bit outside the entropy context fields.
+#[cfg(test)]
+pub(crate) const TEMPORAL_CANDIDATE: usize = 1 << 15;
+
 #[derive(Copy, Clone)]
 pub struct Block {
   pub mode: PredictionMode,
   pub partition: PartitionType,
   pub skip: bool,
+  pub(crate) skip_mode: bool,
+  #[cfg(test)]
+  pub(crate) temporal_candidate: bool,
   pub ref_frames: [RefType; 2],
+  /// Interpolation filters in AV1 syntax order, vertical then horizontal.
+  pub interp_filters: [FilterMode; 2],
+  /// The coded motion mode, or `None` where the block codes none.
+  pub(crate) motion_mode: Option<MotionMode>,
   pub mv: [MotionVector; 2],
   // note: indexes are reflist index, NOT the same as libaom
   pub neighbors_ref_counts: [u8; INTER_REFS_PER_FRAME],
@@ -197,7 +212,12 @@ impl Default for Block {
       mode: PredictionMode::DC_PRED,
       partition: PartitionType::PARTITION_NONE,
       skip: false,
+      skip_mode: false,
+      #[cfg(test)]
+      temporal_candidate: false,
       ref_frames: [INTRA_FRAME; 2],
+      interp_filters: [FilterMode::REGULAR; 2],
+      motion_mode: None,
       mv: [MotionVector::default(); 2],
       neighbors_ref_counts: [0; INTER_REFS_PER_FRAME],
       cdef_index: 0,
@@ -228,6 +248,7 @@ pub struct BlockContextCheckpoint {
 }
 
 pub struct BlockContext<'a> {
+  pub(crate) partition_already_coded: bool,
   pub cdef_coded: bool,
   pub code_deltas: bool,
   /// The decoder's `CurrentQIndex`: the quantizer index set by the last
@@ -247,6 +268,7 @@ pub struct BlockContext<'a> {
 impl<'a> BlockContext<'a> {
   pub fn new(blocks: &'a mut TileBlocksMut<'a>) -> Self {
     BlockContext {
+      partition_already_coded: false,
       cdef_coded: false,
       code_deltas: false,
       current_qidx: 0,
@@ -767,6 +789,16 @@ impl ContextWriter<'_> {
     );
   }
 
+  // SAH: encode_skip_mode_av1 uses the sum of both neighbors' skip-mode flags.
+  pub(crate) fn write_skip_mode<W: Writer>(
+    &mut self, w: &mut W, bo: TileBlockOffset, active: bool,
+  ) {
+    let above = bo.0.y > 0 && self.bc.blocks.above_of(bo).skip_mode;
+    let left = bo.0.x > 0 && self.bc.blocks.left_of(bo).skip_mode;
+    let cdf = &self.fc.skip_mode_cdfs[above as usize + left as usize];
+    symbol_with_update!(self, w, active as u32, cdf);
+  }
+
   pub fn write_use_filter_intra<W: Writer>(
     &mut self, w: &mut W, enable: bool, block_size: BlockSize,
   ) {
@@ -860,11 +892,23 @@ impl ContextWriter<'_> {
     false
   }
 
+  /// `global` holds, per list, the global motion vector of the block when the
+  /// reference's model is more than a translation.
+  ///
+  /// libaom: add_ref_mv_candidate, is_global_mv_block
   fn add_ref_mv_candidate(
     ref_frames: [RefType; 2], blk: &Block,
     mv_stack: &mut ArrayVec<CandidateMV, 9>, weight: u32,
     newmv_count: &mut usize, is_compound: bool,
+    global: [Option<MotionVector>; 2],
   ) -> bool {
+    let is_global_block = matches!(
+      blk.mode,
+      PredictionMode::GLOBALMV | PredictionMode::GLOBAL_GLOBALMV
+    ) && blk.n4_w.min(blk.n4_h) >= 2;
+    let cand_mv = |list: usize, i: usize| {
+      global[list].filter(|_| is_global_block).unwrap_or(blk.mv[i])
+    };
     if !blk.is_inter() {
       /* For intrabc */
       false
@@ -872,13 +916,13 @@ impl ContextWriter<'_> {
       if blk.ref_frames[0] == ref_frames[0]
         && blk.ref_frames[1] == ref_frames[1]
       {
-        let found_match = Self::find_matching_comp_mv_and_update_weight(
-          blk.mv, mv_stack, weight,
-        );
+        let mvs = [cand_mv(0, 0), cand_mv(1, 1)];
+        let found_match =
+          Self::find_matching_comp_mv_and_update_weight(mvs, mv_stack, weight);
 
         if !found_match && mv_stack.len() < MAX_REF_MV_STACK_SIZE {
           let mv_cand =
-            CandidateMV { this_mv: blk.mv[0], comp_mv: blk.mv[1], weight };
+            CandidateMV { this_mv: mvs[0], comp_mv: mvs[1], weight };
 
           mv_stack.push(mv_cand);
         }
@@ -895,13 +939,13 @@ impl ContextWriter<'_> {
       let mut found = false;
       for i in 0..2 {
         if blk.ref_frames[i] == ref_frames[0] {
-          let found_match = Self::find_matching_mv_and_update_weight(
-            blk.mv[i], mv_stack, weight,
-          );
+          let mv = cand_mv(0, i);
+          let found_match =
+            Self::find_matching_mv_and_update_weight(mv, mv_stack, weight);
 
           if !found_match && mv_stack.len() < MAX_REF_MV_STACK_SIZE {
             let mv_cand = CandidateMV {
-              this_mv: blk.mv[i],
+              this_mv: mv,
               comp_mv: MotionVector::default(),
               weight,
             };
@@ -978,7 +1022,7 @@ impl ContextWriter<'_> {
     &self, bo: TileBlockOffset, row_offset: isize, max_row_offs: isize,
     processed_rows: &mut isize, ref_frames: [RefType; 2],
     mv_stack: &mut ArrayVec<CandidateMV, 9>, newmv_count: &mut usize,
-    bsize: BlockSize, is_compound: bool,
+    bsize: BlockSize, is_compound: bool, global: [Option<MotionVector>; 2],
   ) -> bool {
     let bc = &self.bc;
     let target_n4_w = bsize.width_mi();
@@ -1030,6 +1074,7 @@ impl ContextWriter<'_> {
         len as u32 * weight,
         newmv_count,
         is_compound,
+        global,
       ) {
         found_match = true;
       }
@@ -1044,7 +1089,7 @@ impl ContextWriter<'_> {
     &self, bo: TileBlockOffset, col_offset: isize, max_col_offs: isize,
     processed_cols: &mut isize, ref_frames: [RefType; 2],
     mv_stack: &mut ArrayVec<CandidateMV, 9>, newmv_count: &mut usize,
-    bsize: BlockSize, is_compound: bool,
+    bsize: BlockSize, is_compound: bool, global: [Option<MotionVector>; 2],
   ) -> bool {
     let bc = &self.bc;
 
@@ -1096,6 +1141,7 @@ impl ContextWriter<'_> {
         len as u32 * weight,
         newmv_count,
         is_compound,
+        global,
       ) {
         found_match = true;
       }
@@ -1109,7 +1155,7 @@ impl ContextWriter<'_> {
   fn scan_blk_mbmi(
     &self, bo: TileBlockOffset, ref_frames: [RefType; 2],
     mv_stack: &mut ArrayVec<CandidateMV, 9>, newmv_count: &mut usize,
-    is_compound: bool,
+    is_compound: bool, global: [Option<MotionVector>; 2],
   ) -> bool {
     if bo.0.x >= self.bc.blocks.cols() || bo.0.y >= self.bc.blocks.rows() {
       return false;
@@ -1124,6 +1170,7 @@ impl ContextWriter<'_> {
       weight,
       newmv_count,
       is_compound,
+      global,
     )
   }
 
@@ -1133,6 +1180,88 @@ impl ContextWriter<'_> {
     }
   }
 
+  // SAH: tpl_mv_gather and tpl_mv_add visit the grid and weight matching vectors.
+  fn temporal_candidates<T: Pixel>(
+    &self, bo: TileBlockOffset, refs: [RefType; 2],
+    stack: &mut ArrayVec<CandidateMV, 9>, size: BlockSize,
+    fi: &FrameInvariants<T>, tgmv: [MotionVector; 2],
+  ) -> usize {
+    let Some(field) = &fi.projected_field else {
+      return 0;
+    };
+    #[cfg(test)]
+    let mut contributed = false;
+    let blocks = &self.bc.blocks;
+    let mut global_context = 1 << GLOBALMV_OFFSET;
+    let width = size.width_mi();
+    let height = size.height_mi();
+    let mut add = |dx: isize, dy: isize| {
+      let x = bo.0.x as isize + dx + (bo.0.x % 2 == 0) as isize;
+      let y = bo.0.y as isize + dy + (bo.0.y % 2 == 0) as isize;
+      if x < 0
+        || y < 0
+        || x as usize >= blocks.cols()
+        || y as usize >= blocks.rows()
+      {
+        return;
+      }
+      if let Some(mvs) = field.sample(
+        fi,
+        refs,
+        blocks.x() + x as usize,
+        blocks.y() + y as usize,
+      ) {
+        if dx == 0 && dy == 0 {
+          // libaom: add_tpl_ref_mv compares against gm_mv_candidates
+          global_context = usize::from(mvs.iter().zip(tgmv).any(|(mv, g)| {
+            (i32::from(mv.row) - i32::from(g.row)).abs() >= 16
+              || (i32::from(mv.col) - i32::from(g.col)).abs() >= 16
+          }))
+            << GLOBALMV_OFFSET;
+        }
+        let matched = if refs[1] == NONE_FRAME {
+          Self::find_matching_mv_and_update_weight(mvs[0], stack, 2)
+        } else {
+          Self::find_matching_comp_mv_and_update_weight(mvs, stack, 2)
+        };
+        #[cfg(test)]
+        {
+          contributed |= matched || stack.len() < MAX_REF_MV_STACK_SIZE;
+        }
+        if !matched && stack.len() < MAX_REF_MV_STACK_SIZE {
+          stack.push(CandidateMV {
+            this_mv: mvs[0],
+            comp_mv: mvs[1],
+            weight: 2,
+          });
+        }
+      }
+    };
+    for y in (0..height.min(16)).step_by(if height >= 16 { 4 } else { 2 }) {
+      for x in (0..width.min(16)).step_by(if width >= 16 { 4 } else { 2 }) {
+        add(x as isize, y as isize);
+      }
+    }
+    if (2..16).contains(&width) && (2..16).contains(&height) {
+      let w = width as isize;
+      let h = height as isize;
+      for (x, y) in [(-2, h), (w, h), (w, h - 2)] {
+        if (0..16).contains(&((bo.0.x % 16) as isize + x))
+          && (0..16).contains(&((bo.0.y % 16) as isize + y))
+        {
+          add(x, y);
+        }
+      }
+    }
+    #[cfg(test)]
+    {
+      if contributed {
+        global_context |= TEMPORAL_CANDIDATE;
+      }
+    }
+    global_context
+  }
+
   #[profiling::function]
   fn setup_mvref_list<T: Pixel>(
     &self, bo: TileBlockOffset, ref_frames: [RefType; 2],
@@ -1140,6 +1269,20 @@ impl ContextWriter<'_> {
     fi: &FrameInvariants<T>, is_compound: bool,
   ) -> usize {
     let (_rf, _rf_num) = (INTRA_FRAME, 1);
+
+    let frame_bo = PlaneBlockOffset(BlockOffset {
+      x: self.bc.blocks.x() + bo.0.x,
+      y: self.bc.blocks.y() + bo.0.y,
+    });
+    // libaom: av1_find_mv_refs (gm_mv_candidates)
+    let tgmv = global_mvs(fi, ref_frames, bsize, frame_bo.0);
+    let global: [Option<MotionVector>; 2] = std::array::from_fn(|list| {
+      let r = ref_frames[list];
+      (r != NONE_FRAME
+        && r != INTRA_FRAME
+        && fi.global_motion[r.to_index()].wmtype > GlobalMVMode::TRANSLATION)
+        .then_some(tgmv[list])
+    });
 
     let target_n4_h = bsize.height_mi();
     let target_n4_w = bsize.width_mi();
@@ -1197,6 +1340,7 @@ impl ContextWriter<'_> {
         &mut newmv_count,
         bsize,
         is_compound,
+        global,
       );
       row_match |= found_match;
     }
@@ -1211,23 +1355,29 @@ impl ContextWriter<'_> {
         &mut newmv_count,
         bsize,
         is_compound,
+        global,
       );
       col_match |= found_match;
     }
-    if has_tr(bo, bsize) && bo.0.y > 0 {
+    if has_tr(bo, bsize, self.bc.blocks[bo].partition) && bo.0.y > 0 {
       let found_match = self.scan_blk_mbmi(
         bo.with_offset(target_n4_w as isize, -1),
         ref_frames,
         mv_stack,
         &mut newmv_count,
         is_compound,
+        global,
       );
       row_match |= found_match;
     }
 
     let nearest_match = usize::from(row_match) + usize::from(col_match);
 
+    // SAH: setup_ref_mv_list inserts temporal samples after the nearest spatial group.
+    let nearest_count = mv_stack.len();
     Self::add_offset(mv_stack);
+    let global_context =
+      self.temporal_candidates(bo, ref_frames, mv_stack, bsize, fi, tgmv);
 
     /* Scan the second outer area. */
     let mut far_newmv_count: usize = 0; // won't be used
@@ -1240,6 +1390,7 @@ impl ContextWriter<'_> {
         mv_stack,
         &mut far_newmv_count,
         is_compound,
+        global,
       );
     row_match |= found_match;
 
@@ -1260,6 +1411,7 @@ impl ContextWriter<'_> {
           &mut far_newmv_count,
           bsize,
           is_compound,
+          global,
         );
         row_match |= found_match;
       }
@@ -1277,6 +1429,7 @@ impl ContextWriter<'_> {
           &mut far_newmv_count,
           bsize,
           is_compound,
+          global,
         );
         col_match |= found_match;
       }
@@ -1288,16 +1441,22 @@ impl ContextWriter<'_> {
 
     // mode_context contains both newmv_context and refmv_context, where newmv_context
     // lies in the REF_MVOFFSET least significant bits
-    let mode_context = match nearest_match {
-      0 => cmp::min(total_match, 1) + (total_match << REFMV_OFFSET),
-      1 => 3 - cmp::min(newmv_count, 1) + ((2 + total_match) << REFMV_OFFSET),
-      _ => 5 - cmp::min(newmv_count, 1) + (5 << REFMV_OFFSET),
-    };
+    let mode_context = global_context
+      | match nearest_match {
+        0 => cmp::min(total_match, 1) + (total_match << REFMV_OFFSET),
+        1 => {
+          3 - cmp::min(newmv_count, 1) + ((2 + total_match) << REFMV_OFFSET)
+        }
+        _ => 5 - cmp::min(newmv_count, 1) + (5 << REFMV_OFFSET),
+      };
 
     /* TODO: Find nearest match and assign nearest and near mvs */
 
     // 7.10.2.11 Sort MV stack according to weight
-    mv_stack.sort_by(|a, b| b.weight.cmp(&a.weight));
+    let boundary = if fi.use_ref_frame_mvs { nearest_count } else { 0 };
+    let (nearest, extra) = mv_stack.split_at_mut(boundary);
+    nearest.sort_by(|a, b| b.weight.cmp(&a.weight));
+    extra.sort_by(|a, b| b.weight.cmp(&a.weight));
 
     if mv_stack.len() < 2 {
       // 7.10.2.12 Extra search process
@@ -1340,7 +1499,8 @@ impl ContextWriter<'_> {
       }
 
       if is_compound {
-        let mut combined_mvs = [[MotionVector::default(); 2]; 2];
+        // libaom: setup_ref_mv_list fills missing entries with gm_mv_candidates
+        let mut combined_mvs = [tgmv; 2];
 
         for list in 0..2 {
           let mut comp_count = 0;
@@ -1392,10 +1552,6 @@ impl ContextWriter<'_> {
 
     /* TODO: Handle single reference frame extension */
 
-    let frame_bo = PlaneBlockOffset(BlockOffset {
-      x: self.bc.blocks.x() + bo.0.x,
-      y: self.bc.blocks.y() + bo.0.y,
-    });
     // clamp mvs
     for mv in mv_stack {
       let blk_w = bsize.width();
@@ -1702,6 +1858,67 @@ impl ContextWriter<'_> {
     symbol_with_update!(self, w, val, &self.fc.compound_mode_cdf[ctx]);
   }
 
+  fn interp_filter_contexts(
+    &self, bo: TileBlockOffset, refs: [RefType; 2],
+  ) -> [usize; 2] {
+    // Only neighbours sharing the current block's first reference contribute.
+    let filters = |block: &Block| {
+      if block.is_inter() && block.ref_frames.contains(&refs[0]) {
+        block.interp_filters.map(|filter| filter as usize)
+      } else {
+        [SWITCHABLE_FILTERS; 2]
+      }
+    };
+    let above = if bo.0.y > 0 {
+      filters(self.bc.blocks.above_of(bo))
+    } else {
+      [SWITCHABLE_FILTERS; 2]
+    };
+    let left = if bo.0.x > 0 {
+      filters(self.bc.blocks.left_of(bo))
+    } else {
+      [SWITCHABLE_FILTERS; 2]
+    };
+    let compound = usize::from(!matches!(refs[1], INTRA_FRAME | NONE_FRAME));
+    std::array::from_fn(|dir| {
+      let context = match (above[dir], left[dir]) {
+        (SWITCHABLE_FILTERS, other) | (other, SWITCHABLE_FILTERS) => other,
+        (a, b) if a == b => a,
+        _ => SWITCHABLE_FILTERS,
+      };
+      (2 * dir + compound) * (SWITCHABLE_FILTERS + 1) + context
+    })
+  }
+
+  pub(crate) fn interp_filter_rate(
+    &self, bo: TileBlockOffset, refs: [RefType; 2], filters: [FilterMode; 2],
+  ) -> u32 {
+    let contexts = self.interp_filter_contexts(bo, refs);
+    // SAH: svt_aom_get_switchable_rate sums the two contextual symbol costs.
+    filters
+      .into_iter()
+      .zip(contexts)
+      .map(|(filter, context)| {
+        crate::ec::symbol_cost_q9(
+          &self.fc.switchable_interp_cdf[context],
+          filter as usize,
+        )
+      })
+      .sum()
+  }
+
+  pub(crate) fn write_interp_filters<W: Writer>(
+    &mut self, w: &mut W, bo: TileBlockOffset, refs: [RefType; 2],
+    filters: [FilterMode; 2],
+  ) {
+    let contexts = self.interp_filter_contexts(bo, refs);
+    for (filter, context) in filters.into_iter().zip(contexts) {
+      let cdf = &self.fc.switchable_interp_cdf[context];
+      symbol_with_update!(self, w, filter as u32, cdf);
+      w.mark_interp_filter(filter as u8);
+    }
+  }
+
   pub fn write_inter_mode<W: Writer>(
     &mut self, w: &mut W, mode: PredictionMode, ctx: usize,
   ) {
@@ -1892,7 +2109,8 @@ impl ContextWriter<'_> {
     plane_type: usize, w: &mut W,
   ) {
     let (eob_pt, eob_extra) = Self::get_eob_pos_token(eob);
-    let eob_multi_size: usize = tx_size.area_log2() - 4;
+    // The 64x16 and 16x64 strip transforms code a 32x16 or 16x32 rectangle.
+    let eob_multi_size = av1_get_coded_tx_size(tx_size).area_log2() - 4;
     let eob_multi_ctx: usize = usize::from(tx_class != TX_CLASS_2D);
 
     match eob_multi_size {
@@ -2042,5 +2260,126 @@ impl ContextWriter<'_> {
     BlockContext::set_dc_sign(&mut new_cul_level, i32::cast_from(coeffs[0]));
 
     new_cul_level
+  }
+}
+
+#[cfg(test)]
+mod interp_tests {
+  use super::*;
+  use std::assert_eq;
+  use FilterMode::{REGULAR, SHARP, SMOOTH};
+
+  #[test]
+  fn interp_filter_global_eligibility() {
+    use crate::partition::{GlobalMVMode, INTER_REFS_PER_FRAME};
+    use GlobalMVMode::{IDENTITY, TRANSLATION};
+    use PredictionMode::{DC_PRED, GLOBALMV, GLOBAL_GLOBALMV, NEARESTMV};
+
+    let single = [LAST_FRAME, NONE_FRAME];
+    let compound = [LAST_FRAME, BWDREF_FRAME];
+    let mut models = [IDENTITY; INTER_REFS_PER_FRAME];
+    for bsize in [BlockSize::BLOCK_4X8, BlockSize::BLOCK_8X4] {
+      assert!(GLOBALMV.needs_interp_filter(bsize, single, &models));
+      assert!(GLOBAL_GLOBALMV.needs_interp_filter(bsize, compound, &models));
+    }
+    let bsize = BlockSize::BLOCK_8X8;
+    assert!(!DC_PRED.needs_interp_filter(
+      bsize,
+      [INTRA_FRAME, NONE_FRAME],
+      &models
+    ));
+    assert!(NEARESTMV.needs_interp_filter(bsize, single, &models));
+    models[GOLDEN_FRAME.to_index()] = TRANSLATION;
+    assert!(!GLOBALMV.needs_interp_filter(bsize, single, &models));
+    assert!(!GLOBAL_GLOBALMV.needs_interp_filter(bsize, compound, &models));
+    models[BWDREF_FRAME.to_index()] = TRANSLATION;
+    assert!(!GLOBALMV.needs_interp_filter(bsize, single, &models));
+    assert!(GLOBAL_GLOBALMV.needs_interp_filter(bsize, compound, &models));
+    models[BWDREF_FRAME.to_index()] = IDENTITY;
+    models[LAST_FRAME.to_index()] = TRANSLATION;
+    assert!(GLOBALMV.needs_interp_filter(bsize, single, &models));
+    assert!(GLOBAL_GLOBALMV.needs_interp_filter(bsize, compound, &models));
+  }
+
+  #[test]
+  fn interp_filter_neighbor_contexts() {
+    let single = [LAST_FRAME, NONE_FRAME];
+    let compound = [LAST_FRAME, BWDREF_FRAME];
+    let inter = Block {
+      mode: PredictionMode::NEARESTMV,
+      ref_frames: single,
+      interp_filters: [SMOOTH, SHARP],
+      ..Block::default()
+    };
+    let bo = TileBlockOffset(BlockOffset { x: 1, y: 1 });
+    let mut frame = FrameBlocks::new(2, 2);
+    let mut blocks = frame.as_tile_blocks_mut();
+    let mut fc = CDFContext::new(100);
+    let cw = ContextWriter::new(&mut fc, BlockContext::new(&mut blocks));
+
+    // Equal filters in both neighbours, then a conflict in only one axis.
+    cw.bc.blocks[0][1] = inter;
+    cw.bc.blocks[1][0] = inter;
+    assert_eq!(cw.interp_filter_contexts(bo, single), [1, 10]);
+    cw.bc.blocks[1][0].interp_filters = [REGULAR, SHARP];
+    assert_eq!(cw.interp_filter_contexts(bo, single), [3, 10]);
+    assert_eq!(cw.interp_filter_contexts(bo, compound), [7, 14]);
+
+    // A compound neighbour's second reference can match. An unrelated
+    // reference or an intra block contributes the unavailable sentinel.
+    cw.bc.blocks[0][1].ref_frames = [GOLDEN_FRAME, LAST_FRAME];
+    cw.bc.blocks[1][0].ref_frames = [GOLDEN_FRAME, BWDREF_FRAME];
+    assert_eq!(cw.interp_filter_contexts(bo, compound), [5, 14]);
+    cw.bc.blocks[1][0] = Block::default();
+    assert_eq!(cw.interp_filter_contexts(bo, single), [1, 10]);
+
+    // At the first row only the left neighbour is available.
+    let top = TileBlockOffset(BlockOffset { x: 1, y: 0 });
+    cw.bc.blocks[0][0] = inter;
+    assert_eq!(cw.interp_filter_contexts(top, single), [1, 10]);
+    let origin = TileBlockOffset(BlockOffset { x: 0, y: 0 });
+    assert_eq!(cw.interp_filter_contexts(origin, single), [3, 11]);
+  }
+
+  #[test]
+  fn interp_filter_rate_and_adaptation() {
+    let bo = TileBlockOffset(BlockOffset { x: 0, y: 0 });
+    let refs = [LAST_FRAME, NONE_FRAME];
+    let mut frame = FrameBlocks::new(1, 1);
+    let mut blocks = frame.as_tile_blocks_mut();
+    let mut fc = CDFContext::new(100);
+    let mut cw = ContextWriter::new(&mut fc, BlockContext::new(&mut blocks));
+    let checkpoint = cw.checkpoint(&bo, ChromaSampling::Cs420);
+    let initial = cw.fc.switchable_interp_cdf;
+    for vertical in [REGULAR, SMOOTH, SHARP] {
+      for horizontal in [REGULAR, SMOOTH, SHARP] {
+        let pair = [vertical, horizontal];
+        let costs = cw.interp_filter_rate(bo, refs, pair);
+        let mut writer = WriterCounter::new();
+        let start = writer.tell_frac();
+        cw.write_interp_filters(&mut writer, bo, refs, pair);
+        assert!(writer.tell_frac() > start);
+        assert_eq!(
+          costs,
+          [109, 1491, 3931][vertical as usize]
+            + [132, 1353, 4073][horizontal as usize]
+        );
+        assert_eq!(cw.fc.switchable_interp_cdf[3][2], 1);
+        assert_eq!(cw.fc.switchable_interp_cdf[11][2], 1);
+        cw.rollback(&checkpoint);
+        assert_eq!(cw.fc.switchable_interp_cdf, initial);
+      }
+    }
+    assert!(
+      cw.interp_filter_rate(bo, refs, [REGULAR; 2])
+        < cw.interp_filter_rate(bo, refs, [SHARP; 2])
+    );
+    cw.write_interp_filters(&mut WriterCounter::new(), bo, refs, [SHARP; 2]);
+    let adapted = cw.fc.switchable_interp_cdf;
+    cw.fc.reset_counts();
+    for (before, after) in adapted.iter().zip(&cw.fc.switchable_interp_cdf) {
+      assert_eq!(after[2], 0);
+      assert_eq!(before[..2], after[..2]);
+    }
   }
 }

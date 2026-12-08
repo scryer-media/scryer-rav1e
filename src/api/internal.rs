@@ -307,6 +307,8 @@ pub(crate) struct ContextInner<T: Pixel> {
   pub(super) deep: Option<DeepState>,
   /// Reconstruction-based temporal dependency model state
   tpl: TplState<T>,
+  /// Statistics of coded frames that prune the search of later ones.
+  motion_stats: crate::motion_stats::MotionStats,
 }
 
 impl<T: Pixel> ContextInner<T> {
@@ -388,6 +390,7 @@ impl<T: Pixel> ContextInner<T> {
         DeepState::new(dg, enc.width, enc.height)
       }),
       tpl: TplState::default(),
+      motion_stats: Default::default(),
     }
   }
 
@@ -972,9 +975,14 @@ impl<T: Pixel> ContextInner<T> {
         input_hres: fs.input_hres.clone(),
         input_qres: fs.input_qres.clone(),
         cdfs: fs.cdfs,
+        saved_field: Default::default(),
+        #[cfg(test)]
+        temporal_counts: [0; 3],
         frame_me_stats: fs.frame_me_stats.clone(),
         output_frameno,
         segmentation: fs.segmentation,
+        global_motion: Default::default(),
+        pyramid_level: fi.pyramid_level,
       });
       for i in 0..REF_FRAMES {
         if (fi.refresh_frame_flags & (1 << i)) != 0 {
@@ -1054,9 +1062,14 @@ impl<T: Pixel> ContextInner<T> {
       input_hres: fs.input_hres.clone(),
       input_qres: fs.input_qres.clone(),
       cdfs: fs.cdfs,
+      saved_field: Default::default(),
+      #[cfg(test)]
+      temporal_counts: [0; 3],
       frame_me_stats: fs.frame_me_stats.clone(),
       output_frameno,
       segmentation: fs.segmentation,
+      global_motion: Default::default(),
+      pyramid_level: fi.pyramid_level,
     });
     for i in 0..REF_FRAMES {
       if (fi.refresh_frame_flags & (1 << i)) != 0 {
@@ -2026,6 +2039,8 @@ impl<T: Pixel> ContextInner<T> {
       );
     }
 
+    frame_data.fi.prepare_temporal_prediction();
+    frame_data.fi.motion_stats = self.motion_stats.frame(&frame_data.fi);
     if self.rc_state.needs_trial_encode(fti) {
       let mut trial_fs = frame_data.fs.clone();
       let data =
@@ -2071,6 +2086,7 @@ impl<T: Pixel> ContextInner<T> {
         },
       );
     }
+    self.motion_stats.update(&frame_data.fi, &frame_data.fs.obmc_used);
     #[cfg(feature = "dump_lookahead_data")]
     {
       let input_frameno = frame_data.fi.input_frameno;

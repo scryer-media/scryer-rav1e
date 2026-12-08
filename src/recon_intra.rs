@@ -152,29 +152,10 @@ static has_tr_vert_tables: &[&[u8]] = &[
   has_tr_128x128,    // 128x128
 ];
 
-// TODO: Enable the case for PARTITION_VERT_A/B once they can be encoded by rav1e.
-pub fn get_has_tr_table(
-  /*partition: PartitionType, */ bsize: BlockSize,
-) -> &'static [u8] {
-  let ret: &[u8];
-  // If this is a mixed vertical partition, look up bsize in orders_vert.
-  /*if partition == PartitionType::PARTITION_VERT_A || partition == PartitionType::PARTITION_VERT_B {
-    debug_assert!(bsize < BlockSize::BLOCK_SIZES);
-    ret = has_tr_vert_tables[bsize as usize];
-  } else */
-  {
-    ret = has_tr_tables[bsize as usize];
-  }
-
-  //debug_assert!(ret != ptr::has_null());
-
-  ret
-}
-
 pub fn has_top_right(
-  bsize: BlockSize, partition_bo: TileBlockOffset, top_available: bool,
-  right_available: bool, tx_size: TxSize, row_off: usize, col_off: usize,
-  ss_x: usize, _ss_y: usize,
+  vertical_partition_order: bool, bsize: BlockSize,
+  partition_bo: TileBlockOffset, top_available: bool, right_available: bool,
+  tx_size: TxSize, row_off: usize, col_off: usize, ss_x: usize, _ss_y: usize,
 ) -> bool {
   if !top_available || !right_available {
     return false;
@@ -234,7 +215,11 @@ pub fn has_top_right(
       (blk_row_in_sb << (MAX_MIB_SIZE_LOG2 - bw_in_mi_log2)) + blk_col_in_sb;
     let idx1 = this_blk_index / 8;
     let idx2 = this_blk_index % 8;
-    let has_tr_table: &[u8] = get_has_tr_table(/*partition,*/ bsize);
+    let has_tr_table: &[u8] = if vertical_partition_order {
+      has_tr_vert_tables[bsize as usize]
+    } else {
+      has_tr_tables[bsize as usize]
+    };
 
     ((has_tr_table[idx1] >> idx2) & 1) != 0
   }
@@ -355,26 +340,10 @@ static has_bl_vert_tables: &[&[u8]] = &[
   has_bl_128x128,    // 128x128
 ];
 
-pub fn get_has_bl_table(
-  /*partition: PartitionType, */ bsize: BlockSize,
-) -> &'static [u8] {
-  let ret: &[u8];
-  // If this is a mixed vertical partition, look up bsize in orders_vert.
-  /*if (partition == PARTITION_VERT_A || partition == PARTITION_VERT_B) {
-    //assert(bsize < BLOCK_SIZES);
-    ret = has_bl_vert_tables[bsize as usize];
-  } else*/
-  {
-    ret = has_bl_tables[bsize as usize];
-  }
-  //debug_assert!(ret != ptr::has_null());
-  ret
-}
-
 pub fn has_bottom_left(
-  bsize: BlockSize, partition_bo: TileBlockOffset, bottom_available: bool,
-  left_available: bool, tx_size: TxSize, row_off: usize, col_off: usize,
-  _ss_x: usize, ss_y: usize,
+  vertical_partition_order: bool, bsize: BlockSize,
+  partition_bo: TileBlockOffset, bottom_available: bool, left_available: bool,
+  tx_size: TxSize, row_off: usize, col_off: usize, _ss_x: usize, ss_y: usize,
 ) -> bool {
   if !bottom_available || !left_available {
     return false;
@@ -443,7 +412,11 @@ pub fn has_bottom_left(
       (blk_row_in_sb << (MAX_MIB_SIZE_LOG2 - bw_in_mi_log2)) + blk_col_in_sb;
     let idx1 = this_blk_index / 8;
     let idx2 = this_blk_index % 8;
-    let has_bl_table: &[u8] = get_has_bl_table(/*partition,*/ bsize);
+    let has_bl_table: &[u8] = if vertical_partition_order {
+      has_bl_vert_tables[bsize as usize]
+    } else {
+      has_bl_tables[bsize as usize]
+    };
 
     ((has_bl_table[idx1] >> idx2) & 1) != 0
   }

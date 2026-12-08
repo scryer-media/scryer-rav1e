@@ -149,7 +149,7 @@ pub trait UncompressedHeader {
   ) -> io::Result<()>;
   fn write_frame_header_obu<T: Pixel>(
     &mut self, fi: &FrameInvariants<T>, fs: &FrameState<T>,
-    inter_cfg: &InterConfig,
+    inter_cfg: &InterConfig, fixed_filter: Option<crate::mc::FilterMode>,
   ) -> io::Result<()>;
   fn write_sequence_header<T: Pixel>(
     &mut self, fi: &FrameInvariants<T>,
@@ -355,7 +355,6 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
       assert!(!seq.enable_interintra_compound);
       assert!(!seq.enable_masked_compound);
       assert!(!seq.enable_warped_motion);
-      assert!(!seq.enable_dual_filter);
       assert!(!seq.enable_order_hint);
       assert!(!seq.enable_jnt_comp);
       assert!(!seq.enable_ref_frame_mvs);
@@ -461,7 +460,7 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
   #[allow(unused)]
   fn write_frame_header_obu<T: Pixel>(
     &mut self, fi: &FrameInvariants<T>, fs: &FrameState<T>,
-    inter_cfg: &InterConfig,
+    inter_cfg: &InterConfig, fixed_filter: Option<crate::mc::FilterMode>,
   ) -> io::Result<()> {
     if fi.sequence.reduced_still_picture_hdr {
       assert!(!fi.is_show_existing_frame());
@@ -642,9 +641,9 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
         self.write_bit(fi.allow_high_precision_mv);
       }
 
-      self.write_bit(fi.is_filter_switchable)?;
-      if !fi.is_filter_switchable {
-        self.write::<2, u8>(fi.default_filter as u8)?;
+      self.write_bit(fixed_filter.is_none())?;
+      if let Some(filter) = fixed_filter {
+        self.write::<2, u8>(filter as u8)?;
       }
       self.write_bit(fi.is_motion_mode_switchable)?;
 
@@ -781,16 +780,21 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
 
     self.write_bit(fi.tx_mode_select)?; // tx mode
 
-    let mut reference_select = false;
     if !fi.intra_only {
-      reference_select = fi.reference_mode != ReferenceMode::SINGLE;
-      self.write_bit(reference_select)?;
+      self.write_bit(fi.reference_mode != ReferenceMode::SINGLE)?;
     }
 
-    let skip_mode_allowed =
-      fi.sequence.get_skip_mode_allowed(fi, inter_cfg, reference_select);
+    let skip_mode_allowed = if fi.sequence.enable_ref_frame_mvs {
+      fi.skip_mode_refs.is_some()
+    } else {
+      crate::temporal_mv::skip_refs_for_frame(
+        fi,
+        inter_cfg.allowed_ref_frames(),
+      )
+      .is_some()
+    };
     if skip_mode_allowed {
-      self.write_bit(false)?; // skip_mode_present
+      self.write_bit(fi.skip_mode_refs.is_some())?;
     }
 
     if fi.intra_only || fi.error_resilient || !fi.sequence.enable_warped_motion
@@ -802,9 +806,13 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
     self.write_bit(fi.use_reduced_tx_set)?; // reduced tx
 
     // global motion
+    // libaom: write_global_motion, write_global_motion_params
     if !fi.intra_only {
+      let prev = crate::global_motion::prev_params(fi);
       for i in 0..7 {
-        let mode = fi.globalmv_transformation_type[i];
+        let gm = &fi.global_motion[i];
+        let mode = gm.wmtype;
+        debug_assert_eq!(mode, fi.globalmv_transformation_type[i]);
         self.write_bit(mode != GlobalMVMode::IDENTITY)?;
         if mode != GlobalMVMode::IDENTITY {
           self.write_bit(mode == GlobalMVMode::ROTZOOM)?;
@@ -812,33 +820,13 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
             self.write_bit(mode == GlobalMVMode::TRANSLATION)?;
           }
         }
-        match mode {
-          GlobalMVMode::IDENTITY => { /* Nothing to do */ }
-          GlobalMVMode::TRANSLATION => {
-            let mv_x = 0;
-            let mv_x_ref = 0;
-            let mv_y = 0;
-            let mv_y_ref = 0;
-            let bits = 12 - 6 + 3 - !fi.allow_high_precision_mv as u8;
-            let bits_diff = 12 - 3 + fi.allow_high_precision_mv as u8;
-            BCodeWriter::write_s_refsubexpfin(
-              self,
-              (1 << bits) + 1,
-              3,
-              mv_x_ref >> bits_diff,
-              mv_x >> bits_diff,
-            )?;
-            BCodeWriter::write_s_refsubexpfin(
-              self,
-              (1 << bits) + 1,
-              3,
-              mv_y_ref >> bits_diff,
-              mv_y >> bits_diff,
-            )?;
-          }
-          GlobalMVMode::ROTZOOM => unimplemented!(),
-          GlobalMVMode::AFFINE => unimplemented!(),
-        };
+        for (n, r, v) in crate::global_motion::coded_params(
+          gm,
+          &prev[i],
+          fi.allow_high_precision_mv,
+        ) {
+          BCodeWriter::write_s_refsubexpfin(self, n, 3, r, v)?;
+        }
       }
     }
 

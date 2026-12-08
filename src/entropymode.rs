@@ -513,11 +513,10 @@ pub static default_cfl_alpha_cdf: [[u16; CFL_ALPHABET_SIZE];
   ],
 ]);
 
-// This does not appear to be used in the rust project currently
-const SWITCHABLE_FILTERS: usize = 3;
-const SWITCHABLE_FILTER_CONTEXTS: usize = (SWITCHABLE_FILTERS + 1) * 4;
+pub(crate) const SWITCHABLE_FILTERS: usize = 3;
+pub(crate) const SWITCHABLE_FILTER_CONTEXTS: usize =
+  (SWITCHABLE_FILTERS + 1) * 4;
 
-#[allow(unused)]
 pub static default_switchable_interp_cdf: [[u16; SWITCHABLE_FILTERS];
   SWITCHABLE_FILTER_CONTEXTS] = cdf_2d([
   [31935, 32720],
@@ -731,7 +730,6 @@ pub static default_wedge_idx_cdf: [[u16; 16]; BlockSize::BLOCK_SIZES_ALL] =
     ],
   ]);
 
-#[allow(unused)]
 pub static default_motion_mode_cdf: [[u16;
   MotionMode::MOTION_MODES as usize];
   BlockSize::BLOCK_SIZES_ALL] = cdf_2d([
@@ -759,7 +757,6 @@ pub static default_motion_mode_cdf: [[u16;
   [29742, 31203],
 ]);
 
-#[allow(unused)]
 pub static default_obmc_cdf: [[u16; 2]; BlockSize::BLOCK_SIZES_ALL] =
   cdf_2d([
     [16384],

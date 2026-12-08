@@ -118,6 +118,8 @@ pub struct PlaneRegion<'a, T: Pixel> {
   pub plane_cfg: &'a PlaneConfig,
   // private to guarantee borrowing rules
   rect: Rect,
+  /// Mixed vertical partitions reconstruct the lower-left square before the upper-right.
+  pub(crate) vertical_partition_order: bool,
   phantom: PhantomData<&'a T>,
 }
 
@@ -130,6 +132,8 @@ pub struct PlaneRegionMut<'a, T: Pixel> {
   data: *mut T, // points to (plane_cfg.x, plane_cfg.y)
   pub plane_cfg: &'a PlaneConfig,
   rect: Rect,
+  /// Mixed vertical partitions reconstruct the lower-left square before the upper-right.
+  pub(crate) vertical_partition_order: bool,
   phantom: PhantomData<&'a mut T>,
 }
 
@@ -154,6 +158,7 @@ macro_rules! plane_region_common {
           data: unsafe { std::ptr::null_mut::<T>() },
           plane_cfg,
           rect: Rect::default(),
+          vertical_partition_order: false,
           phantom: PhantomData,
         }
       }
@@ -187,6 +192,7 @@ macro_rules! plane_region_common {
           data: data.$as_ptr().offset(origin),
           plane_cfg: cfg,
           rect,
+          vertical_partition_order: false,
           phantom: PhantomData,
         }
       }
@@ -314,6 +320,7 @@ macro_rules! plane_region_common {
           data,
           plane_cfg: &self.plane_cfg,
           rect: absolute_rect,
+          vertical_partition_order: self.vertical_partition_order,
           phantom: PhantomData,
         }
       }
@@ -334,6 +341,7 @@ macro_rules! plane_region_common {
           data: self.data,
           plane_cfg: &self.plane_cfg,
           rect: home_rect,
+          vertical_partition_order: self.vertical_partition_order,
           phantom: PhantomData,
         }
       }
@@ -493,6 +501,7 @@ impl<T: Pixel> PlaneRegionMut<'_, T> {
       data,
       plane_cfg: self.plane_cfg,
       rect: absolute_rect,
+      vertical_partition_order: self.vertical_partition_order,
       phantom: PhantomData,
     }
   }
@@ -503,6 +512,7 @@ impl<T: Pixel> PlaneRegionMut<'_, T> {
       data: self.data,
       plane_cfg: self.plane_cfg,
       rect: self.rect,
+      vertical_partition_order: self.vertical_partition_order,
       phantom: PhantomData,
     }
   }
@@ -632,6 +642,7 @@ impl<'a, T: Pixel> Iterator for VertWindows<'a, T> {
         data: self.data,
         plane_cfg: self.plane_cfg,
         rect: self.output_rect,
+        vertical_partition_order: false,
         phantom: PhantomData,
       };
       // SAFETY: We verified that we have enough data left to not go OOB.
@@ -668,6 +679,7 @@ impl<'a, T: Pixel> Iterator for HorzWindows<'a, T> {
         data: self.data,
         plane_cfg: self.plane_cfg,
         rect: self.output_rect,
+        vertical_partition_order: false,
         phantom: PhantomData,
       };
       // SAFETY: We verified that we have enough data left to not go OOB.

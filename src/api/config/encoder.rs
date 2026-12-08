@@ -91,6 +91,16 @@ pub struct EncoderConfig {
   /// [`low_latency`]: #structfield.low_latency
   #[cfg_attr(feature = "serialize", serde(default))]
   pub deep_pyramids: bool,
+  /// Enable temporal motion-vector projection and block skip mode.
+  #[serde(default)]
+  pub temporal_mv: bool,
+  /// Search extended AV1 partition shapes.
+  #[cfg_attr(feature = "serialize", serde(default))]
+  pub ext_partitions: bool,
+  #[cfg(test)]
+  #[cfg_attr(feature = "serialize", serde(skip))]
+  pub(crate) forced_partition:
+    Option<(crate::partition::BlockSize, crate::partition::PartitionType)>,
   /// The base quantizer to use.
   pub quantizer: usize,
   /// Search frame-level CDEF strengths and damping on the deblocked picture.
@@ -111,6 +121,12 @@ pub struct EncoderConfig {
   /// texture and grain are kept instead of smoothed.
   #[cfg_attr(feature = "serialize", serde(default))]
   pub psy_rd: bool,
+  /// Search and signal separate vertical and horizontal interpolation filters.
+  #[cfg_attr(feature = "serialize", serde(default))]
+  pub switchable_filters: bool,
+  /// Search overlapped block and local warped motion modes.
+  #[cfg_attr(feature = "serialize", serde(default))]
+  pub motion_modes: bool,
   /// The minimum allowed base quantizer to use in bitrate mode.
   pub min_quantizer: u8,
   /// The target bitrate for the bitrate mode.
@@ -198,6 +214,12 @@ impl EncoderConfig {
       tpl_recon: false,
       variance_boost: false,
       psy_rd: false,
+      temporal_mv: false,
+      ext_partitions: false,
+      #[cfg(test)]
+      forced_partition: None,
+      switchable_filters: false,
+      motion_modes: false,
       bitrate: 0,
       tune: Tune::default(),
       film_grain_params: None,
@@ -303,6 +325,7 @@ impl fmt::Display for EncoderConfig {
       ("min_quantizer", self.min_quantizer.to_string()),
       ("low_latency", self.low_latency.to_string()),
       ("deep_pyramids", self.deep_pyramids.to_string()),
+      ("ext_partitions", self.ext_partitions.to_string()),
       ("tune", self.tune.to_string()),
       (
         "rdo_lookahead_frames",

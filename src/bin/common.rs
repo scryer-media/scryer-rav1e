@@ -129,6 +129,12 @@ pub struct CliOptions {
   /// Preserve texture and grain in rate-distortion decisions
   #[clap(long, help_heading = "ENCODE SETTINGS")]
   pub psy_rd: bool,
+  /// Search vertical and horizontal interpolation filters per inter block
+  #[clap(long, help_heading = "ENCODE SETTINGS")]
+  pub switchable_filters: bool,
+  /// Search overlapped block and local warped motion modes
+  #[clap(long, help_heading = "ENCODE SETTINGS")]
+  pub motion_modes: bool,
   /// Minimum quantizer (0-255) to use in bitrate mode [default: 0]
   #[clap(long, value_parser, help_heading = "ENCODE SETTINGS")]
   pub min_quantizer: Option<u8>,
@@ -184,6 +190,12 @@ pub struct CliOptions {
   /// Ignored with --low-latency
   #[clap(long, help_heading = "ENCODE SETTINGS")]
   pub deep_pyramids: bool,
+  /// Enable temporal motion-vector projection and block skip mode.
+  #[clap(long, help_heading = "ENCODE SETTINGS")]
+  pub temporal_mv: bool,
+  /// Search extended AV1 partition shapes.
+  #[clap(long, help_heading = "ENCODE SETTINGS")]
+  pub ext_partitions: bool,
   /// Disables scene detection entirely.
   /// Has a significant speed-to-quality trade-off in full encodes.
   /// Useful for chunked encoding.
@@ -491,6 +503,9 @@ pub fn parse_cli() -> Result<ParsedCliOptions, CliError> {
   enc.tpl_recon |= matches.tpl_recon;
   enc.variance_boost |= matches.variance_boost;
   enc.psy_rd |= matches.psy_rd;
+  enc.switchable_filters |= matches.switchable_filters;
+  enc.motion_modes |= matches.motion_modes;
+  enc.ext_partitions |= matches.ext_partitions;
 
   let verbose = if matches.quiet {
     Verboseness::Quiet
@@ -739,6 +754,7 @@ fn parse_config(matches: &CliOptions) -> Result<EncoderConfig, CliError> {
 
   cfg.low_latency = matches.low_latency;
   cfg.deep_pyramids = matches.deep_pyramids;
+  cfg.temporal_mv = matches.temporal_mv;
   // Disables scene_detection
   if matches.no_scene_detection {
     cfg.speed_settings.scene_detection_mode = SceneDetectionSpeed::None;

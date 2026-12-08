@@ -33,7 +33,9 @@ impl<T: Pixel> TestDecoder<T> for Dav1dDecoder<T> {
       dav1d_default_settings(settings.as_mut_ptr());
 
       // Was initialized by dav1d_default_settings().
-      let settings = settings.assume_init();
+      let mut settings = settings.assume_init();
+      settings.n_threads = 1;
+      settings.max_frame_delay = 1;
 
       let mut dec: Dav1dDecoder<T> =
         Dav1dDecoder { dec: ptr::null_mut(), pixel: PhantomData };
@@ -47,9 +49,10 @@ impl<T: Pixel> TestDecoder<T> for Dav1dDecoder<T> {
     }
   }
 
-  fn decode_packet(
+  fn decode_with_score(
     &mut self, packet: &[u8], rec_fifo: &mut VecDeque<Frame<T>>, w: usize,
     h: usize, chroma_sampling: ChromaSampling, bit_depth: usize, verify: bool,
+    mut score: Option<&mut LumaScore<T>>,
   ) -> DecodeResult {
     let mut corrupted_count = 0;
     let ret = if packet.is_empty() {
@@ -77,7 +80,15 @@ impl<T: Pixel> TestDecoder<T> for Dav1dDecoder<T> {
 
         if verify {
           let rec = rec_fifo.pop_front().unwrap();
-          compare_pic(&pic.0, &rec, bit_depth, w, h, chroma_sampling);
+          compare_pic(
+            &pic.0,
+            &rec,
+            bit_depth,
+            w,
+            h,
+            chroma_sampling,
+            score.as_deref_mut(),
+          );
         }
       }
     }
@@ -141,12 +152,13 @@ impl Drop for SafeDav1dPicture {
 fn compare_pic<T: Pixel>(
   pic: &Dav1dPicture, frame: &Frame<T>, bit_depth: usize, width: usize,
   height: usize, chroma_sampling: ChromaSampling,
+  mut score: Option<&mut LumaScore<T>>,
 ) {
   use crate::frame::Plane;
 
-  let cmp_plane = |data, stride, frame_plane: &Plane<T>, pli| {
-    let w = width >> frame_plane.cfg.xdec;
-    let h = height >> frame_plane.cfg.ydec;
+  let mut cmp_plane = |data, stride, frame_plane: &Plane<T>, pli| {
+    let w = width.div_ceil(1 << frame_plane.cfg.xdec);
+    let h = height.div_ceil(1 << frame_plane.cfg.ydec);
     let rec_stride = frame_plane.cfg.stride;
 
     if bit_depth > 8 {
@@ -162,6 +174,11 @@ fn compare_pic<T: Pixel>(
         frame_plane.data_origin().iter().map(|&v| u16::cast_from(v)).collect();
 
       compare_plane::<u16>(&rec[..], rec_stride, dec, stride, w, h, pli);
+      if pli == 0 {
+        if let Some(score) = &mut score {
+          score.add(dec, stride, w, h);
+        }
+      }
     } else {
       let dec = unsafe {
         let data = data as *const u8;
@@ -174,6 +191,11 @@ fn compare_pic<T: Pixel>(
         frame_plane.data_origin().iter().map(|&v| u8::cast_from(v)).collect();
 
       compare_plane::<u8>(&rec[..], rec_stride, dec, stride, w, h, pli);
+      if pli == 0 {
+        if let Some(score) = &mut score {
+          score.add(dec, stride, w, h);
+        }
+      }
     }
   };
 

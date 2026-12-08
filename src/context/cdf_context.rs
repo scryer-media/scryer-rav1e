@@ -34,11 +34,13 @@ pub struct CDFContext {
   pub lrf_sgrproj_cdf: [u16; 2],
   pub lrf_wiener_cdf: [u16; 2],
   pub newmv_cdf: [[u16; 2]; NEWMV_MODE_CONTEXTS],
+  pub obmc_cdf: [[u16; 2]; BlockSize::BLOCK_SIZES_ALL],
   pub palette_uv_mode_cdfs: [[u16; 2]; PALETTE_UV_MODE_CONTEXTS],
   pub palette_y_mode_cdfs:
     [[[u16; 2]; PALETTE_Y_MODE_CONTEXTS]; PALETTE_BSIZE_CTXS],
   pub refmv_cdf: [[u16; 2]; REFMV_MODE_CONTEXTS],
   pub single_ref_cdfs: [[[u16; 2]; SINGLE_REFS - 1]; REF_CONTEXTS],
+  pub skip_mode_cdfs: [[u16; 2]; SKIP_MODE_CONTEXTS],
   pub skip_cdfs: [[u16; 2]; SKIP_CONTEXTS],
   pub txb_skip_cdf: [[[u16; 2]; TXB_SKIP_CONTEXTS]; TxSize::TX_SIZES],
   pub txfm_partition_cdf: [[u16; 2]; TXFM_PARTITION_CONTEXTS],
@@ -49,6 +51,9 @@ pub struct CDFContext {
   pub coeff_base_eob_cdf:
     [[[[u16; 3]; SIG_COEF_CONTEXTS_EOB]; PLANE_TYPES]; TxSize::TX_SIZES],
   pub lrf_switchable_cdf: [u16; 3],
+  pub motion_mode_cdf: [[u16; 3]; BlockSize::BLOCK_SIZES_ALL],
+  pub switchable_interp_cdf:
+    [[u16; SWITCHABLE_FILTERS]; SWITCHABLE_FILTER_CONTEXTS],
   pub tx_size_cdf: [[[u16; MAX_TX_DEPTH + 1]; TX_SIZE_CONTEXTS]; BIG_TX_CATS],
 
   pub coeff_base_cdf:
@@ -122,6 +127,8 @@ impl CDFContext {
       cfl_sign_cdf: default_cfl_sign_cdf,
       cfl_alpha_cdf: default_cfl_alpha_cdf,
       newmv_cdf: default_newmv_cdf,
+      obmc_cdf: default_obmc_cdf,
+      motion_mode_cdf: default_motion_mode_cdf,
       zeromv_cdf: default_zeromv_cdf,
       refmv_cdf: default_refmv_cdf,
       intra_tx_2_cdf: default_intra_tx_2_cdf,
@@ -132,6 +139,7 @@ impl CDFContext {
       tx_size_8x8_cdf: default_tx_size_8x8_cdf,
       tx_size_cdf: default_tx_size_cdf,
       txfm_partition_cdf: default_txfm_partition_cdf,
+      skip_mode_cdfs: default_skip_mode_cdfs,
       skip_cdfs: default_skip_cdfs,
       intra_inter_cdfs: default_intra_inter_cdf,
       angle_delta_cdf: default_angle_delta_cdf,
@@ -144,6 +152,7 @@ impl CDFContext {
       comp_bwd_ref_cdf: default_comp_bwdref_cdf,
       single_ref_cdfs: default_single_ref_cdf,
       drl_cdfs: default_drl_cdf,
+      switchable_interp_cdf: default_switchable_interp_cdf,
       compound_mode_cdf: default_compound_mode_cdf,
       nmv_context: default_nmv_context,
       deblock_delta_multi_cdf: default_delta_lf_multi_cdf,
@@ -214,6 +223,8 @@ impl CDFContext {
     reset_1d!(self.cfl_sign_cdf);
     reset_2d!(self.cfl_alpha_cdf);
     reset_2d!(self.newmv_cdf);
+    reset_2d!(self.obmc_cdf);
+    reset_2d!(self.motion_mode_cdf);
     reset_2d!(self.zeromv_cdf);
     reset_2d!(self.refmv_cdf);
 
@@ -229,6 +240,7 @@ impl CDFContext {
 
     reset_2d!(self.txfm_partition_cdf);
 
+    reset_2d!(self.skip_mode_cdfs);
     reset_2d!(self.skip_cdfs);
     reset_2d!(self.intra_inter_cdfs);
     reset_2d!(self.angle_delta_cdf);
@@ -241,6 +253,7 @@ impl CDFContext {
     reset_3d!(self.comp_bwd_ref_cdf);
     reset_3d!(self.single_ref_cdfs);
     reset_2d!(self.drl_cdfs);
+    reset_2d!(self.switchable_interp_cdf);
     reset_2d!(self.compound_mode_cdf);
     reset_2d!(self.deblock_delta_multi_cdf);
     reset_1d!(self.deblock_delta_cdf);
@@ -398,6 +411,13 @@ impl CDFContext {
       single_ref_cdfs_start + size_of_val(&self.single_ref_cdfs);
     let drl_cdfs_start = self.drl_cdfs.first().unwrap().as_ptr() as usize;
     let drl_cdfs_end = drl_cdfs_start + size_of_val(&self.drl_cdfs);
+    let obmc_start = self.obmc_cdf.as_ptr() as usize;
+    let obmc_end = obmc_start + size_of_val(&self.obmc_cdf);
+    let motion_mode_start = self.motion_mode_cdf.as_ptr() as usize;
+    let motion_mode_end =
+      motion_mode_start + size_of_val(&self.motion_mode_cdf);
+    let interp_start = self.switchable_interp_cdf.as_ptr() as usize;
+    let interp_end = interp_start + size_of_val(&self.switchable_interp_cdf);
     let compound_mode_cdf_start =
       self.compound_mode_cdf.first().unwrap().as_ptr() as usize;
     let compound_mode_cdf_end =
@@ -520,6 +540,9 @@ impl CDFContext {
       ("comp_bwd_ref_cdf", comp_bwd_ref_cdf_start, comp_bwd_ref_cdf_end),
       ("single_ref_cdfs", single_ref_cdfs_start, single_ref_cdfs_end),
       ("drl_cdfs", drl_cdfs_start, drl_cdfs_end),
+      ("switchable_interp_cdf", interp_start, interp_end),
+      ("obmc_cdf", obmc_start, obmc_end),
+      ("motion_mode_cdf", motion_mode_start, motion_mode_end),
       ("compound_mode_cdf", compound_mode_cdf_start, compound_mode_cdf_end),
       ("nmv_context", nmv_context_start, nmv_context_end),
       (

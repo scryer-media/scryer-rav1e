@@ -154,6 +154,27 @@ impl PredictionMode {
   pub fn is_compound(self) -> bool {
     self >= PredictionMode::NEAREST_NEARESTMV
   }
+
+  /// AV1 needs_interp_filter() for the encoder's simple, non-skip-mode inter
+  /// prediction. An identity global model is distinct from TRANSLATION.
+  pub(crate) fn needs_interp_filter(
+    self, bsize: BlockSize, refs: [RefType; 2],
+    global_motion: &[GlobalMVMode; INTER_REFS_PER_FRAME],
+  ) -> bool {
+    if self.is_intra() {
+      return false;
+    }
+    if !matches!(self, Self::GLOBALMV | Self::GLOBAL_GLOBALMV)
+      || bsize.width().min(bsize.height()) < 8
+    {
+      return true;
+    }
+    let count = if self.is_compound() { 2 } else { 1 };
+    refs[..count]
+      .iter()
+      .any(|r| global_motion[r.to_index()] == GlobalMVMode::TRANSLATION)
+  }
+
   #[inline]
   pub fn has_nearmv(self) -> bool {
     self == PredictionMode::NEAR0MV
@@ -305,11 +326,12 @@ impl PredictionMode {
     self, fi: &FrameInvariants<T>, tile_rect: TileRect, p: usize,
     po: PlaneOffset, dst: &mut PlaneRegionMut<'_, T>, width: usize,
     height: usize, ref_frame: RefType, mv: MotionVector,
+    filters: [FilterMode; 2],
   ) {
     assert!(!self.is_intra());
     let frame_po = tile_rect.to_frame_plane_offset(po);
 
-    let mode = fi.default_filter;
+    let [vertical, horizontal] = filters;
 
     if let Some(ref rec) =
       fi.rec_buffer.frames[fi.ref_frames[ref_frame.to_index()] as usize]
@@ -323,8 +345,8 @@ impl PredictionMode {
         height,
         col_frac,
         row_frac,
-        mode,
-        mode,
+        horizontal,
+        vertical,
         fi.sequence.bit_depth,
         fi.cpu_feature_level,
       );
@@ -340,12 +362,12 @@ impl PredictionMode {
     self, fi: &FrameInvariants<T>, tile_rect: TileRect, p: usize,
     po: PlaneOffset, dst: &mut PlaneRegionMut<'_, T>, width: usize,
     height: usize, ref_frames: [RefType; 2], mvs: [MotionVector; 2],
-    buffer: &mut InterCompoundBuffers,
+    filters: [FilterMode; 2], buffer: &mut InterCompoundBuffers,
   ) {
     assert!(!self.is_intra());
     let frame_po = tile_rect.to_frame_plane_offset(po);
 
-    let mode = fi.default_filter;
+    let [vertical, horizontal] = filters;
 
     for i in 0..2 {
       if let Some(ref rec) =
@@ -363,8 +385,8 @@ impl PredictionMode {
           height,
           col_frac,
           row_frac,
-          mode,
-          mode,
+          horizontal,
+          vertical,
           fi.sequence.bit_depth,
           fi.cpu_feature_level,
         );
@@ -387,7 +409,7 @@ impl PredictionMode {
     self, fi: &FrameInvariants<T>, tile_rect: TileRect, p: usize,
     po: PlaneOffset, dst: &mut PlaneRegionMut<'_, T>, width: usize,
     height: usize, ref_frames: [RefType; 2], mvs: [MotionVector; 2],
-    compound_buffer: &mut InterCompoundBuffers,
+    filters: [FilterMode; 2], compound_buffer: &mut InterCompoundBuffers,
   ) {
     let is_compound = ref_frames[1] != RefType::INTRA_FRAME
       && ref_frames[1] != RefType::NONE_FRAME;
@@ -403,6 +425,7 @@ impl PredictionMode {
         height,
         ref_frames[0],
         mvs[0],
+        filters,
       )
     } else {
       self.predict_inter_compound(
@@ -415,6 +438,7 @@ impl PredictionMode {
         height,
         ref_frames,
         mvs,
+        filters,
         compound_buffer,
       );
     }
@@ -482,8 +506,9 @@ pub enum CompoundType {
   COMPOUND_TYPES,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd)]
 pub enum MotionMode {
+  #[default]
   SIMPLE_TRANSLATION,
   OBMC_CAUSAL,   // 2-sided OBMC
   WARPED_CAUSAL, // 2-sided WARPED

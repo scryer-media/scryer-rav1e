@@ -91,6 +91,7 @@ mod predict;
 mod quantize;
 mod rdo;
 mod rdo_tables;
+mod temporal_mv;
 #[macro_use]
 mod util;
 mod ac_bias;
@@ -104,6 +105,8 @@ mod levels;
 mod lrf;
 mod mc;
 mod me;
+mod motion_stats;
+mod obmc;
 mod rate;
 mod recon_intra;
 mod scan_order;
@@ -114,6 +117,9 @@ mod temporal_filter;
 pub mod tiling;
 mod token_cdfs;
 mod variance_boost;
+mod warp;
+
+mod global_motion;
 
 mod api;
 mod frame;

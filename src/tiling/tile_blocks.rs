@@ -8,7 +8,7 @@
 // PATENTS file, you can obtain it at www.aomedia.org/license/patent.
 
 use crate::context::*;
-use crate::mc::MotionVector;
+use crate::mc::{FilterMode, MotionVector};
 use crate::partition::*;
 use crate::predict::PredictionMode;
 use crate::transform::*;
@@ -256,6 +256,13 @@ impl TileBlocksMut<'_> {
   }
 
   #[inline(always)]
+  pub(crate) fn set_skip_mode(
+    &mut self, bo: TileBlockOffset, bsize: BlockSize, active: bool,
+  ) {
+    self.for_each(bo, bsize, |block| block.skip_mode = active);
+  }
+
+  #[inline(always)]
   pub fn set_segmentation_idx(
     &mut self, bo: TileBlockOffset, bsize: BlockSize, idx: u8,
   ) {
@@ -267,6 +274,20 @@ impl TileBlocksMut<'_> {
     &mut self, bo: TileBlockOffset, bsize: BlockSize, r: [RefType; 2],
   ) {
     self.for_each(bo, bsize, |block| block.ref_frames = r);
+  }
+
+  #[inline(always)]
+  pub(crate) fn set_interp_filters(
+    &mut self, bo: TileBlockOffset, bsize: BlockSize, filters: [FilterMode; 2],
+  ) {
+    self.for_each(bo, bsize, |block| block.interp_filters = filters);
+  }
+
+  pub(crate) fn set_motion_mode(
+    &mut self, bo: TileBlockOffset, bsize: BlockSize,
+    motion_mode: Option<crate::predict::MotionMode>,
+  ) {
+    self.for_each(bo, bsize, |block| block.motion_mode = motion_mode);
   }
 
   #[inline(always)]

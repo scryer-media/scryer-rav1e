@@ -336,7 +336,7 @@ fn save_me_stats<T: Pixel>(
   }
 }
 
-fn get_mv_range(
+pub(crate) fn get_mv_range(
   w_in_b: usize, h_in_b: usize, bo: PlaneBlockOffset, blk_w: usize,
   blk_h: usize,
 ) -> (isize, isize, isize, isize) {
@@ -1429,9 +1429,17 @@ fn get_subpel_mv_rd<T: Pixel>(
     TileRect { x: 0, y: 0, width: tmp_width, height: tmp_height };
 
   PredictionMode::NEWMV.predict_inter_single(
-    fi, tile_rect, 0, po, tmp_region,
+    fi,
+    tile_rect,
+    0,
+    po,
+    tmp_region,
     // motion comp's w & h on edges can be different than distortion's
-    tmp_width, tmp_height, ref_frame, cand_mv,
+    tmp_width,
+    tmp_height,
+    ref_frame,
+    cand_mv,
+    [fi.default_filter; 2],
   );
   let plane_ref = tmp_region.as_const();
   compute_mv_rd(
@@ -1509,7 +1517,7 @@ fn full_search<T: Pixel>(
 }
 
 #[inline(always)]
-fn get_mv_rate(
+pub(crate) fn get_mv_rate(
   a: MotionVector, b: MotionVector, allow_high_precision_mv: bool,
 ) -> u32 {
   #[inline(always)]

@@ -23,6 +23,9 @@ use rand::{Rng, SeedableRng};
 use rand_chacha::ChaChaRng;
 use std::collections::VecDeque;
 
+#[cfg(test)]
+mod interp;
+
 #[cfg(feature = "decode_test")]
 mod aom;
 #[cfg(test)]
@@ -32,6 +35,11 @@ mod dav1d;
 mod psy;
 #[cfg(test)]
 mod temporal_filter;
+#[cfg(test)]
+mod motion_mode;
+mod partition;
+#[cfg(test)]
+mod temporal;
 
 #[cfg(feature = "decode_test")]
 use aom::AomDecoder;
@@ -160,7 +168,49 @@ pub(crate) trait TestDecoder<T: Pixel> {
   fn decode_packet(
     &mut self, packet: &[u8], rec_fifo: &mut VecDeque<Frame<T>>, w: usize,
     h: usize, chroma_sampling: ChromaSampling, bit_depth: usize, verify: bool,
+  ) -> DecodeResult {
+    self.decode_with_score(
+      packet,
+      rec_fifo,
+      w,
+      h,
+      chroma_sampling,
+      bit_depth,
+      verify,
+      None,
+    )
+  }
+  fn decode_with_score(
+    &mut self, packet: &[u8], rec_fifo: &mut VecDeque<Frame<T>>, w: usize,
+    h: usize, chroma_sampling: ChromaSampling, bit_depth: usize, verify: bool,
+    score: Option<&mut LumaScore<T>>,
   ) -> DecodeResult;
+}
+
+pub(crate) struct LumaScore<T: Pixel> {
+  sources: VecDeque<std::sync::Arc<Frame<T>>>,
+  sse: u64,
+  samples: usize,
+}
+
+impl<T: Pixel> LumaScore<T> {
+  fn add<P: Pixel>(
+    &mut self, decoded: &[P], stride: usize, w: usize, h: usize,
+  ) {
+    let source = self.sources.pop_front().unwrap();
+    let plane = &source.planes[0];
+    for (row, original) in decoded
+      .chunks(stride)
+      .zip(plane.data_origin().chunks(plane.cfg.stride))
+      .take(h)
+    {
+      for (&a, &b) in row[..w].iter().zip(&original[..w]) {
+        let diff = i32::cast_from(a) - i32::cast_from(b);
+        self.sse += (diff * diff) as u64;
+      }
+    }
+    self.samples += w * h;
+  }
 }
 
 pub fn compare_plane<T: Ord + std::fmt::Debug>(
