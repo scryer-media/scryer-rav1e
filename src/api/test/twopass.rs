@@ -92,14 +92,16 @@ fn encode(frames: usize, keyint: u64, bitrate: i32, deep: bool) -> usize {
   bytes
 }
 
-/// The largest size error, in percent of the target, a sequence of a few
-///  thousand frames may end with.
+/// The largest size error, in percent of the target, a sequence that codes
+///  `LONG_LEAD_FRAMES` before its tail may end with.
 const LONG_SIZE_TOLERANCE_PCT: f64 = 2.0;
 /// The largest size error, in percent of the target, a sequence of a few
 ///  hundred frames or fewer may end with.
 const SHORT_SIZE_TOLERANCE_PCT: f64 = 10.0;
-/// The frames a long sequence codes before the same tail as its short sibling.
-const LONG_LEAD_FRAMES: usize = 2000;
+/// The frames a long sequence codes before the same tail as its short sibling:
+///  enough for the rate window to pass over earlier frames before it reaches
+///  the end of the stream.
+const LONG_LEAD_FRAMES: usize = 250;
 
 fn check_size_at_end(frames: usize, keyints: &[u64], tolerance_pct: f64) {
   let mut failures = Vec::new();

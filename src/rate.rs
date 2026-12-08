@@ -1384,12 +1384,10 @@ impl RCState {
         //  apportioned by the measured first-pass scales gives this frame its
         //  base target; the outstanding error then moves that target by a
         //  bounded amount instead of being spent on whatever frames are left.
-        // libaom: av1_twopass_postencode_update charges bits_left with the
-        //  frame target, not the coded size, so the error stays out of the
-        //  allocation.
         // libaom: av1_twopass_postencode_update charges bits_left with each
-        //  frame's target, so the budget left is the nominal bits of the
-        //  remaining frames plus what earlier targets left unallocated.
+        //  frame's target, not its coded size, so the error stays out of the
+        //  allocation and the budget left is the nominal bits of the remaining
+        //  frames plus what earlier targets left unallocated.
         let nominal = nominal.saturating_add(self.pass2_drift);
         // Each subtype's first-pass model is priced with the rate correction
         //  factor its coded frames taught, so the frames share the bits by
@@ -1462,11 +1460,20 @@ impl RCState {
           * (reservoir_frames as i64);
         // rate_total is the total bits available over the next
         //  reservoir_tus TUs.
+        // The window's scales come from the first pass, so a second pass
+        //  prices them with the rate correction factor each subtype's coded
+        //  frames taught, as the terminal window does; a first-pass scale
+        //  measured far from the second pass's quantizer otherwise
+        //  under-prices every frame of the window. The factors stay 1 outside
+        //  the second pass.
+        // libaom: av1_rc_regulate_q picks every frame's quantizer with the
+        //  rate correction factor av1_rc_update_rate_correction_factors
+        //  learns from the frames coded before it.
         solve(
           self.reservoir_fullness - self.reservoir_target
             + rate_bias
             + nominal,
-          [0; FRAME_NSUBTYPES],
+          self.pass2_rcf.map(|rcf| log_rate_correction_factor(rcf)),
         )
       };
       // If this was not one of the initial frames, limit the change in
