@@ -34,17 +34,17 @@ mod aom;
 mod cdef;
 #[cfg(feature = "decode_test_dav1d")]
 mod dav1d;
-mod psy;
-#[cfg(test)]
-mod temporal_filter;
 #[cfg(test)]
 mod motion_mode;
 #[cfg(test)]
 mod partition;
+mod psy;
 #[cfg(test)]
 mod restoration;
 #[cfg(test)]
 mod temporal;
+#[cfg(test)]
+mod temporal_filter;
 #[cfg(test)]
 mod temporal_filter;
 

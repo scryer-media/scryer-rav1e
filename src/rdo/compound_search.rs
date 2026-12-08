@@ -212,6 +212,7 @@ struct Model {
   rdmult: u64,
   qstep: u64,
   bsize: BlockSize,
+  qidx: u8,
 }
 
 impl Model {
@@ -224,7 +225,7 @@ impl Model {
     // dequant_QTX[1] >> (bd - 5)
     let qstep =
       u64::from(crate::quantize::ac_q(qidx, 0, depth).get()) >> (depth - 5);
-    Model { rdmult: rdmult(fi), qstep, bsize }
+    Model { rdmult: rdmult(fi), qstep, bsize, qidx }
   }
 
   fn rdcost(&self, rate: u32, dist: u64) -> i64 {
@@ -359,24 +360,51 @@ pub(super) fn header_rate<T: Pixel>(
   rate
 }
 
-/// Whether a luma skip RD is close enough to the best one to go on to the
-/// transform search, at gate level 1.
-// libaom: check_txfm_eval (level 1, is_luma_only 1)
-fn check_txfm_eval(
-  bsize: BlockSize, source_variance: u32, best_skip_rd: i64, skip_rd: i64,
+/// Whether a skip RD is close enough to the best one to go on to the
+/// transform search, at gate `level` (1 to 5).
+// libaom: check_txfm_eval
+#[allow(clippy::too_many_arguments)]
+pub(super) fn check_txfm_eval(
+  bsize: BlockSize, source_variance: u32, qindex: u8, best_skip_rd: i64,
+  skip_rd: i64, level: usize, is_luma_only: bool,
 ) -> bool {
+  const SCALE: [i128; 6] = [i32::MAX as i128, 4, 3, 2, 2, 1];
+  const LEVEL_TO_QINDEX: [u8; 6] = [0, 0, 0, 80, 100, 140];
+  const LUMA_MUL: [i128; 6] = [i32::MAX as i128, 32, 29, 17, 17, 17];
+  debug_assert!((1..=5).contains(&level));
   if best_skip_rd == i64::MAX {
     return true;
   }
-  // scale[1] 4, level_to_qindex_map[1] 0, luma_mul[1] 32, RDDIV_BITS 7.
-  // libaom shifts the unsigned int source variance, so it wraps at 32 bits.
+  let qslope = 2 * i64::from(!is_luma_only);
+  let mut aggr = 4i128;
+  if !is_luma_only && level <= 2 {
+    // ROUND_POWER_OF_TWO((MAXQ - qindex) * qslope, QINDEX_BITS)
+    let r = ((255 - i64::from(qindex)) * qslope + 128) >> 8;
+    aggr = 4 * i128::from(r.max(1));
+  }
+  // RDDIV_BITS 7. libaom shifts the unsigned int source variance, so it
+  // wraps at 32 bits.
   let log2 = (bsize.width() * bsize.height()).trailing_zeros();
   let pred = (u64::from(source_variance) << (log2 + 7)) & u64::from(u32::MAX);
-  let mut aggr = 4i128;
-  if i128::from(best_skip_rd) > i128::from(pred) {
-    aggr *= 4;
+  if i128::from(best_skip_rd) > i128::from(pred)
+    && qindex >= LEVEL_TO_QINDEX[level]
+  {
+    aggr *= SCALE[level];
+  } else if level <= 1 && !is_luma_only {
+    aggr = (aggr >> 2) * 6;
   }
-  i128::from(skip_rd) <= (i128::from(best_skip_rd) * aggr * 32) >> 6
+  let mul = if is_luma_only { LUMA_MUL[level] } else { 16 };
+  i128::from(skip_rd) <= (i128::from(best_skip_rd) * aggr * mul) >> 6
+}
+
+/// The skip RD of a mode in libaom units: its rate in Q9 without the
+/// residual, and the SSE of its prediction at the coded bit depth.
+// libaom: RDCOST(x->rdmult, rate, sse << 4) with get_sse rounding
+pub(super) fn skip_rdcost<T: Pixel>(
+  fi: &FrameInvariants<T>, rate_q9: u32, sse: u64,
+) -> i64 {
+  let sse = round_sse(sse, fi.sequence.bit_depth);
+  (((u64::from(rate_q9) * rdmult(fi) + 256) >> 9) + (sse << 4 << 7)) as i64
 }
 
 /// The constant mask the distance-weighted type refines its motion vectors
@@ -511,7 +539,15 @@ impl BlockSearch {
   // libaom: prune_mode_by_skip_rd, check_txfm_eval (level 1, luma only)
   fn txfm_gate(&self, bsize: BlockSize, skip_rd: i64) -> bool {
     !self.txfm_gate
-      || check_txfm_eval(bsize, self.source_variance, self.skip_rd, skip_rd)
+      || check_txfm_eval(
+        bsize,
+        self.source_variance,
+        self.model.qidx,
+        self.skip_rd,
+        skip_rd,
+        1,
+        true,
+      )
   }
 
   /// Whether the gate is on, so the best mode's skip RD is needed.
@@ -539,7 +575,7 @@ impl BlockSearch {
 /// Per-pixel variance of the source luma block, at eight-bit scale.
 // libaom: av1_get_perpixel_variance against AV1_VAR_OFFS, the variance
 // functions (highbd_10/12 round the sums), ROUND_POWER_OF_TWO
-fn source_variance<T: Pixel>(
+pub(super) fn source_variance<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, tile_bo: TileBlockOffset,
   bsize: BlockSize,
 ) -> u32 {
@@ -1233,18 +1269,42 @@ mod tests {
   #[test]
   fn txfm_gate_matches_check_txfm_eval() {
     let b8 = BlockSize::BLOCK_8X8;
-    assert!(check_txfm_eval(b8, 10, i64::MAX, i64::MAX - 1));
+    let luma =
+      |var, best, skip| check_txfm_eval(b8, var, 0, best, skip, 1, true);
+    assert!(luma(10, i64::MAX, i64::MAX - 1));
     // 10 << 13 = 81920 >= 50000: aggr 4, thresh 100000
-    assert!(check_txfm_eval(b8, 10, 50_000, 100_000));
-    assert!(!check_txfm_eval(b8, 10, 50_000, 100_001));
+    assert!(luma(10, 50_000, 100_000));
+    assert!(!luma(10, 50_000, 100_001));
     // 100000 > 81920: aggr 16, thresh 800000
-    assert!(check_txfm_eval(b8, 10, 100_000, 800_000));
-    assert!(!check_txfm_eval(b8, 10, 100_000, 800_001));
+    assert!(luma(10, 100_000, 800_000));
+    assert!(!luma(10, 100_000, 800_001));
     // The unsigned int shift wraps: 8192 << 19 is 0 at 32 bits, so a best
     // skip RD of 1 takes aggr 16, thresh 8.
     let b64 = BlockSize::BLOCK_64X64;
-    assert!(check_txfm_eval(b64, 8192, 1, 8));
-    assert!(!check_txfm_eval(b64, 8192, 1, 9));
+    assert!(check_txfm_eval(b64, 8192, 0, 1, 8, 1, true));
+    assert!(!check_txfm_eval(b64, 8192, 0, 1, 9, 1, true));
+  }
+
+  #[test]
+  fn txfm_gate_all_planes_thresholds() {
+    let b8 = BlockSize::BLOCK_8X8;
+    let all = |var, q, skip| check_txfm_eval(b8, var, q, 1000, skip, 1, false);
+    // Poor prediction (1000 > 0) at q 100: the slope rounds to 1, aggr 4
+    // times scale 4, times 16 / 64: four times the best skip RD.
+    assert!(all(0, 100, 4000));
+    assert!(!all(0, 100, 4001));
+    // Good prediction (1000 <= 1 << 13): (4 >> 2) * 6, one and a half times.
+    assert!(all(1, 100, 1500));
+    assert!(!all(1, 100, 1501));
+    // Poor prediction at q 0: the slope rounds to 2, eight times.
+    assert!(all(0, 0, 8000));
+    assert!(!all(0, 0, 8001));
+    // Good prediction at q 0: (8 >> 2) * 6, three times.
+    assert!(all(1, 0, 3000));
+    assert!(!all(1, 0, 3001));
+    // Level 3 below its qindex 80 keeps aggr 4: one times.
+    assert!(check_txfm_eval(b8, 0, 79, 1000, 1000, 3, false));
+    assert!(!check_txfm_eval(b8, 0, 79, 1000, 1001, 3, false));
   }
 
   // libaom av1_dist_wtd_comp_weight_assign: fwd_offset weights the first
@@ -1278,7 +1338,7 @@ mod tests {
   fn pick_seg_returns_model_rd_and_sse() {
     let bsize = BlockSize::BLOCK_8X8;
     for bit_depth in [8, 10] {
-      let model = Model { rdmult: 3000, qstep: 40, bsize };
+      let model = Model { rdmult: 3000, qstep: 40, bsize, qidx: 0 };
       let (src, p0, p1) = fixture(bit_depth);
       let (r1, d10) = residuals(&src, &p0, &p1);
       let each = [false, true].map(|inverse| {
@@ -1304,7 +1364,7 @@ mod tests {
     let bsize = BlockSize::BLOCK_8X8;
     let idx_cost = |index: u8| 300 + 40 * u32::from(index);
     for bit_depth in [8, 10] {
-      let model = Model { rdmult: 3000, qstep: 40, bsize };
+      let model = Model { rdmult: 3000, qstep: 40, bsize, qidx: 0 };
       let (src, p0, p1) = fixture(bit_depth);
       let (r1, d10) = residuals(&src, &p0, &p1);
       let (index, sign, rd, sse) =

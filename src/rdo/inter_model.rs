@@ -152,34 +152,6 @@ impl InterModeRdModels {
   }
 }
 
-/// Whether the transform search of a candidate with skip cost `skip_rd` is
-/// worth running against the skip cost `best_skip_rd` of the best mode.
-/// `var_sum` is the sum of squared deviations of the source luma block.
-// libaom: check_txfm_eval, is_luma_only = 0
-pub fn check_txfm_eval(
-  best_skip_rd: f64, skip_rd: f64, level: usize, qindex: u8, var_sum: u64,
-) -> bool {
-  const SCALE: [u64; 6] = [u64::MAX, 4, 3, 2, 2, 1];
-  const LEVEL_TO_QINDEX: [u8; 6] = [0, 0, 0, 80, 100, 140];
-  if level == 0 || best_skip_rd == f64::MAX {
-    return true;
-  }
-  let mut aggr: u64 = 4;
-  if level <= 2 {
-    let slope = (255 - u64::from(qindex)) * 2;
-    aggr = 4 * ((slope + 128) >> 8).max(1);
-  }
-  // libaom compares RDCOST, distortion scaled by 2^11, against the
-  // per-pixel variance scaled by 2^7: the block's squared deviations / 16.
-  if best_skip_rd > var_sum as f64 / 16. && qindex >= LEVEL_TO_QINDEX[level] {
-    aggr *= SCALE[level];
-  } else if level <= 1 {
-    aggr = (aggr >> 2) * 6;
-  }
-  let thresh = best_skip_rd * (aggr * 16) as f64 / 64.;
-  skip_rd <= thresh
-}
-
 #[cfg(test)]
 mod test {
   use super::*;
@@ -210,26 +182,6 @@ mod test {
     }
     models.fit();
     assert!(!models.ready(BlockSize::BLOCK_4X16));
-  }
-
-  #[test]
-  fn txfm_gate_thresholds() {
-    // Level 0 never gates.
-    assert!(check_txfm_eval(1., 1e9, 0, 100, 0));
-    // No best mode yet.
-    assert!(check_txfm_eval(f64::MAX, 1e9, 1, 100, 0));
-    // Poor prediction at q 100: four times the best skip cost.
-    assert!(check_txfm_eval(1000., 4000., 1, 100, 0));
-    assert!(!check_txfm_eval(1000., 4001., 1, 100, 0));
-    // Good prediction: one and a half times.
-    assert!(check_txfm_eval(1000., 1500., 1, 100, 1 << 20));
-    assert!(!check_txfm_eval(1000., 1501., 1, 100, 1 << 20));
-    // Poor prediction at q 0: the slope rounds to 2, eight times.
-    assert!(check_txfm_eval(1000., 8000., 1, 0, 0));
-    assert!(!check_txfm_eval(1000., 8001., 1, 0, 0));
-    // Good prediction at q 0: (8 >> 2) * 6, three times.
-    assert!(check_txfm_eval(1000., 3000., 1, 0, 1 << 20));
-    assert!(!check_txfm_eval(1000., 3001., 1, 0, 1 << 20));
   }
 
   /// Two samples, slopes 10 and 20 at errors 1100 and 2100, fit the line

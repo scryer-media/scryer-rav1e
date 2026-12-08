@@ -14,15 +14,15 @@ use std::collections::HashMap;
 
 use rayon::prelude::*;
 
+use crate::api::internal::InterConfig;
+use crate::api::FrameType;
 use crate::color::ChromaSampling;
 use crate::context::{CDFContext, PlaneSuperBlockOffset, SuperBlockOffset};
 use crate::ec::{Writer, WriterCounter};
-use crate::api::internal::InterConfig;
-use crate::api::FrameType;
 use crate::encoder::{FrameInvariants, RestorationSearch};
-use crate::quantize::dc_q;
 use crate::frame::{AsRegion, Frame, Plane, PlaneConfig, PlaneOffset};
 use crate::lrf::*;
+use crate::quantize::dc_q;
 use crate::tiling::{Area, TileRestorationState};
 use crate::util::{clamp, CastFromPrimitive, Pixel};
 
@@ -509,7 +509,8 @@ fn sah_update_a_sep_sym(
             .wrapping_mul(b[i] as i64)
             / WIENER_TAP_SCALE_FACTOR;
           let x = x.wrapping_mul(b[j] as i64) / WIENER_TAP_SCALE_FACTOR;
-          b_mat[ll * halfwin1 + kk] = b_mat[ll * halfwin1 + kk].wrapping_add(x);
+          b_mat[ll * halfwin1 + kk] =
+            b_mat[ll * halfwin1 + kk].wrapping_add(x);
         }
       }
     }
@@ -544,7 +545,8 @@ fn sah_update_b_sep_sym(
             .wrapping_mul(a[k] as i64)
             / WIENER_TAP_SCALE_FACTOR;
           let x = x.wrapping_mul(a[l] as i64) / WIENER_TAP_SCALE_FACTOR;
-          b_mat[jj * halfwin1 + ii] = b_mat[jj * halfwin1 + ii].wrapping_add(x);
+          b_mat[jj * halfwin1 + ii] =
+            b_mat[jj * halfwin1 + ii].wrapping_add(x);
         }
       }
     }
@@ -784,8 +786,8 @@ fn sah_rdmult<T: Pixel>(fi: &FrameInvariants<T>) -> u64 {
   // SAH: update_lambda (rd_frame_type_factor)
   const RD_FRAME_TYPE_FACTOR: [[i64; 7]; 2] =
     [[150, 180, 150, 150, 180, 180, 150], [128, 144, 128, 128, 144, 144, 128]];
-  rdmult = (rdmult * RD_FRAME_TYPE_FACTOR[usize::from(bd != 8)][update_type])
-    >> 7;
+  rdmult =
+    (rdmult * RD_FRAME_TYPE_FACTOR[usize::from(bd != 8)][update_type]) >> 7;
   // SAH: svt_aom_lambda_assign (multiply_lambda)
   if bd == 10 {
     rdmult *= 16;
@@ -1800,8 +1802,8 @@ fn restoration_search(
       ps.total_sse[RT_WIENER] += sse[RT_NONE];
       ps.best_rtype[u][RT_WIENER - 1] = RT_NONE;
     } else {
-      let bits_wiener =
-        rd.wiener[1] + rd.coeff(count_wiener_bits(win, cand.wiener, ref_wiener));
+      let bits_wiener = rd.wiener[1]
+        + rd.coeff(count_wiener_bits(win, cand.wiener, ref_wiener));
       let cost_none = cost(bits_none, sse[RT_NONE]);
       let cost_wiener = cost(bits_wiener, sse[RT_WIENER]);
       let wiener = cost_wiener < cost_none;
@@ -1935,7 +1937,8 @@ pub(crate) fn pick_filter_restoration<T: Pixel>(
     if fi.sequence.chroma_sampling == ChromaSampling::Cs400 { 1 } else { 3 };
   let PlaneConfig { xdec, ydec, .. } = src.planes[1].cfg;
   let shape = Shape::new(fi);
-  let rds: Vec<Rd> = (0..planes).map(|pli| Rd::new(fi, pli, cdf, &shape)).collect();
+  let rds: Vec<Rd> =
+    (0..planes).map(|pli| Rd::new(fi, pli, cdf, &shape)).collect();
 
   let crops: Vec<(usize, usize, usize)> = (0..planes)
     .map(|pli| {
@@ -2308,14 +2311,24 @@ pub(crate) mod test {
         &[-722, -1041, 573, 67916, 573, -1041, -722],
         &[230, 619, 1526, 60786, 1526, 619, 230],
       ),
-      (false, 5, &[-1540, 433, 67750, 433, -1540], &[503, 1754, 61022, 1754, 503]),
+      (
+        false,
+        5,
+        &[-1540, 433, 67750, 433, -1540],
+        &[503, 1754, 61022, 1754, 503],
+      ),
       (
         true,
         7,
         &[-748, -1264, 788, 67984, 788, -1264, -748],
         &[285, 929, 1364, 60380, 1364, 929, 285],
       ),
-      (true, 5, &[-1816, 614, 67940, 614, -1816], &[864, 1648, 60512, 1648, 864]),
+      (
+        true,
+        5,
+        &[-1816, 614, 67940, 614, -1816],
+        &[864, 1648, 60512, 1648, 864],
+      ),
     ];
     for (hbd, win, ea, eb) in expect {
       let st = stats(hbd, win);

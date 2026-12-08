@@ -2682,6 +2682,8 @@ struct Staged {
   /// Distortion of the skipped block, the prediction error.
   sse: u64,
   skip_rd: f64,
+  /// `skip_rd` in libaom units, for the transform gate.
+  skip_rdi: i64,
   est_rd: f64,
   /// The lowest RD known for the entry.
   rd: f64,
@@ -2708,6 +2710,7 @@ impl Staged {
       skip_rate: 0,
       sse: 0,
       skip_rd: f64::MAX,
+      skip_rdi: i64::MAX,
       est_rd: f64::MAX,
       rd: f64::MAX,
       searched: false,
@@ -2723,40 +2726,9 @@ struct StagedState {
   queue: Vec<usize>,
   /// The entry that holds the best mode.
   owner: Option<usize>,
-  /// The skip cost of the best mode.
-  best_skip_rd: f64,
+  /// The skip cost of the best mode, in libaom units.
+  best_skip_rd: i64,
   best_est_rd: f64,
-}
-
-/// Sum of squared deviations of the source luma block from its mean, at
-/// the coded bit depth like the RD costs it is compared with.
-// libaom: x->source_variance, which is per pixel
-fn luma_variance_sum<T: Pixel>(
-  fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, bsize: BlockSize,
-  tile_bo: TileBlockOffset,
-) -> u64 {
-  let frame_bo = ts.to_frame_block_offset(tile_bo);
-  let (w, h) = clip_visible_bsize(
-    fi.width,
-    fi.height,
-    bsize,
-    frame_bo.0.x << MI_SIZE_LOG2,
-    frame_bo.0.y << MI_SIZE_LOG2,
-  );
-  if w == 0 || h == 0 {
-    return 0;
-  }
-  let src =
-    ts.input_tile.planes[0].subregion(Area::BlockStartingAt { bo: tile_bo.0 });
-  let (sum, sq) = src.rows_iter().take(h).flat_map(|row| &row[..w]).fold(
-    (0u64, 0u64),
-    |(sum, sq), &p| {
-      let p = Into::<i32>::into(p) as u64;
-      (sum + p, sq + p * p)
-    },
-  );
-  let n = (w * h) as u64;
-  sq - sum * sum / n
 }
 
 /// Transform search over the inter candidates, staged by estimated cost.
@@ -2820,8 +2792,23 @@ fn staged_inter_search<T: Pixel>(
   let gate_level = usize::from(!boosted);
   let leaf = !fi.intra_only && fi.pyramid_level != 0 && fi.show_frame;
   let qindex = crate::encoder::get_qidx(fi, ts, cw, tile_bo);
-  let var_sum = luma_variance_sum(fi, ts, bsize, tile_bo);
+  let source_variance =
+    compound_search::source_variance(fi, ts, tile_bo, bsize);
   let ready = ts.inter_mode_rd_models.ready(bsize);
+  // libaom: motion_mode_rd and tx_search_best_inter_candidates,
+  // check_txfm_eval with is_luma_only 0
+  let txfm_gate = |best_skip_rd: i64, skip_rd: i64| {
+    gate_level == 0
+      || compound_search::check_txfm_eval(
+        bsize,
+        source_variance,
+        qindex,
+        best_skip_rd,
+        skip_rd,
+        gate_level,
+        false,
+      )
+  };
 
   // libaom: inter_mode_data_push; the residual cost is the coded rate over
   // the skipped one.
@@ -2858,6 +2845,7 @@ fn staged_inter_search<T: Pixel>(
     c.skip_rate = skip_rate;
     c.sse = sse.0;
     c.skip_rd = compute_rd_cost(fi, skip_rate, sse);
+    c.skip_rdi = compound_search::skip_rdcost(fi, skip_rate << 6, sse.0);
     c.rd = c.skip_rd;
     if trial.zero_distortion {
       c.searched = true;
@@ -2882,13 +2870,7 @@ fn staged_inter_search<T: Pixel>(
       return better;
     }
     // libaom: motion_mode_rd, the full search with do_tx_search = 1
-    if !inter_model::check_txfm_eval(
-      s.best_skip_rd,
-      c.skip_rd,
-      gate_level,
-      qindex,
-      var_sum,
-    ) {
+    if !txfm_gate(s.best_skip_rd, c.skip_rdi) {
       return better;
     }
     let c = *c;
@@ -2901,7 +2883,7 @@ fn staged_inter_search<T: Pixel>(
       better = true;
     }
     if s.owner == Some(k) {
-      s.best_skip_rd = c.skip_rd;
+      s.best_skip_rd = c.skip_rdi;
     }
     s.tried[k].rd = trial.rd(fi);
     s.tried[k].searched = true;
@@ -2964,7 +2946,7 @@ fn staged_inter_search<T: Pixel>(
     rankings: Vec::new(),
     queue: Vec::new(),
     owner: None,
-    best_skip_rd: f64::MAX,
+    best_skip_rd: i64::MAX,
     best_est_rd: f64::MAX,
   };
   for (mode, i, mvs, motion_mode) in candidates {
@@ -3202,13 +3184,7 @@ fn staged_inter_search<T: Pixel>(
       if c.est_rd * 0.80 > top_est_rd {
         break;
       }
-      if !inter_model::check_txfm_eval(
-        *best_skip_rd,
-        c.skip_rd,
-        gate_level,
-        qindex,
-        var_sum,
-      ) {
+      if !txfm_gate(*best_skip_rd, c.skip_rdi) {
         continue;
       }
       searched += 1;
@@ -3229,7 +3205,7 @@ fn staged_inter_search<T: Pixel>(
         *owner = Some(k);
       }
       if *owner == Some(k) {
-        *best_skip_rd = c.skip_rd;
+        *best_skip_rd = c.skip_rdi;
         // libaom: inter_mode_txfm_breakout
         if !boosted && j == 1 {
           if best.skip != BlockSkip::None || !best.has_coeff {

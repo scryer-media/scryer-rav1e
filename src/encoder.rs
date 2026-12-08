@@ -136,7 +136,9 @@ pub enum Tune {
 }
 
 /// The shape of the loop restoration search.
-#[derive(ArgEnum, Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+  ArgEnum, Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize,
+)]
 #[repr(C)]
 pub enum RestorationSearch {
   /// Every unit size, all self-guided sets, refined Wiener filters.

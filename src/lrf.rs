@@ -1826,7 +1826,9 @@ impl RestorationState {
               filtered.push((x, size, rows));
             }
             RestorationFilter::Sgrproj { set, xqd } => {
-              if !fi.sequence.enable_cdef && fi.config.restoration_search.is_none() {
+              if !fi.sequence.enable_cdef
+                && fi.config.restoration_search.is_none()
+              {
                 continue;
               }
 
