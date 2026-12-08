@@ -16,7 +16,7 @@ use crate::context::{BlockOffset, TileBlockOffset, MI_SIZE};
 use crate::cpu_features::CpuFeatureLevel;
 use crate::encoder::FrameInvariants;
 use crate::frame::*;
-use crate::mc::{FilterMode, MotionVector};
+use crate::mc::{regular_4tap_kernel, FilterMode, MotionVector};
 use crate::partition::{BlockSize, RefType, RefType::INTRA_FRAME};
 use crate::predict::PredictionMode;
 use crate::tiling::*;
@@ -473,8 +473,40 @@ const fn round_signed(v: i64) -> i64 {
   }
 }
 
+/// The prediction the OBMC sub-pixel search scores: the 4-tap regular kernel
+/// in one rounded, clipped pass per direction, horizontal first. A zero
+/// phase is the identity kernel, so whole-sample directions pass through.
+///
+/// libaom: aom_upsampled_pred, aom_highbd_upsampled_pred (USE_4_TAPS)
+fn upsampled_pred_4tap<T: Pixel>(
+  dst: &mut Plane<T>, src: PlaneSlice<'_, T>, w: usize, h: usize,
+  col_frac: i32, row_frac: i32, bit_depth: usize,
+) {
+  let max = (1i32 << bit_depth) - 1;
+  // libaom: ROUND_POWER_OF_TWO(sum, FILTER_BITS), then clip_pixel.
+  let clip = |sum: i32| ((sum + 64) >> 7).clamp(0, max);
+  let kx = regular_4tap_kernel(col_frac as usize);
+  let ky = regular_4tap_kernel(row_frac as usize);
+  let base = src.go_left(3).go_up(3);
+  let mut mid = vec![0i32; w * (h + 7)];
+  for r in 0..h + 7 {
+    let row = &base[r];
+    for c in 0..w {
+      mid[r * w + c] =
+        clip((0..8).map(|k| kx[k] * i32::cast_from(row[c + k])).sum());
+    }
+  }
+  let mut out = dst.as_region_mut();
+  for r in 0..h {
+    for c in 0..w {
+      let v = clip((0..8).map(|k| ky[k] * mid[(r + k) * w + c]).sum());
+      out[r][c] = T::cast_from(v);
+    }
+  }
+}
+
 /// Refine a NEWMV motion vector for OBMC: a full-pel cross search over the
-/// weighted target, then a sub-pel tree search with the regular filter.
+/// weighted target, then a sub-pel tree search scored with the 4-tap filter.
 ///
 /// libaom (speed 1 profile, the same as SAH at preset 2): av1_single_motion_search
 /// for OBMC_CAUSAL, av1_obmc_full_pixel_search with obmc_refining_search_sad,
@@ -549,28 +581,27 @@ pub fn obmc_motion_search<T: Pixel>(
     return best;
   }
 
-  // Sub pel: libaom av1_find_best_obmc_sub_pixel_tree_up with the 8-tap
-  // regular filter and two iterations per step.
+  // Sub pel: libaom av1_find_best_obmc_sub_pixel_tree_up, scoring each
+  // candidate with the 4-tap regular prediction (use_accurate_subpel_search
+  // is USE_4_TAPS from speed 1), and two iterations per step. The block is
+  // still predicted with its own filters once the vector is chosen.
   let sse_lambda =
     fi.lambda / f64::from(1 << (2 * (fi.sequence.bit_depth - 8)));
-  let tile_rect = ts.tile_rect();
-  let tile_po = bo.plane_offset(ts.rec.planes[0].plane_cfg);
   let mut tmp = Plane::new(bw, bh, 0, 0, 0, 0);
   let mut err = |m: MotionVector| -> f64 {
     if !in_range(m) {
       return f64::MAX;
     }
-    PredictionMode::NEWMV.predict_inter_single(
-      fi,
-      tile_rect,
-      0,
-      tile_po,
-      &mut tmp.as_region_mut(),
+    let (row_frac, col_frac, pre) =
+      PredictionMode::get_mv_params(plane, po, m);
+    upsampled_pred_4tap(
+      &mut tmp,
+      pre,
       bw,
       bh,
-      ref_frame,
-      m,
-      [FilterMode::REGULAR; 2],
+      col_frac,
+      row_frac,
+      fi.sequence.bit_depth,
     );
     target.variance(&tmp.as_region()) as f64 + sse_lambda * rate(m) as f64
   };
@@ -760,5 +791,86 @@ mod tests {
       assert!(d.abs() <= 1, "residual {d}");
     }
     assert!(target.sad(&pred.as_region()) < (w * h / 4) as u64);
+  }
+
+  #[test]
+  fn subpel_search_scores_with_the_4tap_filter() {
+    // libaom: av1_sub_pel_filters_4 (USE_4_TAPS); aom_upsampled_pred filters
+    // horizontally, then vertically, each pass rounded by 7 bits and clipped.
+    const LIBAOM_4TAP: [[i32; 4]; 16] = [
+      [0, 128, 0, 0],
+      [-4, 126, 8, -2],
+      [-8, 122, 18, -4],
+      [-10, 116, 28, -6],
+      [-12, 110, 38, -8],
+      [-12, 102, 48, -10],
+      [-14, 94, 58, -10],
+      [-12, 84, 66, -10],
+      [-12, 76, 76, -12],
+      [-10, 66, 84, -12],
+      [-10, 58, 94, -14],
+      [-10, 48, 102, -12],
+      [-8, 38, 110, -12],
+      [-6, 28, 116, -10],
+      [-4, 18, 122, -8],
+      [-2, 8, 126, -4],
+    ];
+    let (w, h, bd) = (16usize, 8usize, 10usize);
+    let max = (1i32 << bd) - 1;
+    let mut rng = ChaChaRng::seed_from_u64(11);
+    let mut p = Plane::<u16>::new(32, 32, 0, 0, 16, 16);
+    for v in p.data.iter_mut() {
+      *v = rng.random_range(0..1024);
+    }
+    let cfg = p.cfg.clone();
+    let at = |x: isize, y: isize| {
+      let i = (y + cfg.yorigin as isize) as usize * cfg.stride
+        + (x + cfg.xorigin as isize) as usize;
+      i32::from(p.data[i])
+    };
+    let clip = |s: i32| ((s + 64) >> 7).clamp(0, max);
+    let (x0, y0) = (5isize, 7isize);
+    let cpu = CpuFeatureLevel::default();
+    let mut differs = false;
+    for (cf, rf) in [(0, 0), (6, 0), (0, 10), (6, 10), (8, 2), (15, 15)] {
+      let src = p.slice(PlaneOffset { x: x0, y: y0 });
+      let mut got = Plane::<u16>::new(w, h, 0, 0, 0, 0);
+      upsampled_pred_4tap(&mut got, src, w, h, cf, rf, bd);
+      let (kx, ky) = (LIBAOM_4TAP[cf as usize], LIBAOM_4TAP[rf as usize]);
+      let hpass = |x: isize, y: isize| {
+        clip((0..4).map(|k| kx[k] * at(x - 1 + k as isize, y)).sum())
+      };
+      for r in 0..h as isize {
+        for c in 0..w as isize {
+          let want = clip(
+            (0..4)
+              .map(|k| ky[k] * hpass(x0 + c, y0 + r - 1 + k as isize))
+              .sum(),
+          );
+          assert_eq!(
+            i32::from(got.as_region()[r as usize][c as usize]),
+            want,
+            "phase {cf},{rf} at {c},{r}"
+          );
+        }
+      }
+      // The block's own prediction keeps the 8-tap regular filter.
+      let mut real = Plane::<u16>::new(w, h, 0, 0, 0, 0);
+      crate::mc::put_8tap(
+        &mut real.as_region_mut(),
+        p.slice(PlaneOffset { x: x0, y: y0 }),
+        w,
+        h,
+        cf,
+        rf,
+        FilterMode::REGULAR,
+        FilterMode::REGULAR,
+        bd,
+        cpu,
+      );
+      differs |=
+        (0..h).any(|r| real.as_region()[r][..w] != got.as_region()[r][..w]);
+    }
+    assert!(differs);
   }
 }
