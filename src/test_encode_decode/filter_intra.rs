@@ -243,15 +243,24 @@ fn filter_intra_size_and_psnr(decoder: &str) {
   let off_time = start.elapsed();
   enc.filter_intra = true;
   let start = Instant::now();
-  let on = encode::<u8>(enc, 1);
+  let on = encode::<u8>(enc.clone(), 1);
   let on_time = start.elapsed();
   verify_packets(decoder, &on, w, h, sampling, 8);
   let (off_size, off_psnr) = metrics(&off, w, h);
   let (on_size, on_psnr) = metrics(&on, w, h);
   eprintln!("filter_intra off {off_size} bytes {off_psnr:.5} dB {off_time:?}, on {on_size} bytes {on_psnr:.5} dB {on_time:?}");
-  let modes = on[0].enc_stats.filter_intra_blocks;
+  let mut modes = on[0].enc_stats.filter_intra_blocks;
   eprintln!("final filter-intra blocks by mode {modes:?}");
   assert!(modes.iter().filter(|&&n| n > 0).count() >= 3);
+  // A finer quantizer keeps the sharper diagonal ridges, where D157 can win.
+  enc.quantizer = 48;
+  let fine = encode::<u8>(enc, 1);
+  verify_packets(decoder, &fine, w, h, sampling, 8);
+  let fine_modes = fine[0].enc_stats.filter_intra_blocks;
+  eprintln!("q48 filter-intra blocks by mode {fine_modes:?}");
+  for (total, count) in modes.iter_mut().zip(fine_modes) {
+    *total += count;
+  }
   let high_depth = filter_intra_10bit_444_modes(decoder);
   assert!(modes.iter().zip(high_depth).all(|(&a, b)| a + b > 0),
     "expected all five modes across the still and 10-bit fixtures: {modes:?}, {high_depth:?}");

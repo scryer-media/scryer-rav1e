@@ -55,15 +55,9 @@ pub enum RDOType {
   PixelDistRealRate,
   TxDistRealRate,
   TxDistEstRate,
-  LumaPixelDistRealRate,
-  LumaTxDistRealRate,
 }
 
 impl RDOType {
-  pub(crate) const fn luma_only(self) -> bool {
-    matches!(self, Self::LumaPixelDistRealRate | Self::LumaTxDistRealRate)
-  }
-
   const fn real_rate(self) -> Self {
     if self.needs_tx_dist() {
       Self::TxDistRealRate
@@ -76,9 +70,9 @@ impl RDOType {
   pub const fn needs_tx_dist(self) -> bool {
     match self {
       // Pixel-domain distortion and exact ec rate
-      RDOType::PixelDistRealRate | RDOType::LumaPixelDistRealRate => false,
+      RDOType::PixelDistRealRate => false,
       // Tx-domain distortion and exact ec rate
-      RDOType::TxDistRealRate | RDOType::LumaTxDistRealRate => true,
+      RDOType::TxDistRealRate => true,
       // Tx-domain distortion and txdist-based rate
       RDOType::TxDistEstRate => true,
     }
@@ -86,8 +80,8 @@ impl RDOType {
   #[inline]
   pub const fn needs_coeff_rate(self) -> bool {
     match self {
-      RDOType::PixelDistRealRate | RDOType::LumaPixelDistRealRate => true,
-      RDOType::TxDistRealRate | RDOType::LumaTxDistRealRate => true,
+      RDOType::PixelDistRealRate => true,
+      RDOType::TxDistRealRate => true,
       RDOType::TxDistEstRate => false,
     }
   }
@@ -960,17 +954,10 @@ fn luma_chroma_mode_rdo<T: Pixel>(
             tile_bo,
             tx_dist,
             skip,
-            rdo_type.luma_only(),
+            false,
           )
         } else {
-          compute_distortion(
-            fi,
-            ts,
-            bsize,
-            is_chroma_block,
-            tile_bo,
-            rdo_type.luma_only(),
-          )
+          compute_distortion(fi, ts, bsize, is_chroma_block, tile_bo, false)
         };
         let is_zero_dist = distortion.0 == 0;
         let rd = compute_rd_cost(fi, rate, distortion);
@@ -1615,21 +1602,6 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
     }
   });
 
-  if search_filters {
-    search_filter_luma_and_chroma(
-      fi,
-      ts,
-      cw,
-      bsize,
-      tile_bo,
-      cw_checkpoint,
-      rdo_type,
-      &chroma_for_luma,
-      is_chroma_block,
-      &mut best,
-    );
-  }
-
   if fi.config.speed_settings.prediction.fine_directional_intra
     && bsize >= BlockSize::BLOCK_8X8
   {
@@ -1644,23 +1616,14 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
     let mut best_angle_delta = best.angle_delta;
     let mut angle_delta_rdo = |y, uv| -> AngleDelta {
       if best.angle_delta.y != y || best.angle_delta.uv != uv {
-        let candidate = best.filter_intra.map_or(
-          LumaCandidate::Mode(best.pred_mode_luma),
-          LumaCandidate::Filter,
-        );
-        let trial_type = if best.filter_intra.is_some() {
-          rdo_type.real_rate()
-        } else {
-          rdo_type
-        };
         luma_chroma_mode_rdo(
-          candidate,
+          best.pred_mode_luma,
           fi,
           bsize,
           tile_bo,
           ts,
           cw,
-          trial_type,
+          rdo_type,
           cw_checkpoint,
           &mut best,
           mvs,
@@ -1687,6 +1650,23 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
     }
   }
 
+  // libaom: av1_rd_pick_intra_sby_mode decides the regular modes and their
+  // angle deltas before rd_pick_filter_intra_sby.
+  if search_filters {
+    search_filter_luma_and_chroma(
+      fi,
+      ts,
+      cw,
+      bsize,
+      tile_bo,
+      cw_checkpoint,
+      rdo_type,
+      &chroma_for_luma,
+      is_chroma_block,
+      &mut best,
+    );
+  }
+
   best
 }
 
@@ -1700,14 +1680,17 @@ fn search_filter_luma_and_chroma<T: Pixel>(
   let mvs = [MotionVector::default(); 2];
   let refs = [INTRA_FRAME, NONE_FRAME];
   let stack = ArrayVec::new();
-  let luma_trial = if fi.use_tx_domain_distortion {
-    RDOType::LumaTxDistRealRate
-  } else {
-    RDOType::LumaPixelDistRealRate
-  };
-  let mut luma = PartitionParameters::default();
-  // libaom: rd_pick_filter_intra_sby evaluates all five luma modes before the UV search.
+  let real_rate = rdo_type.real_rate();
+  let mut filtered = PartitionParameters::default();
+  // SAH: inject_filter_intra_candidates, filter_intra_ctrls. The most thorough
+  // level gives each of the five modes a full RD evaluation with exact rates.
   for filter in FilterIntraMode::ALL {
+    // SAH: inject_filter_intra_candidates pairs each filter with its mapped UV winner or predictor.
+    let mapped = filter.chroma_direction();
+    let uv = chroma_for_luma[mapped as usize].unwrap_or(mapped);
+    // libaom: rd_pick_intra_sbuv_mode keeps the refined UV angle of that mode.
+    let uv_delta =
+      if uv == best.pred_mode_chroma { best.angle_delta.uv } else { 0 };
     luma_chroma_mode_rdo(
       LumaCandidate::Filter(filter),
       fi,
@@ -1715,43 +1698,18 @@ fn search_filter_luma_and_chroma<T: Pixel>(
       bo,
       ts,
       cw,
-      luma_trial,
+      real_rate,
       checkpoint,
-      &mut luma,
+      &mut filtered,
       mvs,
       refs,
-      &[PredictionMode::DC_PRED],
+      &[uv],
       true,
       0,
       &stack,
-      AngleDelta::default(),
+      AngleDelta { y: 0, uv: uv_delta },
     );
   }
-  let filter =
-    luma.filter_intra.expect("all five filter-intra modes were evaluated");
-  // SAH: inject_filter_intra_candidates pairs each filter with its mapped UV winner or predictor.
-  let mapped = filter.chroma_direction();
-  let uv = chroma_for_luma[mapped as usize].unwrap_or(mapped);
-  let real_rate = rdo_type.real_rate();
-  let mut filtered = PartitionParameters::default();
-  luma_chroma_mode_rdo(
-    LumaCandidate::Filter(filter),
-    fi,
-    bsize,
-    bo,
-    ts,
-    cw,
-    real_rate,
-    checkpoint,
-    &mut filtered,
-    mvs,
-    refs,
-    &[uv],
-    true,
-    0,
-    &stack,
-    AngleDelta::default(),
-  );
   let incumbent_cost = if rdo_type == RDOType::TxDistEstRate {
     measure_incumbent(
       fi, ts, cw, bsize, bo, checkpoint, best, chroma, real_rate,

@@ -2111,9 +2111,7 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
     if luma_mode.is_directional() && bsize >= BlockSize::BLOCK_8X8 {
       cw.write_angle_delta(w, angle_delta.y, luma_mode);
     }
-    if !rdo_type.luma_only()
-      && has_chroma(tile_bo, bsize, xdec, ydec, fi.sequence.chroma_sampling)
-    {
+    if has_chroma(tile_bo, bsize, xdec, ydec, fi.sequence.chroma_sampling) {
       cw.write_intra_uv_mode(w, chroma_mode, luma_mode, bsize);
       if chroma_mode.is_cfl() {
         assert!(bsize.cfl_allowed());
@@ -2138,11 +2136,7 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
         chroma_mode,
         xdec,
         ydec,
-        if rdo_type.luma_only() {
-          ChromaSampling::Cs400
-        } else {
-          fi.sequence.chroma_sampling
-        },
+        fi.sequence.chroma_sampling,
       );
     }
 
@@ -2257,7 +2251,7 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
       tx_type,
       skip,
       cfl,
-      rdo_type.luma_only(),
+      false,
       rdo_type,
       need_recon_pixel,
     )
