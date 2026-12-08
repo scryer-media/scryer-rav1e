@@ -1532,25 +1532,13 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
         .subregion(Area::BlockStartingAt { bo: tile_bo.0 });
       let plane_ref = rec_region.as_const();
 
-      let cpu = fi.cpu_feature_level;
-      // The 8-bit Arm 4x8 SATD kernel clobbers callee-saved d8. Filter
-      // candidates still pass through this motion-mode shortlist.
-      #[cfg(target_arch = "aarch64")]
-      let cpu = if fi.is_filter_switchable
-        && bsize == BlockSize::BLOCK_4X8
-        && std::mem::size_of::<T>() == 1
-      {
-        CpuFeatureLevel::RUST
-      } else {
-        cpu
-      };
       let satd = get_satd(
         &plane_org,
         &plane_ref,
         bsize.width(),
         bsize.height(),
         fi.sequence.bit_depth,
-        cpu,
+        fi.cpu_feature_level,
       );
       satds.push(satd);
     } else {
