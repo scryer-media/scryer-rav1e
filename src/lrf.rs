@@ -849,6 +849,23 @@ pub fn sgrproj_solve<T: Pixel>(
   integral_image_buffer: &IntegralImageBuffer, input: &PlaneRegion<'_, T>,
   cdeffed: &PlaneSlice<T>, cdef_w: usize, cdef_h: usize,
 ) -> (i8, i8) {
+  sgrproj_solve_sums(
+    set,
+    fi,
+    integral_image_buffer,
+    input,
+    cdeffed,
+    cdef_w,
+    cdef_h,
+  )
+  .solve(set, cdef_w, cdef_h)
+}
+
+fn sgrproj_solve_sums<T: Pixel>(
+  set: u8, fi: &FrameInvariants<T>,
+  integral_image_buffer: &IntegralImageBuffer, input: &PlaneRegion<'_, T>,
+  cdeffed: &PlaneSlice<T>, cdef_w: usize, cdef_h: usize,
+) -> SgrprojSolveSums {
   let mut a_r2: [[u32; IMAGE_WIDTH_MAX + 2]; 2] =
     [[0; IMAGE_WIDTH_MAX + 2]; 2];
   let mut b_r2: [[u32; IMAGE_WIDTH_MAX + 2]; 2] =
@@ -864,8 +881,7 @@ pub fn sgrproj_solve<T: Pixel>(
   let s_r2: u32 = SGRPROJ_PARAMS_S[set as usize][0];
   let s_r1: u32 = SGRPROJ_PARAMS_S[set as usize][1];
 
-  let mut h: [[f64; 2]; 2] = [[0., 0.], [0., 0.]];
-  let mut c: [f64; 2] = [0., 0.];
+  let mut sums = SgrprojSolveSums::default();
 
   let fn_ab_r1 = match fi.sequence.bit_depth {
     8 => sgrproj_box_ab_r1::<8>,
@@ -993,105 +1009,248 @@ pub fn sgrproj_solve<T: Pixel>(
         sgrproj_box_f_r0(&mut f_r1, y, cdef_w, cdeffed, fi.cpu_feature_level);
       }
 
-      #[inline(always)]
-      fn process_line<T: Pixel>(
-        h: &mut [[f64; 2]; 2], c: &mut [f64; 2], cdeffed: &[T], input: &[T],
-        f_r1: &[u32], f_r2_ab: &[u32], cdef_w: usize,
-      ) {
-        let cdeffed_it = cdeffed[..cdef_w].iter();
-        let input_it = input[..cdef_w].iter();
-        let f_r2_ab_it = f_r2_ab[..cdef_w].iter();
-        let f_r1_it = f_r1[..cdef_w].iter();
-
-        #[derive(Debug, Copy, Clone)]
-        struct Sums {
-          h: [[i64; 2]; 2],
-          c: [i64; 2],
-        }
-
-        let sums: Sums = cdeffed_it
-          .zip(input_it)
-          .zip(f_r2_ab_it.zip(f_r1_it))
+      let f_r2_ab = f_r2_01[dy];
+      sums.add_line(
+        cdeffed[y][..cdef_w]
+          .iter()
+          .zip(&input[y][..cdef_w])
+          .zip(f_r2_ab[..cdef_w].iter().zip(&f_r1[..cdef_w]))
           .map(|((&u, &i), (&f2, &f1))| {
             let u = i32::cast_from(u) << SGRPROJ_RST_BITS;
             let s = (i32::cast_from(i) << SGRPROJ_RST_BITS) - u;
             let f2 = f2 as i32 - u;
             let f1 = f1 as i32 - u;
             (s as i64, f1 as i64, f2 as i64)
-          })
-          .fold(Sums { h: [[0; 2]; 2], c: [0; 2] }, |sums, (s, f1, f2)| {
-            let mut ret: Sums = sums;
-            ret.h[0][0] += f2 * f2;
-            ret.h[1][1] += f1 * f1;
-            ret.h[0][1] += f1 * f2;
-            ret.c[0] += f2 * s;
-            ret.c[1] += f1 * s;
-            ret
-          });
-
-        h[0][0] += sums.h[0][0] as f64;
-        h[1][1] += sums.h[1][1] as f64;
-        h[0][1] += sums.h[0][1] as f64;
-        c[0] += sums.c[0] as f64;
-        c[1] += sums.c[1] as f64;
-      }
-
-      process_line(
-        &mut h,
-        &mut c,
-        &cdeffed[y],
-        &input[y],
-        &f_r1,
-        f_r2_01[dy],
-        cdef_w,
+          }),
       );
     }
   }
 
-  // this is lifted almost in-tact from libaom
-  let n = cdef_w as f64 * cdef_h as f64;
-  h[0][0] /= n;
-  h[0][1] /= n;
-  h[1][1] /= n;
-  h[1][0] = h[0][1];
-  c[0] *= (1 << SGRPROJ_PRJ_BITS) as f64 / n;
-  c[1] *= (1 << SGRPROJ_PRJ_BITS) as f64 / n;
-  let (xq0, xq1) = if s_r2 == 0 {
-    // H matrix is now only the scalar h[1][1]
-    // C vector is now only the scalar c[1]
-    if h[1][1] == 0. {
-      (0, 0)
-    } else {
-      (0, (c[1] / h[1][1]).round() as i32)
+  sums
+}
+
+/// The least-squares sums of `sgrproj_solve`, accumulated one line at a time.
+#[derive(Debug, Default, PartialEq)]
+struct SgrprojSolveSums {
+  h: [[f64; 2]; 2],
+  c: [f64; 2],
+}
+
+impl SgrprojSolveSums {
+  /// Adds one line of `(s, f1, f2)`: the source, radius 1 and radius 2
+  /// outputs, each less the CDEF pixel, at `SGRPROJ_RST_BITS` precision.
+  #[inline(always)]
+  fn add_line(&mut self, line: impl Iterator<Item = (i64, i64, i64)>) {
+    #[derive(Debug, Copy, Clone)]
+    struct Sums {
+      h: [[i64; 2]; 2],
+      c: [i64; 2],
     }
-  } else if s_r1 == 0 {
-    // H matrix is now only the scalar h[0][0]
-    // C vector is now only the scalar c[0]
-    if h[0][0] == 0. {
-      (0, 0)
+
+    let sums: Sums =
+      line.fold(Sums { h: [[0; 2]; 2], c: [0; 2] }, |sums, (s, f1, f2)| {
+        let mut ret: Sums = sums;
+        ret.h[0][0] += f2 * f2;
+        ret.h[1][1] += f1 * f1;
+        ret.h[0][1] += f1 * f2;
+        ret.c[0] += f2 * s;
+        ret.c[1] += f1 * s;
+        ret
+      });
+
+    self.h[0][0] += sums.h[0][0] as f64;
+    self.h[1][1] += sums.h[1][1] as f64;
+    self.h[0][1] += sums.h[0][1] as f64;
+    self.c[0] += sums.c[0] as f64;
+    self.c[1] += sums.c[1] as f64;
+  }
+
+  fn solve(self, set: u8, cdef_w: usize, cdef_h: usize) -> (i8, i8) {
+    let s_r2: u32 = SGRPROJ_PARAMS_S[set as usize][0];
+    let s_r1: u32 = SGRPROJ_PARAMS_S[set as usize][1];
+    let SgrprojSolveSums { mut h, mut c } = self;
+
+    // this is lifted almost in-tact from libaom
+    let n = cdef_w as f64 * cdef_h as f64;
+    h[0][0] /= n;
+    h[0][1] /= n;
+    h[1][1] /= n;
+    h[1][0] = h[0][1];
+    c[0] *= (1 << SGRPROJ_PRJ_BITS) as f64 / n;
+    c[1] *= (1 << SGRPROJ_PRJ_BITS) as f64 / n;
+    let (xq0, xq1) = if s_r2 == 0 {
+      // H matrix is now only the scalar h[1][1]
+      // C vector is now only the scalar c[1]
+      if h[1][1] == 0. {
+        (0, 0)
+      } else {
+        (0, (c[1] / h[1][1]).round() as i32)
+      }
+    } else if s_r1 == 0 {
+      // H matrix is now only the scalar h[0][0]
+      // C vector is now only the scalar c[0]
+      if h[0][0] == 0. {
+        (0, 0)
+      } else {
+        ((c[0] / h[0][0]).round() as i32, 0)
+      }
     } else {
-      ((c[0] / h[0][0]).round() as i32, 0)
+      let det = h[0][0].mul_add(h[1][1], -h[0][1] * h[1][0]);
+      if det == 0. {
+        (0, 0)
+      } else {
+        // If scaling up dividend would overflow, instead scale down the divisor
+        let div1 = h[1][1].mul_add(c[0], -h[0][1] * c[1]);
+        let div2 = h[0][0].mul_add(c[1], -h[1][0] * c[0]);
+        ((div1 / det).round() as i32, (div2 / det).round() as i32)
+      }
+    };
+    {
+      let xqd0 =
+        clamp(xq0, SGRPROJ_XQD_MIN[0] as i32, SGRPROJ_XQD_MAX[0] as i32);
+      let xqd1 = clamp(
+        (1 << SGRPROJ_PRJ_BITS) - xqd0 - xq1,
+        SGRPROJ_XQD_MIN[1] as i32,
+        SGRPROJ_XQD_MAX[1] as i32,
+      );
+      (xqd0 as i8, xqd1 as i8)
     }
-  } else {
-    let det = h[0][0].mul_add(h[1][1], -h[0][1] * h[1][0]);
-    if det == 0. {
-      (0, 0)
-    } else {
-      // If scaling up dividend would overflow, instead scale down the divisor
-      let div1 = h[1][1].mul_add(c[0], -h[0][1] * c[1]);
-      let div2 = h[0][0].mul_add(c[1], -h[1][0] * c[0]);
-      ((div1 / det).round() as i32, (div2 / det).round() as i32)
-    }
+  }
+}
+
+/// One restoration unit of one stripe, in plane pixels, with the crop that
+/// decides which of its edges have pixels beyond them.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct LrUnit {
+  pub x: usize,
+  pub y: usize,
+  pub w: usize,
+  pub h: usize,
+  pub crop_w: usize,
+  pub crop_h: usize,
+}
+
+/// Whether `sgrproj_unit_filter` and `sgrproj_unit_solve` take this unit.
+#[inline]
+pub(crate) fn sgrproj_unit_kernels<T: Pixel>(
+  fi: &FrameInvariants<T>, unit: &LrUnit,
+) -> bool {
+  #[cfg(asm_neon)]
+  let ok = crate::asm::aarch64::lrf::sgr_supported(
+    fi.cpu_feature_level,
+    fi.sequence.bit_depth,
+    unit,
+  );
+  #[cfg(not(asm_neon))]
+  let ok = {
+    let _ = (fi, unit);
+    false
   };
+  ok
+}
+
+/// Whether `wiener_unit_filter` takes this unit.
+#[inline]
+fn wiener_unit_kernels<T: Pixel>(
+  fi: &FrameInvariants<T>, unit: &LrUnit,
+) -> bool {
+  #[cfg(asm_neon)]
+  let ok =
+    crate::asm::aarch64::lrf::wiener_supported(fi.cpu_feature_level, unit);
+  #[cfg(not(asm_neon))]
+  let ok = {
+    let _ = (fi, unit);
+    false
+  };
+  ok
+}
+
+/// `setup_integral_image` and `sgrproj_stripe_filter` for one unit, through
+/// the kernels. `cdeffed` holds the unit, `deblocked` the rows above and
+/// below it. Only for a unit `sgrproj_unit_kernels` takes.
+pub(crate) fn sgrproj_unit_filter<T: Pixel>(
+  set: u8, xqd: [i8; 2], fi: &FrameInvariants<T>, cdeffed: &Plane<T>,
+  deblocked: &Plane<T>, unit: &LrUnit, out: &mut PlaneRegionMut<'_, T>,
+) {
+  #[cfg(asm_neon)]
+  crate::asm::aarch64::lrf::sgr_filter(
+    set,
+    xqd,
+    fi.sequence.bit_depth,
+    cdeffed,
+    deblocked,
+    unit,
+    out,
+  );
+  #[cfg(not(asm_neon))]
   {
-    let xqd0 =
-      clamp(xq0, SGRPROJ_XQD_MIN[0] as i32, SGRPROJ_XQD_MAX[0] as i32);
-    let xqd1 = clamp(
-      (1 << SGRPROJ_PRJ_BITS) - xqd0 - xq1,
-      SGRPROJ_XQD_MIN[1] as i32,
-      SGRPROJ_XQD_MAX[1] as i32,
-    );
-    (xqd0 as i8, xqd1 as i8)
+    let _ = (set, xqd, fi, cdeffed, deblocked, unit, out);
+    unreachable!()
+  }
+}
+
+/// `setup_integral_image` and `sgrproj_solve` for one unit, through the
+/// kernels, with the unit's rows and the rows above it in `cdeffed`. Only
+/// for a unit `sgrproj_unit_kernels` takes.
+pub(crate) fn sgrproj_unit_solve<T: Pixel>(
+  set: u8, fi: &FrameInvariants<T>, input: &PlaneRegion<'_, T>,
+  cdeffed: &Plane<T>, unit: &LrUnit,
+) -> (i8, i8) {
+  sgrproj_unit_solve_sums(set, fi, input, cdeffed, unit)
+    .solve(set, unit.w, unit.h)
+}
+
+fn sgrproj_unit_solve_sums<T: Pixel>(
+  set: u8, fi: &FrameInvariants<T>, input: &PlaneRegion<'_, T>,
+  cdeffed: &Plane<T>, unit: &LrUnit,
+) -> SgrprojSolveSums {
+  let mut sums = SgrprojSolveSums::default();
+  #[cfg(asm_neon)]
+  crate::asm::aarch64::lrf::sgr_rows(
+    set,
+    fi.sequence.bit_depth,
+    cdeffed,
+    unit,
+    |y, cdef_row, f_r2, f_r1| {
+      let input_row = &input[y][..unit.w];
+      sums.add_line(cdef_row.iter().zip(input_row).enumerate().map(
+        |(x, (&u, &i))| {
+          let u = i32::cast_from(u) << SGRPROJ_RST_BITS;
+          let s = (i32::cast_from(i) << SGRPROJ_RST_BITS) - u;
+          let f2 = f_r2.map_or(0, |f| i32::from(f[x]));
+          let f1 = f_r1.map_or(0, |f| i32::from(f[x]));
+          (s as i64, f1 as i64, f2 as i64)
+        },
+      ));
+    },
+  );
+  #[cfg(not(asm_neon))]
+  {
+    let _ = (set, fi, input, cdeffed, unit, &mut sums);
+    unreachable!()
+  }
+  #[allow(unreachable_code)]
+  sums
+}
+
+/// `wiener_stripe_filter` for one unit through the kernels, into `out`.
+fn wiener_unit_filter<T: Pixel>(
+  coeffs: [[i8; 3]; 2], fi: &FrameInvariants<T>, cdeffed: &Plane<T>,
+  deblocked: &Plane<T>, unit: &LrUnit, out: &mut PlaneRegionMut<'_, T>,
+) {
+  #[cfg(asm_neon)]
+  crate::asm::aarch64::lrf::wiener_filter(
+    coeffs,
+    fi.sequence.bit_depth,
+    cdeffed,
+    deblocked,
+    unit,
+    out,
+  );
+  #[cfg(not(asm_neon))]
+  {
+    let _ = (coeffs, fi, cdeffed, deblocked, unit, out);
+    unreachable!()
   }
 }
 
@@ -1155,18 +1314,16 @@ fn wiener_stripe_filter<T: Pixel>(
     let n = cmp::min(7, crop_w as isize + 3 - xi as isize);
     for yi in stripe_y - 3..stripe_y + stripe_h as isize + 4 {
       let mut acc = 0;
-      let src = if yi < stripe_y {
-        let ly = cmp::max(clamp(yi, 0, crop_h as isize - 1), stripe_y - 2);
-        deblocked.row(ly)
-      } else if yi < stripe_y + stripe_h as isize {
-        let ly = clamp(yi, 0, crop_h as isize - 1);
+      // Spec get_source_sample: clamp to the plane first, then pick the
+      // source by the clamped row, so rows past the frame edges repeat the
+      // CDEF output.
+      let ly = clamp(yi, 0, crop_h as isize - 1);
+      let src = if ly < stripe_y {
+        deblocked.row(cmp::max(ly, stripe_y - 2))
+      } else if ly < stripe_y + stripe_h as isize {
         cdeffed.row(ly)
       } else {
-        let ly = cmp::min(
-          clamp(yi, 0, crop_h as isize - 1),
-          stripe_y + stripe_h as isize + 1,
-        );
-        deblocked.row(ly)
+        deblocked.row(cmp::min(ly, stripe_y + stripe_h as isize + 1))
       };
       let start = i32::cast_from(src[0]);
       let end = i32::cast_from(src[crop_w - 1]);
@@ -1541,28 +1698,76 @@ impl RestorationState {
           let ru = rp.restoration_unit_by_stripe(si, rux);
           match ru.filter {
             RestorationFilter::Wiener { coeffs } => {
-              wiener_stripe_filter(
-                coeffs,
-                fi,
+              let rows = stripe_size.min(crop_h - stripe_start_y as usize);
+              let unit = LrUnit {
+                x,
+                y: stripe_start_y as usize,
+                w: size,
+                h: rows,
                 crop_w,
                 crop_h,
-                size,
-                stripe_size,
-                x,
-                stripe_start_y,
-                &out.planes[pli],
-                &pre_cdef.planes[pli],
-                &mut stripe_out,
-                stripe_start_y,
-              );
-              filtered.push((
-                x,
-                size,
-                stripe_size.min(crop_h - stripe_start_y as usize),
-              ));
+              };
+              if wiener_unit_kernels(fi, &unit) {
+                wiener_unit_filter(
+                  coeffs,
+                  fi,
+                  &out.planes[pli],
+                  &pre_cdef.planes[pli],
+                  &unit,
+                  &mut stripe_out.region_mut(Area::Rect {
+                    x: x as isize,
+                    y: 0,
+                    width: size,
+                    height: rows,
+                  }),
+                );
+              } else {
+                wiener_stripe_filter(
+                  coeffs,
+                  fi,
+                  crop_w,
+                  crop_h,
+                  size,
+                  stripe_size,
+                  x,
+                  stripe_start_y,
+                  &out.planes[pli],
+                  &pre_cdef.planes[pli],
+                  &mut stripe_out,
+                  stripe_start_y,
+                );
+              }
+              filtered.push((x, size, rows));
             }
             RestorationFilter::Sgrproj { set, xqd } => {
               if !fi.sequence.enable_cdef {
+                continue;
+              }
+
+              let unit = LrUnit {
+                x,
+                y: stripe_start_y as usize,
+                w: size,
+                h: stripe_size,
+                crop_w,
+                crop_h,
+              };
+              if sgrproj_unit_kernels(fi, &unit) {
+                sgrproj_unit_filter(
+                  set,
+                  xqd,
+                  fi,
+                  &out.planes[pli],
+                  &pre_cdef.planes[pli],
+                  &unit,
+                  &mut stripe_out.region_mut(Area::Rect {
+                    x: x as isize,
+                    y: 0,
+                    width: size,
+                    height: stripe_size,
+                  }),
+                );
+                filtered.push((x, size, stripe_size));
                 continue;
               }
 
@@ -1612,5 +1817,363 @@ impl RestorationState {
         }
       }
     }
+  }
+}
+
+#[cfg(all(test, asm_neon))]
+mod neon_test {
+  use super::*;
+  use crate::api::EncoderConfig;
+  use crate::color::ChromaSampling;
+  use crate::encoder::Sequence;
+  use std::sync::Arc;
+
+  fn invariants<T: Pixel>(bit_depth: usize) -> FrameInvariants<T> {
+    let config = Arc::new(EncoderConfig {
+      width: 64,
+      height: 64,
+      bit_depth,
+      chroma_sampling: ChromaSampling::Cs420,
+      ..Default::default()
+    });
+    let sequence = Sequence::new(&config);
+    FrameInvariants::new(config, Arc::new(sequence))
+  }
+
+  struct Rng(u64);
+
+  impl Rng {
+    fn next(&mut self) -> u32 {
+      self.0 ^= self.0 << 13;
+      self.0 ^= self.0 >> 7;
+      self.0 ^= self.0 << 17;
+      (self.0 >> 32) as u32
+    }
+
+    fn range(&mut self, lo: i32, hi: i32) -> i32 {
+      lo + (self.next() % (hi - lo + 1) as u32) as i32
+    }
+  }
+
+  /// A plane of `w` by `h` with real pixels on every side: a slow gradient
+  /// with noise whose amplitude varies from flat to full range.
+  fn plane<T: Pixel>(
+    rng: &mut Rng, w: usize, h: usize, bit_depth: usize,
+  ) -> Plane<T> {
+    let max = (1 << bit_depth) - 1;
+    let amp = [max, 16 << (bit_depth - 8), 2 << (bit_depth - 8), 0]
+      [rng.next() as usize % 4];
+    let mut p = Plane::new(w, h, 0, 0, 32, 32);
+    let stride = p.cfg.stride;
+    for (i, v) in p.data.iter_mut().enumerate() {
+      let (x, y) = ((i % stride) as i32, (i / stride) as i32);
+      let base = ((x + 2 * y) * 7) & max;
+      *v = T::cast_from(clamp(base + rng.range(-amp, amp), 0, max));
+    }
+    p
+  }
+
+  /// A unit of `w` by `h` with the given LR_HAVE_* edges. The planes reach
+  /// 16 pixels past the crop on both far sides, so pixels outside the crop
+  /// exist and must be ignored.
+  fn unit(w: usize, h: usize, edges: usize) -> LrUnit {
+    let x = if edges & 1 != 0 { 64 } else { 0 };
+    let y = if edges & 4 != 0 { 64 } else { 0 };
+    let crop_w = x + w + if edges & 2 != 0 { 16 } else { 0 };
+    let crop_h = y + h + if edges & 8 != 0 { 16 } else { 0 };
+    LrUnit { x, y, w, h, crop_w, crop_h }
+  }
+
+  const WIDTHS: [usize; 12] =
+    [1, 7, 8, 16, 31, 32, 64, 100, 128, 200, 256, 383];
+
+  fn wiener<T: Pixel>(bit_depth: usize, seed: u64) {
+    let fi = invariants::<T>(bit_depth);
+    let mut rng = Rng(seed);
+    for edges in 0..16 {
+      for &w in &WIDTHS {
+        for h in [64, 56, 32, 28, 13, 2, 1] {
+          let unit = unit(w, h, edges);
+          if h < 16 && edges & 8 != 0 {
+            // Stripes with rows below them are 28 rows or more.
+            assert!(!wiener_unit_kernels(&fi, &unit));
+            continue;
+          }
+          assert!(wiener_unit_kernels(&fi, &unit));
+          for taps in 0..5 {
+            let mut rand = || {
+              std::array::from_fn(|i| {
+                rng.range(WIENER_TAPS_MIN[i] as i32, WIENER_TAPS_MAX[i] as i32)
+                  as i8
+              })
+            };
+            let mut coeffs: [[i8; 3]; 2] = [rand(), rand()];
+            match taps {
+              1 => {
+                coeffs[0][0] = 0;
+                coeffs[1][0] = 0;
+              }
+              2 => {
+                coeffs[0][0] = 0;
+                coeffs[1][0] =
+                  if coeffs[1][0] == 0 { 1 } else { coeffs[1][0] };
+              }
+              3 => coeffs = [WIENER_TAPS_MIN, WIENER_TAPS_MIN],
+              4 => coeffs = [WIENER_TAPS_MAX, WIENER_TAPS_MAX],
+              _ => {}
+            }
+            let cdef = plane::<T>(
+              &mut rng,
+              unit.crop_w + 16,
+              unit.crop_h + 16,
+              bit_depth,
+            );
+            let deblocked = plane::<T>(
+              &mut rng,
+              unit.crop_w + 16,
+              unit.crop_h + 16,
+              bit_depth,
+            );
+            let mut expect = Plane::new(unit.crop_w, h, 0, 0, 0, 0);
+            wiener_stripe_filter(
+              coeffs,
+              &fi,
+              unit.crop_w,
+              unit.crop_h,
+              w,
+              h,
+              unit.x,
+              unit.y as isize,
+              &cdef,
+              &deblocked,
+              &mut expect,
+              unit.y as isize,
+            );
+            let mut got = Plane::new(unit.crop_w, h, 0, 0, 0, 0);
+            wiener_unit_filter(
+              coeffs,
+              &fi,
+              &cdef,
+              &deblocked,
+              &unit,
+              &mut got.region_mut(Area::Rect {
+                x: unit.x as isize,
+                y: 0,
+                width: w,
+                height: h,
+              }),
+            );
+            for r in 0..h {
+              assert_eq!(
+                &expect.row(r as isize)[unit.x..unit.x + w],
+                &got.row(r as isize)[unit.x..unit.x + w],
+                "{bit_depth}-bit wiener {coeffs:?} {unit:?} row {r}"
+              );
+            }
+          }
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn wiener_8bit() {
+    wiener::<u8>(8, 0x1234_5678_9abc_def1);
+  }
+
+  #[test]
+  fn wiener_10bit() {
+    wiener::<u16>(10, 0x2345_6789_abcd_ef12);
+  }
+
+  #[test]
+  fn wiener_12bit() {
+    wiener::<u16>(12, 0x3456_789a_bcde_f123);
+  }
+
+  fn sgr_filter<T: Pixel>(bit_depth: usize, seed: u64) {
+    let fi = invariants::<T>(bit_depth);
+    let mut rng = Rng(seed);
+    let mut buf = IntegralImageBuffer::zeroed(STRIPE_IMAGE_SIZE);
+    for set in 0..16u8 {
+      for edges in 0..16 {
+        for w in [1, 8, 31, 32, 64, 100, 128, 256, 383] {
+          for h in [64, 56, 32, 28, 16, 2, 1, 13, 63] {
+            let unit = unit(w, h, edges);
+            if h & 1 == 1 && edges & 8 != 0 {
+              // A stripe with rows below it always has even height.
+              assert!(!sgrproj_unit_kernels(&fi, &unit));
+              continue;
+            }
+            if h < 16 && edges & 8 != 0 {
+              // Stripes with rows below them are 28 rows or more.
+              assert!(!sgrproj_unit_kernels(&fi, &unit));
+              continue;
+            }
+            assert!(sgrproj_unit_kernels(&fi, &unit));
+            // A set without the radius 2 filter has xqd[0] = 0: the decoder
+            // sets it, and sgrproj_solve returns it.
+            let xqd0 = if SGRPROJ_PARAMS_S[set as usize][0] == 0 {
+              0
+            } else {
+              rng.range(SGRPROJ_XQD_MIN[0] as i32, SGRPROJ_XQD_MAX[0] as i32)
+                as i8
+            };
+            let xqd = [
+              xqd0,
+              rng.range(SGRPROJ_XQD_MIN[1] as i32, SGRPROJ_XQD_MAX[1] as i32)
+                as i8,
+            ];
+            let cdef = plane::<T>(
+              &mut rng,
+              unit.crop_w + 16,
+              unit.crop_h + 16,
+              bit_depth,
+            );
+            let deblocked = plane::<T>(
+              &mut rng,
+              unit.crop_w + 16,
+              unit.crop_h + 16,
+              bit_depth,
+            );
+            let po = PlaneOffset { x: unit.x as isize, y: unit.y as isize };
+            let area =
+              Area::Rect { x: unit.x as isize, y: 0, width: w, height: h };
+            setup_integral_image(
+              &mut buf,
+              STRIPE_IMAGE_STRIDE,
+              unit.crop_w - unit.x,
+              unit.crop_h - unit.y,
+              w,
+              h,
+              &cdef.slice(po),
+              &deblocked.slice(po),
+            );
+            let mut expect = Plane::new(unit.crop_w, h, 0, 0, 0, 0);
+            sgrproj_stripe_filter(
+              set,
+              xqd,
+              &fi,
+              &buf,
+              STRIPE_IMAGE_STRIDE,
+              &cdef.slice(po),
+              &mut expect.region_mut(area),
+            );
+            let mut got = Plane::new(unit.crop_w, h, 0, 0, 0, 0);
+            sgrproj_unit_filter(
+              set,
+              xqd,
+              &fi,
+              &cdef,
+              &deblocked,
+              &unit,
+              &mut got.region_mut(area),
+            );
+            for r in 0..h {
+              assert_eq!(
+                &expect.row(r as isize)[unit.x..unit.x + w],
+                &got.row(r as isize)[unit.x..unit.x + w],
+                "{bit_depth}-bit sgr set {set} xqd {xqd:?} {unit:?} row {r}"
+              );
+            }
+          }
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn sgr_filter_8bit() {
+    sgr_filter::<u8>(8, 0x4567_89ab_cdef_1234);
+  }
+
+  #[test]
+  fn sgr_filter_10bit() {
+    sgr_filter::<u16>(10, 0x5678_9abc_def1_2345);
+  }
+
+  #[test]
+  fn sgr_12bit_stays_on_rust() {
+    let fi = invariants::<u16>(12);
+    for edges in 0..16 {
+      assert!(!sgrproj_unit_kernels(&fi, &unit(64, 64, edges)));
+    }
+  }
+
+  /// The encoder search: a unit with no pixels used right of or below it,
+  /// the CDEF output standing in for the rows above.
+  fn sgr_solve<T: Pixel>(bit_depth: usize, seed: u64) {
+    let fi = invariants::<T>(bit_depth);
+    let mut rng = Rng(seed);
+    let mut buf = IntegralImageBuffer::zeroed(SOLVE_IMAGE_SIZE);
+    for set in 0..16u8 {
+      for edges in [0, 1, 4, 5] {
+        for w in [1, 8, 31, 32, 64, 100, 128, 256] {
+          for h in [256, 128, 64, 37, 32, 2, 1] {
+            let unit = unit(w, h, edges);
+            assert!(sgrproj_unit_kernels(&fi, &unit));
+            let cdef = plane::<T>(
+              &mut rng,
+              unit.crop_w + 16,
+              unit.crop_h + 16,
+              bit_depth,
+            );
+            let input = plane::<T>(
+              &mut rng,
+              unit.crop_w + 16,
+              unit.crop_h + 16,
+              bit_depth,
+            );
+            let po = PlaneOffset { x: unit.x as isize, y: unit.y as isize };
+            let region = input.region(Area::StartingAt { x: po.x, y: po.y });
+            setup_integral_image(
+              &mut buf,
+              SOLVE_IMAGE_STRIDE,
+              w,
+              h,
+              w,
+              h,
+              &cdef.slice(po),
+              &cdef.slice(po),
+            );
+            let mut expect = sgrproj_solve_sums(
+              set,
+              &fi,
+              &buf,
+              &region,
+              &cdef.slice(po),
+              w,
+              h,
+            );
+            if SGRPROJ_PARAMS_S[set as usize][0] == 0 {
+              // Without the radius 2 filter, sgrproj_solve reads only the
+              // radius 1 sums. Its radius 2 sums on odd rows use the row
+              // above, which the kernels do not reproduce.
+              expect.h[0] = [0.; 2];
+              expect.c[0] = 0.;
+            }
+            let got = sgrproj_unit_solve_sums(set, &fi, &region, &cdef, &unit);
+            assert_eq!(
+              expect, got,
+              "{bit_depth}-bit solve set {set} {unit:?}"
+            );
+            assert_eq!(
+              sgrproj_solve(set, &fi, &buf, &region, &cdef.slice(po), w, h),
+              sgrproj_unit_solve(set, &fi, &region, &cdef, &unit),
+            );
+          }
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn sgr_solve_8bit() {
+    sgr_solve::<u8>(8, 0x6789_abcd_ef12_3456);
+  }
+
+  #[test]
+  fn sgr_solve_10bit() {
+    sgr_solve::<u16>(10, 0x789a_bcde_f123_4567);
   }
 }
