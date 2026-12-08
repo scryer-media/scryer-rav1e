@@ -13,6 +13,7 @@
 //! energy of the source and of the reconstruction, so the encoder keeps
 //! texture and grain instead of smoothing it away.
 
+use crate::cpu_features::CpuFeatureLevel;
 use crate::frame::Frame;
 use crate::tiling::PlaneRegion;
 use crate::util::{CastFromPrimitive, Pixel};
@@ -129,12 +130,67 @@ fn load<T: Pixel, const N: usize>(
   })
 }
 
-fn energy_4x4<T: Pixel>(r: &PlaneRegion<'_, T>, x: usize, y: usize) -> i32 {
-  energy_4x4_rows(&load(r, x, y))
+cfg_if::cfg_if! {
+  if #[cfg(asm_neon)] {
+    use crate::asm::aarch64::psy as simd;
+  } else if #[cfg(nasm_x86_64)] {
+    use crate::asm::x86::psy as simd;
+  } else {
+    /// No vector kernels: every energy is the scalar one.
+    mod simd {
+      use super::*;
+      #[inline(always)]
+      pub fn energy_4x4<T: Pixel>(
+        _: &PlaneRegion<'_, T>, _: usize, _: usize, _: usize, _: CpuFeatureLevel,
+      ) -> Option<i32> {
+        None
+      }
+      #[inline(always)]
+      pub fn energy_8x8<T: Pixel>(
+        _: &PlaneRegion<'_, T>, _: usize, _: usize, _: usize, _: CpuFeatureLevel,
+      ) -> Option<i32> {
+        None
+      }
+      #[inline(always)]
+      pub fn energy_8x8_x2<T: Pixel>(
+        _: &PlaneRegion<'_, T>, _: usize, _: usize, _: usize, _: CpuFeatureLevel,
+      ) -> Option<[i32; 2]> {
+        None
+      }
+    }
+  }
 }
 
-fn energy_8x8<T: Pixel>(r: &PlaneRegion<'_, T>, x: usize, y: usize) -> i32 {
-  energy_8x8_rows(&load(r, x, y))
+/// AC energy of the 4x4 block at (`x`, `y`). The scalar transform is the
+/// fallback where no vector kernel covers the CPU and bit depth.
+#[inline(always)]
+fn energy_4x4<T: Pixel>(
+  r: &PlaneRegion<'_, T>, x: usize, y: usize, bit_depth: usize,
+  cpu: CpuFeatureLevel,
+) -> i32 {
+  simd::energy_4x4(r, x, y, bit_depth, cpu)
+    .unwrap_or_else(|| energy_4x4_rows(&load(r, x, y)))
+}
+
+/// AC energy of the 8x8 block at (`x`, `y`).
+#[inline(always)]
+fn energy_8x8<T: Pixel>(
+  r: &PlaneRegion<'_, T>, x: usize, y: usize, bit_depth: usize,
+  cpu: CpuFeatureLevel,
+) -> i32 {
+  simd::energy_8x8(r, x, y, bit_depth, cpu)
+    .unwrap_or_else(|| energy_8x8_rows(&load(r, x, y)))
+}
+
+/// AC energies of the 8x8 blocks at (`x`, `y`) and (`x + 8`, `y`).
+#[inline(always)]
+fn energy_8x8_x2<T: Pixel>(
+  r: &PlaneRegion<'_, T>, x: usize, y: usize, bit_depth: usize,
+  cpu: CpuFeatureLevel,
+) -> [i32; 2] {
+  simd::energy_8x8_x2(r, x, y, bit_depth, cpu).unwrap_or_else(|| {
+    [energy_8x8_rows(&load(r, x, y)), energy_8x8_rows(&load(r, x + 8, y))]
+  })
 }
 
 /// The AC energies of one source plane on the 4x4 and 8x8 grids, so that
@@ -153,19 +209,25 @@ pub struct PlaneEnergy {
 impl PlaneEnergy {
   /// Energies of every whole 4x4 and 8x8 block of the `w`x`h` plane.
   pub fn new<T: Pixel>(
-    plane: &PlaneRegion<'_, T>, w: usize, h: usize,
+    plane: &PlaneRegion<'_, T>, w: usize, h: usize, bit_depth: usize,
+    cpu: CpuFeatureLevel,
   ) -> Self {
     let (cols4, rows4, cols8, rows8) = (w / 4, h / 4, w / 8, h / 8);
     let mut e4 = Vec::with_capacity(cols4 * rows4);
     for y in 0..rows4 {
       for x in 0..cols4 {
-        e4.push(energy_4x4(plane, x * 4, y * 4));
+        e4.push(energy_4x4(plane, x * 4, y * 4, bit_depth, cpu));
       }
     }
     let mut e8 = Vec::with_capacity(cols8 * rows8);
     for y in 0..rows8 {
-      for x in 0..cols8 {
-        e8.push(energy_8x8(plane, x * 8, y * 8));
+      let mut x = 0;
+      while x + 2 <= cols8 {
+        e8.extend(energy_8x8_x2(plane, x * 8, y * 8, bit_depth, cpu));
+        x += 2;
+      }
+      if x < cols8 {
+        e8.push(energy_8x8(plane, x * 8, y * 8, bit_depth, cpu));
       }
     }
     Self {
@@ -198,7 +260,9 @@ pub struct SourceEnergy {
 }
 
 impl SourceEnergy {
-  pub fn new<T: Pixel>(frame: &Frame<T>, planes: usize) -> Self {
+  pub fn new<T: Pixel>(
+    frame: &Frame<T>, planes: usize, bit_depth: usize, cpu: CpuFeatureLevel,
+  ) -> Self {
     Self {
       planes: frame.planes[..planes]
         .iter()
@@ -207,6 +271,8 @@ impl SourceEnergy {
             &PlaneRegion::new_from_plane(p),
             p.cfg.width,
             p.cfg.height,
+            bit_depth,
+            cpu,
           )
         })
         .collect(),
@@ -227,21 +293,29 @@ impl SourceEnergy {
 pub fn psy_energy_gap<T: Pixel>(
   src: &PlaneRegion<'_, T>, rec: &PlaneRegion<'_, T>, x0: usize, y0: usize,
   w: usize, h: usize, bit_depth: usize, src_energy: Option<&PlaneEnergy>,
+  cpu: CpuFeatureLevel,
 ) -> u64 {
   let ox = src.rect().x as usize + x0;
   let oy = src.rect().y as usize + y0;
   let src4 = |x: usize, y: usize| {
     src_energy
       .and_then(|e| e.get4(ox + x, oy + y))
-      .unwrap_or_else(|| energy_4x4(src, x0 + x, y0 + y))
+      .unwrap_or_else(|| energy_4x4(src, x0 + x, y0 + y, bit_depth, cpu))
   };
   let src8 = |x: usize, y: usize| {
     src_energy
       .and_then(|e| e.get8(ox + x, oy + y))
-      .unwrap_or_else(|| energy_8x8(src, x0 + x, y0 + y))
+      .unwrap_or_else(|| energy_8x8(src, x0 + x, y0 + y, bit_depth, cpu))
+  };
+  let src8_x2 = |x: usize, y: usize| {
+    let cached = src_energy.and_then(|e| {
+      Some([e.get8(ox + x, oy + y)?, e.get8(ox + x + 8, oy + y)?])
+    });
+    cached
+      .unwrap_or_else(|| energy_8x8_x2(src, x0 + x, y0 + y, bit_depth, cpu))
   };
   let gap_4x4 = |x: usize, y: usize| -> u64 {
-    src4(x, y).abs_diff(energy_4x4(rec, x0 + x, y0 + y)) as u64
+    src4(x, y).abs_diff(energy_4x4(rec, x0 + x, y0 + y, bit_depth, cpu)) as u64
   };
 
   let mut gap = 0u64;
@@ -249,8 +323,17 @@ pub fn psy_energy_gap<T: Pixel>(
     let w8 = w & !7;
     let h8 = h & !7;
     for y in (0..h8).step_by(8) {
-      for x in (0..w8).step_by(8) {
-        gap += src8(x, y).abs_diff(energy_8x8(rec, x0 + x, y0 + y)) as u64;
+      // Two blocks at a time, then the last one of an odd count.
+      let mut x = 0;
+      while x + 16 <= w8 {
+        let s = src8_x2(x, y);
+        let r = energy_8x8_x2(rec, x0 + x, y0 + y, bit_depth, cpu);
+        gap += s[0].abs_diff(r[0]) as u64 + s[1].abs_diff(r[1]) as u64;
+        x += 16;
+      }
+      if x < w8 {
+        let r = energy_8x8(rec, x0 + x, y0 + y, bit_depth, cpu);
+        gap += src8(x, y).abs_diff(r) as u64;
       }
     }
     // Strips left over at a frame edge.
@@ -290,6 +373,10 @@ mod test {
   use crate::frame::Plane;
   use crate::tiling::Rect;
 
+  fn cpu() -> CpuFeatureLevel {
+    CpuFeatureLevel::default()
+  }
+
   fn plane<T: Pixel>(
     w: usize, h: usize, f: impl Fn(usize, usize) -> u16,
   ) -> Plane<T> {
@@ -316,9 +403,10 @@ mod test {
     let rect = Rect { x: 0, y: 0, width: 16, height: 16 };
     let src = PlaneRegion::new(&s, rect);
     let rec = PlaneRegion::new(&r, rect);
-    let direct = psy_energy_gap(&src, &rec, 0, 0, w, h, bd, None);
-    let energy = PlaneEnergy::new(&src, 16, 16);
-    let cached = psy_energy_gap(&src, &rec, 0, 0, w, h, bd, Some(&energy));
+    let direct = psy_energy_gap(&src, &rec, 0, 0, w, h, bd, None, cpu());
+    let energy = PlaneEnergy::new(&src, 16, 16, bd, cpu());
+    let cached =
+      psy_energy_gap(&src, &rec, 0, 0, w, h, bd, Some(&energy), cpu());
     assert_eq!(direct, cached);
     direct
   }
@@ -439,7 +527,8 @@ mod test {
     let s: Plane<u16> = plane(40, 28, |x, y| src_px(x, y) * 4);
     let r: Plane<u16> = plane(40, 28, |x, y| rec_px(x, y) * 4);
     let full = Rect { x: 0, y: 0, width: 40, height: 28 };
-    let energy = PlaneEnergy::new(&PlaneRegion::new(&s, full), 40, 28);
+    let energy =
+      PlaneEnergy::new(&PlaneRegion::new(&s, full), 40, 28, 10, cpu());
     // Aligned and unaligned areas, including edge strips.
     for &(x, y, w, h) in &[
       (0, 0, 16, 16),
@@ -453,8 +542,8 @@ mod test {
       let src = PlaneRegion::new(&s, rect);
       let rec = PlaneRegion::new(&r, rect);
       assert_eq!(
-        psy_energy_gap(&src, &rec, 0, 0, w, h, 10, None),
-        psy_energy_gap(&src, &rec, 0, 0, w, h, 10, Some(&energy)),
+        psy_energy_gap(&src, &rec, 0, 0, w, h, 10, None, cpu()),
+        psy_energy_gap(&src, &rec, 0, 0, w, h, 10, Some(&energy), cpu()),
         "area {x},{y} {w}x{h}"
       );
     }
@@ -480,12 +569,13 @@ mod test {
       (30, 6),
       (7, 7),
     ] {
-      let whole = psy_energy_gap(&src, &rec, 4, 4, w, h, 8, None);
+      let whole = psy_energy_gap(&src, &rec, 4, 4, w, h, 8, None, cpu());
       let mut parts = 0;
       for y in (0..h).step_by(8) {
         for x in (0..w).step_by(8) {
           let (bw, bh) = ((w - x).min(8), (h - y).min(8));
-          parts += psy_energy_gap(&src, &rec, 4 + x, 4 + y, bw, bh, 8, None);
+          parts +=
+            psy_energy_gap(&src, &rec, 4 + x, 4 + y, bw, bh, 8, None, cpu());
         }
       }
       assert_eq!(whole, parts, "{w}x{h}");
@@ -514,7 +604,10 @@ mod test {
     let s: Plane<u8> = plane(16, 16, src_px);
     let rect = Rect { x: 0, y: 0, width: 16, height: 16 };
     let region = PlaneRegion::new(&s, rect);
-    assert_eq!(psy_energy_gap(&region, &region, 0, 0, 16, 16, 8, None), 0);
+    assert_eq!(
+      psy_energy_gap(&region, &region, 0, 0, 16, 16, 8, None, cpu()),
+      0
+    );
   }
 
   #[test]
@@ -526,6 +619,183 @@ mod test {
     // The reference full distortion of the 16x16 test blocks.
     assert_eq!(psy_distortion(1145, 0.6), 687);
     assert_eq!(psy_distortion(18344, 0.3), 5503);
+  }
+
+  /// A plane of samples at `bit_depth` in one of several patterns:
+  /// full-range noise, flat black and white, checkerboards, stripes and
+  /// noise pinned to the extremes.
+  fn pattern<T: Pixel>(
+    w: usize, h: usize, bit_depth: usize, kind: usize, seed: u32,
+  ) -> Plane<T> {
+    let max = (1u32 << bit_depth) - 1;
+    let mut state = seed.wrapping_mul(0x9e37_79b9) | 1;
+    let mut cells = vec![0u16; w * h];
+    for (i, c) in cells.iter_mut().enumerate() {
+      state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+      let n = state >> 8;
+      let (x, y) = (i % w, i / w);
+      let v = match kind {
+        0 => n % (max + 1),
+        1 => 0,
+        2 => max,
+        3 => max * ((x + y) as u32 & 1),
+        4 => max * (y as u32 & 1),
+        5 => max * (x as u32 & 1),
+        6 => max - n % 4,
+        _ => max * (n & 1),
+      };
+      *c = v as u16;
+    }
+    plane(w, h, |x, y| cells[y * w + x])
+  }
+
+  const PATTERNS: usize = 8;
+
+  fn kernels_match_scalar<T: Pixel>(bit_depth: usize) {
+    let (w, h) = (40, 36);
+    for kind in 0..PATTERNS {
+      let p: Plane<T> = pattern(w, h, bit_depth, kind, kind as u32 + 7);
+      let r = PlaneRegion::new(&p, Rect { x: 0, y: 0, width: w, height: h });
+      // Every offset, so unaligned rows and columns are covered.
+      for y in 0..=h - 4 {
+        for x in 0..=w - 4 {
+          assert_eq!(
+            energy_4x4(&r, x, y, bit_depth, cpu()),
+            energy_4x4_rows(&load(&r, x, y)),
+            "4x4 at {x},{y}, pattern {kind}, {bit_depth}-bit"
+          );
+        }
+      }
+      for y in 0..=h - 8 {
+        for x in 0..=w - 8 {
+          let scalar = energy_8x8_rows(&load(&r, x, y));
+          assert_eq!(
+            energy_8x8(&r, x, y, bit_depth, cpu()),
+            scalar,
+            "8x8 at {x},{y}, pattern {kind}, {bit_depth}-bit"
+          );
+          if x + 16 <= w {
+            let next = energy_8x8_rows(&load(&r, x + 8, y));
+            assert_eq!(
+              energy_8x8_x2(&r, x, y, bit_depth, cpu()),
+              [scalar, next],
+              "8x8 pair at {x},{y}, pattern {kind}, {bit_depth}-bit"
+            );
+          }
+        }
+      }
+    }
+  }
+
+  // The comparisons above check vector kernels only where they run.
+  #[cfg(asm_neon)]
+  #[test]
+  fn neon_kernels_cover_8bit_and_high_bit_depth() {
+    let p8: Plane<u8> = pattern(16, 8, 8, 0, 1);
+    let p16: Plane<u16> = pattern(16, 8, 10, 0, 1);
+    let rect = Rect { x: 0, y: 0, width: 16, height: 8 };
+    let (r8, r16) =
+      (PlaneRegion::new(&p8, rect), PlaneRegion::new(&p16, rect));
+    let neon = CpuFeatureLevel::NEON;
+    assert!(simd::energy_4x4(&r8, 0, 0, 8, neon).is_some());
+    assert!(simd::energy_8x8(&r8, 0, 0, 8, neon).is_some());
+    assert!(simd::energy_8x8_x2(&r8, 0, 0, 8, neon).is_some());
+    assert!(simd::energy_4x4(&r16, 0, 0, 10, neon).is_some());
+    assert!(simd::energy_8x8(&r16, 0, 0, 10, neon).is_some());
+    assert!(simd::energy_8x8_x2(&r16, 0, 0, 10, neon).is_some());
+    assert!(simd::energy_4x4(&r16, 0, 0, 12, neon).is_some());
+    // 12-bit 8x8 sums overflow the 16-bit stages: scalar.
+    assert!(simd::energy_8x8(&r16, 0, 0, 12, neon).is_none());
+    assert!(simd::energy_8x8(&r8, 0, 0, 8, CpuFeatureLevel::RUST).is_none());
+    assert!(cpu() >= neon, "the comparisons need the NEON kernels");
+  }
+
+  #[test]
+  fn kernels_match_scalar_energies_8bit() {
+    kernels_match_scalar::<u8>(8);
+  }
+
+  #[test]
+  fn kernels_match_scalar_energies_10bit() {
+    kernels_match_scalar::<u16>(10);
+  }
+
+  #[test]
+  fn kernels_match_scalar_energies_12bit() {
+    kernels_match_scalar::<u16>(12);
+  }
+
+  fn kernel_gaps_match_scalar<T: Pixel>(bit_depth: usize) {
+    const SIZE: usize = 136;
+    const SIDES: [usize; 9] = [4, 8, 12, 16, 24, 32, 64, 100, 128];
+    let full = Rect { x: 0, y: 0, width: SIZE, height: SIZE };
+    for kind in 0..PATTERNS {
+      let s: Plane<T> = pattern(SIZE, SIZE, bit_depth, kind, 3 * kind as u32);
+      let r: Plane<T> = pattern(
+        SIZE,
+        SIZE,
+        bit_depth,
+        (kind + 3) % PATTERNS,
+        5 * kind as u32 + 1,
+      );
+      let (src, rec) =
+        (PlaneRegion::new(&s, full), PlaneRegion::new(&r, full));
+      let fast = PlaneEnergy::new(&src, SIZE, SIZE, bit_depth, cpu());
+      let slow =
+        PlaneEnergy::new(&src, SIZE, SIZE, bit_depth, CpuFeatureLevel::RUST);
+      assert_eq!(fast.e4, slow.e4, "4x4 source energies, {bit_depth}-bit");
+      assert_eq!(fast.e8, slow.e8, "8x8 source energies, {bit_depth}-bit");
+      for &w in &SIDES {
+        for &h in &SIDES {
+          // Aligned, 4-aligned and unaligned origins.
+          for &(x0, y0) in &[(0, 0), (8, 4), (4, 8), (3, 5)] {
+            let scalar = psy_energy_gap(
+              &src,
+              &rec,
+              x0,
+              y0,
+              w,
+              h,
+              bit_depth,
+              None,
+              CpuFeatureLevel::RUST,
+            );
+            for energy in [None, Some(&fast)] {
+              assert_eq!(
+                psy_energy_gap(
+                  &src,
+                  &rec,
+                  x0,
+                  y0,
+                  w,
+                  h,
+                  bit_depth,
+                  energy,
+                  cpu()
+                ),
+                scalar,
+                "{w}x{h} at {x0},{y0}, pattern {kind}, {bit_depth}-bit"
+              );
+            }
+          }
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn kernel_gaps_match_scalar_8bit() {
+    kernel_gaps_match_scalar::<u8>(8);
+  }
+
+  #[test]
+  fn kernel_gaps_match_scalar_10bit() {
+    kernel_gaps_match_scalar::<u16>(10);
+  }
+
+  #[test]
+  fn kernel_gaps_match_scalar_12bit() {
+    kernel_gaps_match_scalar::<u16>(12);
   }
 
   #[test]

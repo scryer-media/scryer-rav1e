@@ -5512,8 +5512,12 @@ pub fn encode_frame<T: Pixel>(
   if fi.config.psy_rd {
     let planes =
       if fi.sequence.chroma_sampling == ChromaSampling::Cs400 { 1 } else { 3 };
-    fi.psy_source =
-      Some(Arc::new(crate::ac_bias::SourceEnergy::new(&fs.input, planes)));
+    fi.psy_source = Some(Arc::new(crate::ac_bias::SourceEnergy::new(
+      &fs.input,
+      planes,
+      fi.sequence.bit_depth,
+      fi.cpu_feature_level,
+    )));
   }
   // After variance boost, so the statistics key to the final base quantizer.
   if fi.config.coeff_opt {
