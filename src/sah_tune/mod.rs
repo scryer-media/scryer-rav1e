@@ -55,6 +55,20 @@ pub fn deblock_sharpness(config: &EncoderConfig) -> u8 {
   }
 }
 
+/// Weight of the mode decision lambda, in 1/128, for a frame coded at
+/// `base_q_idx`, or `None` where the lambda keeps its weight.
+// SAH: svt_aom_sig_deriv_mode_decision_config_default (lambda_weight)
+pub(crate) fn lambda_weight(base_q_idx: u8, intra: bool) -> Option<u64> {
+  // SAH: clamp_qp. Constant quality allows picture qp 0 to 63.
+  let picture_qp = ((u32::from(base_q_idx) + 2) >> 2).min(63);
+  match picture_qp {
+    62.. if !intra => Some(300),
+    56.. => Some(175),
+    16.. => Some(150),
+    _ => None,
+  }
+}
+
 /// Chroma quantizer deltas `[u_dc, u_ac, v_dc, v_ac]`, relative to the
 /// frame's base quantizer index `qindex`.
 // SAH: svt_av1_rc_calc_qindex_crf_cqp (chroma qindex block)
@@ -221,6 +235,25 @@ mod test {
     TxType::V_FLIPADST,
     TxType::H_FLIPADST,
   ];
+
+  #[test]
+  fn lambda_weight_follows_picture_qp() {
+    // Picture qp is (qindex + 2) / 4, at most 63.
+    for (qindex, intra, expected) in [
+      (0, false, None),
+      (61, false, None),
+      (62, false, Some(150)),
+      (221, true, Some(150)),
+      (222, true, Some(175)),
+      (245, false, Some(175)),
+      (246, true, Some(175)),
+      (246, false, Some(300)),
+      (255, false, Some(300)),
+      (255, true, Some(175)),
+    ] {
+      assert_eq!(lambda_weight(qindex, intra), expected, "qindex {qindex}");
+    }
+  }
 
   #[test]
   fn chroma_delta_q_matches_reference() {
