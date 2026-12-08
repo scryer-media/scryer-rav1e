@@ -171,6 +171,7 @@ fn estimate_luma<T: Pixel>(
           IntraParam::AngleDelta(0),
           rdo_type,
           pixel,
+          None,
           (!pixel).then_some(&mut block_sse),
         );
         let r = ((w.tell_frac() - tell) << 6) as u32;

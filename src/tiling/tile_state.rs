@@ -71,6 +71,7 @@ pub struct TileStateMut<'a, T: Pixel> {
   pub(crate) lr_scratch: LrScratch<T>,
   pub inter_compound_buffers: InterCompoundBuffers,
   pub(crate) intra_tx_results: Vec<crate::rdo::IntraTxResult>,
+  pub(crate) inter_mode_rd_models: crate::rdo::InterModeRdModels,
 }
 
 /// Contains information for a coded block that is
@@ -200,6 +201,7 @@ impl<'a, T: Pixel> TileStateMut<'a, T> {
       lr_scratch: LrScratch::default(),
       inter_compound_buffers: InterCompoundBuffers::empty(),
       intra_tx_results: Vec::new(),
+      inter_mode_rd_models: Default::default(),
     }
   }
 

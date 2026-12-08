@@ -1022,8 +1022,19 @@ pub fn rdo_tx_size_type<T: Pixel>(
   let is_inter = !luma_mode.is_intra();
   if fi.config.tx_search && !skip {
     return crate::tx_search::search(
-      fi, ts, cw, bsize, tile_bo, luma_mode, ref_frames, mvs, filters, blend,
-    );
+      fi,
+      ts,
+      cw,
+      bsize,
+      tile_bo,
+      luma_mode,
+      ref_frames,
+      mvs,
+      filters,
+      blend,
+      f64::MAX,
+    )
+    .expect("an unbounded search always chooses");
   }
   let mut tx_size = max_txsize_rect_lookup[bsize as usize];
 
@@ -1108,6 +1119,65 @@ const fn dmv_in_range(mv: MotionVector, ref_mv: MotionVector) -> bool {
     && diff_col <= MV_UPP
 }
 
+/// Inputs of one transform search. The search predicts an inter block by
+/// simple translation and an intra block with no angle delta, so the motion
+/// modes and angle deltas of one prediction share its result.
+#[derive(Copy, Clone, PartialEq, Eq)]
+struct TxKey {
+  mode: PredictionMode,
+  ref_frames: [RefType; 2],
+  mvs: [MotionVector; 2],
+  filters: [FilterMode; 2],
+  blend: InterBlend,
+  sidx: u8,
+}
+
+/// Transform searches done during the mode decision of one block.
+#[derive(Default)]
+pub(crate) struct TxChoices(ArrayVec<(TxKey, (TxSize, TxTypes)), 64>);
+
+impl TxChoices {
+  fn get(&self, key: &TxKey) -> Option<(TxSize, TxTypes)> {
+    self.0.iter().find(|(k, _)| k == key).map(|&(_, choice)| choice)
+  }
+
+  fn insert(&mut self, key: TxKey, choice: (TxSize, TxTypes)) {
+    let _ = self.0.try_push((key, choice));
+  }
+}
+
+/// Which codings of a candidate `luma_chroma_mode_rdo` tries.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Passes {
+  /// The skipped block, then the coded block unless skipping is lossless.
+  Both,
+  /// The skipped block only.
+  Skip,
+  /// The coded block only.
+  Coded,
+}
+
+/// The cheapest coding of each kind one candidate tried.
+#[derive(Copy, Clone, Default)]
+struct Trial {
+  /// Rate and distortion of the skipped block.
+  skip: Option<(u32, ScaledDistortion)>,
+  /// Rate, distortion and whether any coefficient is coded.
+  coded: Option<(u32, ScaledDistortion, bool)>,
+  /// Skipping already reconstructs the source.
+  zero_distortion: bool,
+}
+
+impl Trial {
+  /// The lowest RD cost of the codings tried.
+  fn rd<T: Pixel>(&self, fi: &FrameInvariants<T>) -> f64 {
+    let skip = self.skip.map_or(f64::MAX, |(r, d)| compute_rd_cost(fi, r, d));
+    let coded =
+      self.coded.map_or(f64::MAX, |(r, d, _)| compute_rd_cost(fi, r, d));
+    skip.min(coded)
+  }
+}
+
 #[inline]
 #[profiling::function]
 fn luma_chroma_mode_rdo<T: Pixel>(
@@ -1119,8 +1189,9 @@ fn luma_chroma_mode_rdo<T: Pixel>(
   motion_mode: MotionMode, blend: InterBlend,
   mode_set_chroma: &[PredictionMode], luma_mode_is_intra: bool,
   mode_context: usize, mv_stack: &ArrayVec<CandidateMV, 9>,
-  angle_delta: AngleDelta,
-) -> f64 {
+  angle_delta: AngleDelta, tx_choices: &mut TxChoices, passes: Passes,
+  skip_rate: Option<u32>,
+) -> Trial {
   let PlaneConfig { xdec, ydec, .. } = ts.input.planes[1].cfg;
 
   let is_chroma_block =
@@ -1138,32 +1209,60 @@ fn luma_chroma_mode_rdo<T: Pixel>(
       || luma_mode == PredictionMode::NEW_NEARESTMV)
       && !dmv_in_range(mvs[0], ref_mvs[0])
     {
-      return f64::MAX;
+      return Trial::default();
     }
 
     if (luma_mode == PredictionMode::NEW_NEWMV
       || luma_mode == PredictionMode::NEAREST_NEWMV)
       && !dmv_in_range(mvs[1], ref_mvs[1])
     {
-      return f64::MAX;
+      return Trial::default();
     }
   }
 
-  let mut cand_rd = f64::MAX;
   // Find the best chroma prediction mode for the current luma prediction mode
+  let mut trial = Trial::default();
   let mut chroma_rdo = |skip: bool| -> bool {
     use crate::segmentation::select_segment;
 
     let mut zero_distortion = false;
+    // libaom: av1_txfm_search, rd_thresh = ref_best_rd - mode_rd
+    let budget = if fi.config.tx_search && !skip {
+      let mode_rate = skip_rate.or(trial.skip.map(|(rate, _)| rate));
+      best.rd_cost
+        - compute_rd_cost(fi, mode_rate.unwrap_or(0), ScaledDistortion::zero())
+    } else {
+      f64::MAX
+    };
 
     for sidx in select_segment(fi, ts, tile_bo, bsize, skip) {
       cw.bc.blocks.set_segmentation_idx(tile_bo, bsize, sidx);
       let rdo_type = qm_mode_rdo_type(fi, ts, cw, tile_bo, rdo_type);
 
-      let (tx_size, tx_type) = rdo_tx_size_type(
-        fi, ts, cw, bsize, tile_bo, luma_mode, ref_frames, mvs, filters,
-        blend, skip,
-      );
+      let key =
+        TxKey { mode: luma_mode, ref_frames, mvs, filters, blend, sidx };
+      let known =
+        (fi.config.tx_search && !skip).then(|| tx_choices.get(&key)).flatten();
+      let choice = known.or_else(|| {
+        if !fi.config.tx_search || skip {
+          return Some(rdo_tx_size_type(
+            fi, ts, cw, bsize, tile_bo, luma_mode, ref_frames, mvs, filters,
+            blend, skip,
+          ));
+        }
+        let choice = crate::tx_search::search(
+          fi, ts, cw, bsize, tile_bo, luma_mode, ref_frames, mvs, filters,
+          blend, budget,
+        );
+        if let Some(choice) = choice {
+          tx_choices.insert(key, choice);
+        }
+        choice
+      });
+      // libaom: av1_txfm_search, the luma search alone exceeds the best RD
+      let Some((tx_size, tx_type)) = choice else {
+        continue;
+      };
       for &chroma_mode in mode_set_chroma.iter() {
         let wr = &mut WriterCounter::new();
         let tell = wr.tell_frac();
@@ -1243,7 +1342,18 @@ fn luma_chroma_mode_rdo<T: Pixel>(
         };
         let is_zero_dist = distortion.0 == 0;
         let rd = compute_rd_cost(fi, rate, distortion);
-        cand_rd = cand_rd.min(rd);
+        let kept = if skip {
+          trial.skip.map(|(r, d)| compute_rd_cost(fi, r, d))
+        } else {
+          trial.coded.map(|(r, d, _)| compute_rd_cost(fi, r, d))
+        };
+        if kept.map_or(true, |kept| rd < kept) {
+          if skip {
+            trial.skip = Some((rate, distortion));
+          } else {
+            trial.coded = Some((rate, distortion, has_coeff));
+          }
+        }
         if rd < best.rd_cost {
           //if rd < best.rd_cost || luma_mode == PredictionMode::NEW_NEWMV {
           best.rd_cost = rd;
@@ -1272,12 +1382,14 @@ fn luma_chroma_mode_rdo<T: Pixel>(
 
   // Don't skip when using intra modes
   let zero_distortion =
-    if !luma_mode_is_intra { chroma_rdo(true) } else { false };
+    !luma_mode_is_intra && passes != Passes::Coded && chroma_rdo(true);
   // early skip
-  if !zero_distortion {
+  if !zero_distortion && passes != Passes::Skip {
     chroma_rdo(false);
   }
-  cand_rd
+  drop(chroma_rdo);
+  trial.zero_distortion = zero_distortion;
+  trial
 }
 
 /// RDO-based mode decision
@@ -1303,6 +1415,7 @@ pub fn rdo_mode_decision<T: Pixel>(
     RDOType::PixelDistRealRate
   };
 
+  let mut tx_choices = TxChoices::default();
   let mut best = if fi.frame_type.has_inter() {
     assert!(fi.frame_type != FrameType::KEY);
 
@@ -1315,6 +1428,7 @@ pub fn rdo_mode_decision<T: Pixel>(
       inter_cfg,
       &cw_checkpoint,
       rdo_type,
+      &mut tx_choices,
     )
   } else {
     PartitionParameters::default()
@@ -1334,6 +1448,7 @@ pub fn rdo_mode_decision<T: Pixel>(
       rdo_type,
       best,
       is_chroma_block,
+      &mut tx_choices,
     );
   }
 
@@ -1475,8 +1590,10 @@ pub fn rdo_mode_decision<T: Pixel>(
 mod compound_me;
 mod compound_search;
 mod curvfit;
+mod inter_model;
 mod interp_model;
 mod motion_mode_search;
+pub(crate) use inter_model::InterModeRdModels;
 use motion_mode_search::MotionModeSearch;
 
 /// Rank distinct predictions, retaining the cheapest syntax for equivalent pairs.
@@ -1605,7 +1722,7 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, bsize: BlockSize, tile_bo: TileBlockOffset,
   inter_cfg: &InterConfig, cw_checkpoint: &ContextWriterCheckpoint,
-  rdo_type: RDOType,
+  rdo_type: RDOType, tx_choices: &mut TxChoices,
 ) -> PartitionParameters {
   let mut best = PartitionParameters::default();
 
@@ -2003,7 +2120,11 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
       mode_contexts[i],
       &mv_stacks[i],
       AngleDelta::default(),
-    );
+      &mut TxChoices::default(),
+      Passes::Both,
+      None,
+    )
+    .rd(fi);
     (best.rd_cost < previous_best, rd)
   };
 
@@ -2060,50 +2181,55 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
     fi.default_filter
   }; 2];
   let winners_cap = crate::motion_stats::motion_mode_winners(fi);
-  let mut evaluate_modes =
-    |ts: &mut TileStateMut<'_, T>,
-     cw: &mut ContextWriter,
-     best: &mut PartitionParameters,
-     mode: PredictionMode,
-     i: usize,
-     mvs: [MotionVector; 2],
-     filters,
-     motion_mode: MotionMode| {
-      let refs = ref_frames_set[i];
-      let mut won = None;
-      match motion_mode {
-        // SAH: a warped candidate keeps the motion mode it was injected with.
-        MotionMode::WARPED_CAUSAL => {
-          let mvs = motion_modes.staged_warp_mvs(
-            fi,
-            ts,
-            cw,
-            mode,
-            refs,
-            mvs,
-            &mv_stacks[i],
-          );
-          if evaluate(
-            ts,
-            cw,
-            best,
-            mode,
-            i,
-            mvs,
-            warp_filters,
-            motion_mode,
-            InterBlend::Average,
-          )
-          .0
-          {
-            won = Some((motion_mode, mvs));
-          }
-          (won, f64::MAX)
-        }
-        MotionMode::OBMC_CAUSAL => {
-          if let Some(mvs) =
-            motion_modes.obmc_mvs(fi, ts, cw, mode, refs, mvs, &mv_stacks[i])
-          {
+  if fi.config.tx_search {
+    let lists = InterLists {
+      ref_frames: &ref_frames_set,
+      mode_contexts: &mode_contexts,
+      mv_stacks: &mv_stacks,
+    };
+    staged_inter_search(
+      fi,
+      ts,
+      cw,
+      bsize,
+      tile_bo,
+      cw_checkpoint,
+      rdo_type,
+      tx_choices,
+      &mut best,
+      &lists,
+      sorted
+        .iter()
+        .take(num_modes_rdo)
+        .map(|&((mode, i), mvs, _, motion_mode)| (mode, i, mvs, motion_mode)),
+      scratch.as_mut(),
+      &mut motion_modes,
+      &mut block_search,
+    );
+  } else {
+    let mut evaluate_modes =
+      |ts: &mut TileStateMut<'_, T>,
+       cw: &mut ContextWriter,
+       best: &mut PartitionParameters,
+       mode: PredictionMode,
+       i: usize,
+       mvs: [MotionVector; 2],
+       filters,
+       motion_mode: MotionMode| {
+        let refs = ref_frames_set[i];
+        let mut won = None;
+        match motion_mode {
+          // SAH: a warped candidate keeps the motion mode it was injected with.
+          MotionMode::WARPED_CAUSAL => {
+            let mvs = motion_modes.staged_warp_mvs(
+              fi,
+              ts,
+              cw,
+              mode,
+              refs,
+              mvs,
+              &mv_stacks[i],
+            );
             if evaluate(
               ts,
               cw,
@@ -2111,7 +2237,7 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
               mode,
               i,
               mvs,
-              filters,
+              warp_filters,
               motion_mode,
               InterBlend::Average,
             )
@@ -2119,25 +2245,9 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
             {
               won = Some((motion_mode, mvs));
             }
+            (won, f64::MAX)
           }
-          (won, f64::MAX)
-        }
-        _ => {
-          let (better, rd) = evaluate(
-            ts,
-            cw,
-            best,
-            mode,
-            i,
-            mvs,
-            filters,
-            motion_mode,
-            InterBlend::Average,
-          );
-          if better {
-            won = Some((motion_mode, mvs));
-          }
-          if winners_cap.is_none() {
+          MotionMode::OBMC_CAUSAL => {
             if let Some(mvs) =
               motion_modes.obmc_mvs(fi, ts, cw, mode, refs, mvs, &mv_stacks[i])
             {
@@ -2149,96 +2259,756 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
                 i,
                 mvs,
                 filters,
-                MotionMode::OBMC_CAUSAL,
+                motion_mode,
                 InterBlend::Average,
               )
               .0
               {
-                won = Some((MotionMode::OBMC_CAUSAL, mvs));
+                won = Some((motion_mode, mvs));
               }
             }
+            (won, f64::MAX)
           }
-          (won, rd)
+          _ => {
+            let (better, rd) = evaluate(
+              ts,
+              cw,
+              best,
+              mode,
+              i,
+              mvs,
+              filters,
+              motion_mode,
+              InterBlend::Average,
+            );
+            if better {
+              won = Some((motion_mode, mvs));
+            }
+            if winners_cap.is_none() {
+              if let Some(mvs) = motion_modes.obmc_mvs(
+                fi,
+                ts,
+                cw,
+                mode,
+                refs,
+                mvs,
+                &mv_stacks[i],
+              ) {
+                if evaluate(
+                  ts,
+                  cw,
+                  best,
+                  mode,
+                  i,
+                  mvs,
+                  filters,
+                  MotionMode::OBMC_CAUSAL,
+                  InterBlend::Average,
+                )
+                .0
+                {
+                  won = Some((MotionMode::OBMC_CAUSAL, mvs));
+                }
+              }
+            }
+            (won, rd)
+          }
         }
-      }
-    };
-  let mut refine = None;
-  // libaom: handle_winner_cand keeps the best translation candidates, by RD,
-  // for evaluate_motion_mode_for_winner_candidates.
-  let mut winners = ArrayVec::<
-    (
-      f64,
+      };
+    let mut refine = None;
+    // libaom: handle_winner_cand keeps the best translation candidates, by RD,
+    // for evaluate_motion_mode_for_winner_candidates.
+    let mut winners = ArrayVec::<
+      (
+        f64,
+        PredictionMode,
+        usize,
+        [MotionVector; 2],
+        Option<ArrayVec<[FilterMode; 2], 4>>,
+      ),
+      10,
+    >::new();
+    let mut add_winner = |rd: f64,
+                          entry: (
       PredictionMode,
       usize,
       [MotionVector; 2],
       Option<ArrayVec<[FilterMode; 2], 4>>,
-    ),
-    10,
-  >::new();
-  let mut add_winner = |rd: f64,
-                        entry: (
-    PredictionMode,
-    usize,
-    [MotionVector; 2],
-    Option<ArrayVec<[FilterMode; 2], 4>>,
-  )| {
-    let Some(cap) = winners_cap else { return };
-    let at = winners.iter().position(|w| rd < w.0).unwrap_or(winners.len());
-    if at < cap {
-      if winners.len() == cap {
-        winners.pop();
+    )| {
+      let Some(cap) = winners_cap else { return };
+      let at = winners.iter().position(|w| rd < w.0).unwrap_or(winners.len());
+      if at < cap {
+        if winners.len() == cap {
+          winners.pop();
+        }
+        winners.insert(at, (rd, entry.0, entry.1, entry.2, entry.3));
       }
-      winners.insert(at, (rd, entry.0, entry.1, entry.2, entry.3));
+    };
+    // libaom: set_default_interp_filters
+    let default_filters = warp_filters;
+    for &((mode, i), mvs, _, motion_mode) in sorted.iter().take(num_modes_rdo)
+    {
+      if motion_mode == MotionMode::WARPED_CAUSAL {
+        // libaom: warped motion has no interpolation filter to refine.
+        if evaluate_modes(
+          ts,
+          cw,
+          &mut best,
+          mode,
+          i,
+          mvs,
+          warp_filters,
+          motion_mode,
+        )
+        .0
+        .is_some()
+        {
+          refine = None;
+        }
+        continue;
+      }
+      // libaom: compound types and inter-intra apply to translation only.
+      let translation = motion_mode == MotionMode::SIMPLE_TRANSLATION;
+      let ref_best_rd = best.rd_cost;
+      // The writer codes new motion vectors against the first stack entry.
+      let me = (translation
+        && mode.has_newmv()
+        && (mode.is_compound() && (tools.jnt || tools.masked) || interintra))
+        .then(|| {
+          let ref_mvs = mv_stacks[i]
+            .first()
+            .map_or([MotionVector::default(); 2], |c| [c.this_mv, c.comp_mv]);
+          compound_me::CompoundMe::new(
+            fi,
+            ts,
+            cw,
+            bsize,
+            tile_bo,
+            ref_frames_set[i],
+            ref_mvs,
+          )
+        })
+        .flatten();
+      if translation && mode.is_compound() && (tools.jnt || tools.masked) {
+        // libaom: process_compound_inter_mode searches the compound type with
+        // the default filters, then av1_interpolation_filter_search runs on it.
+        let refs = ref_frames_set[i];
+        let cand = compound_search::CompoundCandidate {
+          mode,
+          refs,
+          mvs,
+          filters: default_filters,
+        };
+        let header_rate = compound_search::header_rate(
+          fi,
+          cw,
+          bsize,
+          tile_bo,
+          mode,
+          refs,
+          mode_contexts[i],
+          &mv_stacks[i],
+        );
+        let st = block_search.as_mut().unwrap();
+        let found = compound_search::search_compound_type(
+          fi,
+          ts,
+          cw,
+          bsize,
+          tile_bo,
+          &cand,
+          me.as_ref(),
+          ref_best_rd,
+          header_rate,
+          st,
+        );
+        if mode == PredictionMode::NEW_NEWMV {
+          st.set_cmp_mode(refs, found.blend);
+        }
+        if found.accept {
+          let (blend, mvs) = (found.blend, found.mvs);
+          let ranked = if let Some(scratch) = &mut scratch {
+            rank_interp_filters(
+              fi, ts, cw, bsize, tile_bo, mode, refs, mvs, blend, scratch,
+            )
+          } else {
+            std::iter::once([fi.default_filter; 2]).collect()
+          };
+          let (better, rd) = evaluate(
+            ts,
+            cw,
+            &mut best,
+            mode,
+            i,
+            mvs,
+            ranked[0],
+            motion_mode,
+            blend,
+          );
+          add_winner(
+            rd,
+            (mode, i, mvs, scratch.is_some().then(|| ranked.clone())),
+          );
+          if better {
+            track(ts, cw, &mut block_search, mode, i, mvs, ranked[0], blend);
+            refine =
+              Some((mode, i, (motion_mode, mvs), ranked, blend, (mvs, rd)));
+          }
+        }
+        continue;
+      }
+      let ranked: ArrayVec<[FilterMode; 2], 4> =
+        if let Some(scratch) = &mut scratch {
+          let ranked = rank_interp_filters(
+            fi,
+            ts,
+            cw,
+            bsize,
+            tile_bo,
+            mode,
+            ref_frames_set[i],
+            mvs,
+            InterBlend::Average,
+            scratch,
+          );
+          let (won, rd) = evaluate_modes(
+            ts,
+            cw,
+            &mut best,
+            mode,
+            i,
+            mvs,
+            ranked[0],
+            motion_mode,
+          );
+          add_winner(rd, (mode, i, mvs, Some(ranked.clone())));
+          if let Some(won) = won {
+            if won.0 == MotionMode::SIMPLE_TRANSLATION {
+              track(
+                ts,
+                cw,
+                &mut block_search,
+                mode,
+                i,
+                won.1,
+                ranked[0],
+                InterBlend::Average,
+              );
+            }
+            refine = Some((
+              mode,
+              i,
+              won,
+              ranked.clone(),
+              InterBlend::Average,
+              (mvs, rd),
+            ));
+          }
+          ranked
+        } else {
+          let filters = [fi.default_filter; 2];
+          let (won, rd) = evaluate_modes(
+            ts,
+            cw,
+            &mut best,
+            mode,
+            i,
+            mvs,
+            filters,
+            motion_mode,
+          );
+          add_winner(rd, (mode, i, mvs, None));
+          if let Some(won) =
+            won.filter(|w| w.0 == MotionMode::SIMPLE_TRANSLATION)
+          {
+            track(
+              ts,
+              cw,
+              &mut block_search,
+              mode,
+              i,
+              won.1,
+              filters,
+              InterBlend::Average,
+            );
+          }
+          std::iter::once(filters).collect()
+        };
+      if interintra && translation && !mode.is_compound() {
+        if let Some((blend, mvs)) = compound_search::search_interintra(
+          fi,
+          ts,
+          cw,
+          bsize,
+          tile_bo,
+          mode,
+          ref_frames_set[i],
+          mvs,
+          ranked[0],
+          me.as_ref(),
+          ref_best_rd,
+          block_search.as_ref().unwrap(),
+        ) {
+          let (better, rd) = evaluate(
+            ts,
+            cw,
+            &mut best,
+            mode,
+            i,
+            mvs,
+            ranked[0],
+            motion_mode,
+            blend,
+          );
+          if better {
+            track(ts, cw, &mut block_search, mode, i, mvs, ranked[0], blend);
+            refine =
+              Some((mode, i, (motion_mode, mvs), ranked, blend, (mvs, rd)));
+          }
+        }
+      }
     }
-  };
-  // libaom: set_default_interp_filters
-  let default_filters = warp_filters;
-  for &((mode, i), mvs, _, motion_mode) in sorted.iter().take(num_modes_rdo) {
-    if motion_mode == MotionMode::WARPED_CAUSAL {
-      // libaom: warped motion has no interpolation filter to refine.
-      if evaluate_modes(
+    drop(add_winner);
+    // libaom: evaluate_motion_mode_for_winner_candidates
+    for (rd, mode, i, mvs, ranked) in winners {
+      let filters = ranked.as_ref().map_or([fi.default_filter; 2], |r| r[0]);
+      let (won, _) = evaluate_modes(
         ts,
         cw,
         &mut best,
         mode,
         i,
         mvs,
+        filters,
+        MotionMode::OBMC_CAUSAL,
+      );
+      if let (Some(won), Some(ranked)) = (won, ranked) {
+        refine = Some((mode, i, won, ranked, InterBlend::Average, (mvs, rd)));
+      }
+    }
+    drop(evaluate_modes);
+    // libaom: warped motion has no interpolation filter to refine.
+    if let Some((
+      mode,
+      i,
+      (motion_mode, mvs),
+      ranked,
+      blend,
+      (cand_mvs, cand_rd),
+    )) = refine.filter(|r| r.2 .0 != MotionMode::WARPED_CAUSAL)
+    {
+      if motion_mode == MotionMode::OBMC_CAUSAL {
+        // libaom: motion_mode_rd predicts OBMC with the filters that
+        // interp_filter_search chose for the translation candidate.
+        let filters = translation_filters(&ranked, cand_rd, |pair| {
+          evaluate(
+            ts,
+            cw,
+            &mut best,
+            mode,
+            i,
+            cand_mvs,
+            pair,
+            MotionMode::SIMPLE_TRANSLATION,
+            InterBlend::Average,
+          )
+          .1
+        });
+        if filters != ranked[0] {
+          evaluate(
+            ts,
+            cw,
+            &mut best,
+            mode,
+            i,
+            mvs,
+            filters,
+            motion_mode,
+            InterBlend::Average,
+          );
+        }
+      } else {
+        for &pair in &ranked[1..] {
+          if evaluate(
+            ts,
+            cw,
+            &mut best,
+            mode,
+            i,
+            mvs,
+            pair,
+            motion_mode,
+            blend,
+          )
+          .0 && motion_mode == MotionMode::SIMPLE_TRANSLATION
+          {
+            track(ts, cw, &mut block_search, mode, i, mvs, pair, blend);
+          }
+        }
+      }
+    }
+  }
+
+  search_skip_mode(fi, ts, cw, bsize, tile_bo, cw_checkpoint, &mut best);
+  best
+}
+
+/// Reference frames, mode contexts and MV stacks of the inter candidates,
+/// indexed by a candidate's reference set.
+struct InterLists<'a> {
+  ref_frames: &'a [[RefType; 2]],
+  mode_contexts: &'a [usize],
+  mv_stacks: &'a [ArrayVec<CandidateMV, 9>],
+}
+
+/// One motion mode of one inter candidate.
+#[derive(Copy, Clone)]
+struct Staged {
+  mode: PredictionMode,
+  i: usize,
+  mvs: [MotionVector; 2],
+  filters: [FilterMode; 2],
+  motion_mode: MotionMode,
+  blend: InterBlend,
+  /// Index of the candidate's ranked filters.
+  base: usize,
+  /// Index of the translation entry the motion mode was derived from.
+  parent: usize,
+  /// Rate of the skipped block: the mode and skip-flag syntax.
+  skip_rate: u32,
+  /// Distortion of the skipped block, the prediction error.
+  sse: u64,
+  skip_rd: f64,
+  est_rd: f64,
+  /// The lowest RD known for the entry.
+  rd: f64,
+  /// Whether `rd` comes from the coded block rather than an estimate.
+  searched: bool,
+}
+
+impl Staged {
+  #[allow(clippy::too_many_arguments)]
+  const fn new(
+    mode: PredictionMode, i: usize, mvs: [MotionVector; 2],
+    filters: [FilterMode; 2], motion_mode: MotionMode, blend: InterBlend,
+    base: usize, parent: usize,
+  ) -> Self {
+    Self {
+      mode,
+      i,
+      mvs,
+      filters,
+      motion_mode,
+      blend,
+      base,
+      parent,
+      skip_rate: 0,
+      sse: 0,
+      skip_rd: f64::MAX,
+      est_rd: f64::MAX,
+      rd: f64::MAX,
+      searched: false,
+    }
+  }
+}
+
+/// The entries of a staged search and what it has learned so far.
+struct StagedState {
+  tried: Vec<Staged>,
+  rankings: Vec<ArrayVec<[FilterMode; 2], 4>>,
+  /// Entries whose coded search waits for the estimate ranking.
+  queue: Vec<usize>,
+  /// The entry that holds the best mode.
+  owner: Option<usize>,
+  /// The skip cost of the best mode.
+  best_skip_rd: f64,
+  best_est_rd: f64,
+}
+
+/// Sum of squared deviations of the source luma block from its mean, at
+/// the coded bit depth like the RD costs it is compared with.
+// libaom: x->source_variance, which is per pixel
+fn luma_variance_sum<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, bsize: BlockSize,
+  tile_bo: TileBlockOffset,
+) -> u64 {
+  let frame_bo = ts.to_frame_block_offset(tile_bo);
+  let (w, h) = clip_visible_bsize(
+    fi.width,
+    fi.height,
+    bsize,
+    frame_bo.0.x << MI_SIZE_LOG2,
+    frame_bo.0.y << MI_SIZE_LOG2,
+  );
+  if w == 0 || h == 0 {
+    return 0;
+  }
+  let src =
+    ts.input_tile.planes[0].subregion(Area::BlockStartingAt { bo: tile_bo.0 });
+  let (sum, sq) = src.rows_iter().take(h).flat_map(|row| &row[..w]).fold(
+    (0u64, 0u64),
+    |(sum, sq), &p| {
+      let p = Into::<i32>::into(p) as u64;
+      (sum + p, sq + p * p)
+    },
+  );
+  let n = (w * h) as u64;
+  sq - sum * sum / n
+}
+
+/// Transform search over the inter candidates, staged by estimated cost.
+///
+/// Each motion mode of each candidate is first tried skipped. Once the
+/// tile's model for the block size is ready, the skipped error predicts the
+/// coded cost and only the best candidates are transform searched; until
+/// then every candidate is, and its result trains the model. Compound types,
+/// inter-intra and the motion modes are searched in the same order as
+/// without the transform search.
+// libaom: handle_inter_mode, motion_mode_rd, tx_search_best_inter_candidates
+#[allow(clippy::too_many_arguments)]
+fn staged_inter_search<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
+  cw: &mut ContextWriter, bsize: BlockSize, tile_bo: TileBlockOffset,
+  cw_checkpoint: &ContextWriterCheckpoint, rdo_type: RDOType,
+  tx_choices: &mut TxChoices, best: &mut PartitionParameters,
+  lists: &InterLists<'_>,
+  candidates: impl Iterator<
+    Item = (PredictionMode, usize, [MotionVector; 2], MotionMode),
+  >,
+  mut scratch: Option<&mut Plane<T>>, motion_modes: &mut MotionModeSearch<T>,
+  block_search: &mut Option<compound_search::BlockSearch>,
+) {
+  let run = |ts: &mut TileStateMut<'_, T>,
+             cw: &mut ContextWriter,
+             best: &mut PartitionParameters,
+             tx_choices: &mut TxChoices,
+             c: &Staged,
+             passes: Passes,
+             skip_rate: Option<u32>| {
+    luma_chroma_mode_rdo(
+      c.mode,
+      fi,
+      bsize,
+      tile_bo,
+      ts,
+      cw,
+      rdo_type,
+      cw_checkpoint,
+      best,
+      c.mvs,
+      lists.ref_frames[c.i],
+      c.filters,
+      c.motion_mode,
+      c.blend,
+      &[c.mode],
+      false,
+      lists.mode_contexts[c.i],
+      &lists.mv_stacks[c.i],
+      AngleDelta::default(),
+      tx_choices,
+      passes,
+      skip_rate,
+    )
+  };
+
+  // libaom: txfm_rd_gate_level and inter_mode_txfm_breakout are off on
+  // boosted frames; limit_inter_mode_cands applies to leaf frames.
+  let boosted = fi.pyramid_level == 0;
+  let gate_level = usize::from(!boosted);
+  let leaf = !fi.intra_only && fi.pyramid_level != 0 && fi.show_frame;
+  let qindex = crate::encoder::get_qidx(fi, ts, cw, tile_bo);
+  let var_sum = luma_variance_sum(fi, ts, bsize, tile_bo);
+  let ready = ts.inter_mode_rd_models.ready(bsize);
+
+  // libaom: inter_mode_data_push; the residual cost is the coded rate over
+  // the skipped one.
+  let push = |ts: &mut TileStateMut<'_, T>, c: &Staged, trial: &Trial| {
+    if let Some((rate, dist, true)) = trial.coded {
+      if compute_rd_cost(fi, rate, dist) < c.skip_rd {
+        let sse = trial.skip.map_or(0, |(_, d)| d.0);
+        let residue = rate.saturating_sub(c.skip_rate);
+        ts.inter_mode_rd_models.push(bsize, sse, dist.0, residue);
+      }
+    }
+  };
+
+  // Tries entry `k` skipped, then estimates or searches its coded block.
+  // Returns whether the entry became the best mode.
+  let process = |ts: &mut TileStateMut<'_, T>,
+                 cw: &mut ContextWriter,
+                 best: &mut PartitionParameters,
+                 tx_choices: &mut TxChoices,
+                 s: &mut StagedState,
+                 k: usize|
+   -> bool {
+    let previous = best.rd_cost;
+    let mut trial =
+      run(ts, cw, best, tx_choices, &s.tried[k], Passes::Skip, None);
+    let Some((skip_rate, sse)) = trial.skip else {
+      return false;
+    };
+    let mut better = best.rd_cost < previous;
+    if better {
+      s.owner = Some(k);
+    }
+    let c = &mut s.tried[k];
+    c.skip_rate = skip_rate;
+    c.sse = sse.0;
+    c.skip_rd = compute_rd_cost(fi, skip_rate, sse);
+    c.rd = c.skip_rd;
+    if trial.zero_distortion {
+      c.searched = true;
+      return better;
+    }
+    if ready {
+      // libaom: motion_mode_rd, the estimate with do_tx_search = 0
+      let (rate, dist) =
+        ts.inter_mode_rd_models.estimate(bsize, sse.0, fi.sequence.bit_depth);
+      let est_rd = compute_rd_cost(
+        fi,
+        skip_rate.saturating_add(rate),
+        ScaledDistortion(dist),
+      );
+      if est_rd * 0.80 > s.best_est_rd {
+        return better;
+      }
+      s.best_est_rd = s.best_est_rd.min(est_rd);
+      c.est_rd = est_rd;
+      c.rd = c.rd.min(est_rd);
+      s.queue.push(k);
+      return better;
+    }
+    // libaom: motion_mode_rd, the full search with do_tx_search = 1
+    if !inter_model::check_txfm_eval(
+      s.best_skip_rd,
+      c.skip_rd,
+      gate_level,
+      qindex,
+      var_sum,
+    ) {
+      return better;
+    }
+    let c = *c;
+    let previous = best.rd_cost;
+    trial.coded =
+      run(ts, cw, best, tx_choices, &c, Passes::Coded, Some(skip_rate)).coded;
+    push(ts, &c, &trial);
+    if best.rd_cost < previous {
+      s.owner = Some(k);
+      better = true;
+    }
+    if s.owner == Some(k) {
+      s.best_skip_rd = c.skip_rd;
+    }
+    s.tried[k].rd = trial.rd(fi);
+    s.tried[k].searched = true;
+    better
+  };
+
+  // libaom: motion_mode_rd keeps ref_skip_rd for the best mode so far.
+  let track = |ts: &mut TileStateMut<'_, T>,
+               cw: &mut ContextWriter,
+               block_search: &mut Option<compound_search::BlockSearch>,
+               c: &Staged| {
+    if let Some(st) = block_search.as_mut().filter(|st| st.tracks_best_mode())
+    {
+      let (rate, sse) = compound_search::inter_mode_skip_rd(
+        fi,
+        ts,
+        cw,
+        bsize,
+        tile_bo,
+        c.mode,
+        lists.ref_frames[c.i],
+        lists.mode_contexts[c.i],
+        &lists.mv_stacks[c.i],
+        c.mvs,
+        c.filters,
+        c.blend,
+      );
+      st.set_best_mode(rate, sse);
+    }
+  };
+
+  let tools = crate::compound::CompoundTools::of(&fi.sequence);
+  let interintra =
+    tools.interintra && crate::compound::interintra_allowed(bsize);
+  // libaom: a warped block takes the frame's unswitchable filter.
+  let warp_filters = [if fi.is_filter_switchable {
+    FilterMode::REGULAR
+  } else {
+    fi.default_filter
+  }; 2];
+  // libaom: set_default_interp_filters
+  let default_filters = warp_filters;
+  let winners_cap = crate::motion_stats::motion_mode_winners(fi);
+  // libaom: handle_winner_cand keeps the best translation candidates, by RD,
+  // for evaluate_motion_mode_for_winner_candidates.
+  let mut winners = ArrayVec::<(f64, usize), 10>::new();
+  let mut add_winner = |rd: f64, k: usize| {
+    let Some(cap) = winners_cap else { return };
+    let at = winners.iter().position(|w| rd < w.0).unwrap_or(winners.len());
+    if at < cap {
+      if winners.len() == cap {
+        winners.pop();
+      }
+      winners.insert(at, (rd, k));
+    }
+  };
+
+  let mut s = StagedState {
+    tried: Vec::new(),
+    rankings: Vec::new(),
+    queue: Vec::new(),
+    owner: None,
+    best_skip_rd: f64::MAX,
+    best_est_rd: f64::MAX,
+  };
+  for (mode, i, mvs, motion_mode) in candidates {
+    let refs = lists.ref_frames[i];
+    let k = s.tried.len();
+    let base = s.rankings.len();
+    if motion_mode == MotionMode::WARPED_CAUSAL {
+      // SAH: a warped candidate keeps the motion mode it was injected with.
+      let mvs = motion_modes.staged_warp_mvs(
+        fi,
+        ts,
+        cw,
+        mode,
+        refs,
+        mvs,
+        &lists.mv_stacks[i],
+      );
+      s.rankings.push(std::iter::once(warp_filters).collect());
+      s.tried.push(Staged::new(
+        mode,
+        i,
+        mvs,
         warp_filters,
         motion_mode,
-      )
-      .0
-      .is_some()
-      {
-        refine = None;
-      }
+        InterBlend::Average,
+        base,
+        k,
+      ));
+      process(ts, cw, best, tx_choices, &mut s, k);
       continue;
     }
     // libaom: compound types and inter-intra apply to translation only.
-    let translation = motion_mode == MotionMode::SIMPLE_TRANSLATION;
+    debug_assert!(motion_mode == MotionMode::SIMPLE_TRANSLATION);
     let ref_best_rd = best.rd_cost;
     // The writer codes new motion vectors against the first stack entry.
-    let me = (translation
-      && mode.has_newmv()
+    let me = (mode.has_newmv()
       && (mode.is_compound() && (tools.jnt || tools.masked) || interintra))
       .then(|| {
-        let ref_mvs = mv_stacks[i]
+        let ref_mvs = lists.mv_stacks[i]
           .first()
           .map_or([MotionVector::default(); 2], |c| [c.this_mv, c.comp_mv]);
-        compound_me::CompoundMe::new(
-          fi,
-          ts,
-          cw,
-          bsize,
-          tile_bo,
-          ref_frames_set[i],
-          ref_mvs,
-        )
+        compound_me::CompoundMe::new(fi, ts, cw, bsize, tile_bo, refs, ref_mvs)
       })
       .flatten();
-    if translation && mode.is_compound() && (tools.jnt || tools.masked) {
+    if mode.is_compound() && (tools.jnt || tools.masked) {
       // libaom: process_compound_inter_mode searches the compound type with
       // the default filters, then av1_interpolation_filter_search runs on it.
-      let refs = ref_frames_set[i];
       let cand = compound_search::CompoundCandidate {
         mode,
         refs,
@@ -2252,8 +3022,8 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
         tile_bo,
         mode,
         refs,
-        mode_contexts[i],
-        &mv_stacks[i],
+        lists.mode_contexts[i],
+        &lists.mv_stacks[i],
       );
       let st = block_search.as_mut().unwrap();
       let found = compound_search::search_compound_type(
@@ -2273,100 +3043,86 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
       }
       if found.accept {
         let (blend, mvs) = (found.blend, found.mvs);
-        let ranked = if let Some(scratch) = &mut scratch {
-          rank_interp_filters(
+        let ranked = match scratch.as_deref_mut() {
+          Some(scratch) => rank_interp_filters(
             fi, ts, cw, bsize, tile_bo, mode, refs, mvs, blend, scratch,
-          )
-        } else {
-          std::iter::once([fi.default_filter; 2]).collect()
+          ),
+          None => std::iter::once([fi.default_filter; 2]).collect(),
         };
-        let (better, rd) = evaluate(
-          ts,
-          cw,
-          &mut best,
+        let filters = ranked[0];
+        s.rankings.push(ranked);
+        s.tried.push(Staged::new(
           mode,
           i,
           mvs,
-          ranked[0],
+          filters,
           motion_mode,
           blend,
-        );
-        add_winner(
-          rd,
-          (mode, i, mvs, scratch.is_some().then(|| ranked.clone())),
-        );
-        if better {
-          track(ts, cw, &mut block_search, mode, i, mvs, ranked[0], blend);
-          refine =
-            Some((mode, i, (motion_mode, mvs), ranked, blend, (mvs, rd)));
+          base,
+          k,
+        ));
+        if process(ts, cw, best, tx_choices, &mut s, k) {
+          track(ts, cw, block_search, &s.tried[k]);
         }
+        add_winner(s.tried[k].rd, k);
       }
       continue;
     }
-    let ranked: ArrayVec<[FilterMode; 2], 4> = if let Some(scratch) =
-      &mut scratch
-    {
-      let ranked = rank_interp_filters(
+    let ranked = match scratch.as_deref_mut() {
+      Some(scratch) => rank_interp_filters(
         fi,
         ts,
         cw,
         bsize,
         tile_bo,
         mode,
-        ref_frames_set[i],
+        refs,
         mvs,
         InterBlend::Average,
         scratch,
-      );
-      let (won, rd) = evaluate_modes(
-        ts,
-        cw,
-        &mut best,
-        mode,
-        i,
-        mvs,
-        ranked[0],
-        motion_mode,
-      );
-      add_winner(rd, (mode, i, mvs, Some(ranked.clone())));
-      if let Some(won) = won {
-        if won.0 == MotionMode::SIMPLE_TRANSLATION {
-          track(
-            ts,
-            cw,
-            &mut block_search,
-            mode,
-            i,
-            won.1,
-            ranked[0],
-            InterBlend::Average,
-          );
-        }
-        refine =
-          Some((mode, i, won, ranked.clone(), InterBlend::Average, (mvs, rd)));
-      }
-      ranked
-    } else {
-      let filters = [fi.default_filter; 2];
-      let (won, rd) =
-        evaluate_modes(ts, cw, &mut best, mode, i, mvs, filters, motion_mode);
-      add_winner(rd, (mode, i, mvs, None));
-      if let Some(won) = won.filter(|w| w.0 == MotionMode::SIMPLE_TRANSLATION)
+      ),
+      None => std::iter::once([fi.default_filter; 2]).collect(),
+    };
+    let filters = ranked[0];
+    s.rankings.push(ranked);
+    s.tried.push(Staged::new(
+      mode,
+      i,
+      mvs,
+      filters,
+      motion_mode,
+      InterBlend::Average,
+      base,
+      k,
+    ));
+    let mut translation_won = process(ts, cw, best, tx_choices, &mut s, k);
+    // libaom: motion_mode_rd evaluates each allowed motion mode of a
+    // candidate with the candidate's interpolation filters.
+    if winners_cap.is_none() {
+      if let Some(mvs) =
+        motion_modes.obmc_mvs(fi, ts, cw, mode, refs, mvs, &lists.mv_stacks[i])
       {
-        track(
-          ts,
-          cw,
-          &mut block_search,
+        let j = s.tried.len();
+        s.tried.push(Staged::new(
           mode,
           i,
-          won.1,
+          mvs,
           filters,
+          MotionMode::OBMC_CAUSAL,
           InterBlend::Average,
-        );
+          base,
+          k,
+        ));
+        if process(ts, cw, best, tx_choices, &mut s, j) {
+          translation_won = false;
+        }
       }
-      std::iter::once(filters).collect()
-    };
-    if interintra && translation && !mode.is_compound() {
+    }
+    add_winner(s.tried[k].rd, k);
+    if translation_won {
+      track(ts, cw, block_search, &s.tried[k]);
+    }
+    if interintra && !mode.is_compound() {
       if let Some((blend, mvs)) = compound_search::search_interintra(
         fi,
         ts,
@@ -2374,105 +3130,152 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
         bsize,
         tile_bo,
         mode,
-        ref_frames_set[i],
+        refs,
         mvs,
-        ranked[0],
+        filters,
         me.as_ref(),
         ref_best_rd,
         block_search.as_ref().unwrap(),
       ) {
-        let (better, rd) = evaluate(
-          ts,
-          cw,
-          &mut best,
+        let j = s.tried.len();
+        s.tried.push(Staged::new(
           mode,
           i,
           mvs,
-          ranked[0],
+          filters,
           motion_mode,
           blend,
-        );
-        if better {
-          track(ts, cw, &mut block_search, mode, i, mvs, ranked[0], blend);
-          refine =
-            Some((mode, i, (motion_mode, mvs), ranked, blend, (mvs, rd)));
+          base,
+          j,
+        ));
+        if process(ts, cw, best, tx_choices, &mut s, j) {
+          track(ts, cw, block_search, &s.tried[j]);
         }
       }
     }
   }
   drop(add_winner);
   // libaom: evaluate_motion_mode_for_winner_candidates
-  for (rd, mode, i, mvs, ranked) in winners {
-    let filters = ranked.as_ref().map_or([fi.default_filter; 2], |r| r[0]);
-    let (won, _) = evaluate_modes(
+  for (_, k) in winners {
+    let p = s.tried[k];
+    if let Some(mvs) = motion_modes.obmc_mvs(
+      fi,
       ts,
       cw,
-      &mut best,
-      mode,
-      i,
-      mvs,
-      filters,
-      MotionMode::OBMC_CAUSAL,
-    );
-    if let (Some(won), Some(ranked)) = (won, ranked) {
-      refine = Some((mode, i, won, ranked, InterBlend::Average, (mvs, rd)));
+      p.mode,
+      lists.ref_frames[p.i],
+      p.mvs,
+      &lists.mv_stacks[p.i],
+    ) {
+      let j = s.tried.len();
+      s.tried.push(Staged::new(
+        p.mode,
+        p.i,
+        mvs,
+        p.filters,
+        MotionMode::OBMC_CAUSAL,
+        InterBlend::Average,
+        p.base,
+        k,
+      ));
+      process(ts, cw, best, tx_choices, &mut s, j);
     }
   }
-  drop(evaluate_modes);
-  // libaom: warped motion has no interpolation filter to refine.
-  if let Some((
-    mode,
-    i,
-    (motion_mode, mvs),
-    ranked,
-    blend,
-    (cand_mvs, cand_rd),
-  )) = refine.filter(|r| r.2 .0 != MotionMode::WARPED_CAUSAL)
-  {
-    if motion_mode == MotionMode::OBMC_CAUSAL {
-      // libaom: motion_mode_rd predicts OBMC with the filters that
-      // interp_filter_search chose for the translation candidate.
-      let filters = translation_filters(&ranked, cand_rd, |pair| {
-        evaluate(
-          ts,
-          cw,
-          &mut best,
-          mode,
-          i,
-          cand_mvs,
-          pair,
-          MotionMode::SIMPLE_TRANSLATION,
-          InterBlend::Average,
-        )
-        .1
-      });
-      if filters != ranked[0] {
-        evaluate(
-          ts,
-          cw,
-          &mut best,
-          mode,
-          i,
-          mvs,
-          filters,
-          motion_mode,
-          InterBlend::Average,
-        );
+
+  if ready {
+    let StagedState { tried, queue, owner, best_skip_rd, .. } = &mut s;
+    // libaom: tx_search_best_inter_candidates
+    queue.sort_by(|&a, &b| tried[a].est_rd.total_cmp(&tried[b].est_rd));
+    let top_est_rd = queue.first().map_or(f64::MAX, |&k| tried[k].est_rd);
+    let max_allowed = if leaf { 9 } else { usize::MAX };
+    let mut count = queue.len();
+    let mut searched = 0;
+    let mut newmv_searched = false;
+    let mut j = 0;
+    while j < count {
+      let k = queue[j];
+      let c = tried[k];
+      j += 1;
+      if c.est_rd * 0.80 > top_est_rd {
+        break;
       }
-    } else {
-      for &pair in &ranked[1..] {
-        if evaluate(ts, cw, &mut best, mode, i, mvs, pair, motion_mode, blend)
-          .0
-          && motion_mode == MotionMode::SIMPLE_TRANSLATION
-        {
-          track(ts, cw, &mut block_search, mode, i, mvs, pair, blend);
+      if !inter_model::check_txfm_eval(
+        *best_skip_rd,
+        c.skip_rd,
+        gate_level,
+        qindex,
+        var_sum,
+      ) {
+        continue;
+      }
+      searched += 1;
+      newmv_searched |= c.mode.has_newmv();
+      let previous = best.rd_cost;
+      let coded =
+        run(ts, cw, best, tx_choices, &c, Passes::Coded, Some(c.skip_rate))
+          .coded;
+      let trial = Trial {
+        skip: Some((c.skip_rate, ScaledDistortion(c.sse))),
+        coded,
+        zero_distortion: false,
+      };
+      push(ts, &c, &trial);
+      tried[k].rd = trial.rd(fi);
+      tried[k].searched = true;
+      if best.rd_cost < previous {
+        *owner = Some(k);
+      }
+      if *owner == Some(k) {
+        *best_skip_rd = c.skip_rd;
+        // libaom: inter_mode_txfm_breakout
+        if !boosted && j == 1 {
+          if best.skip != BlockSkip::None || !best.has_coeff {
+            const CAP: [usize; 5] = [2, 3, 5, 7, 9];
+            count = count.min(CAP[(5 * usize::from(qindex)) >> 8]);
+          } else if best.ref_frames[1] != NONE_FRAME {
+            const CAP: [usize; 4] = [10, 7, 5, 4];
+            count = count.min(CAP[(4 * usize::from(qindex)) >> 8]);
+          }
         }
+      }
+      // libaom: limit_inter_mode_cands
+      if searched > max_allowed && newmv_searched {
+        break;
       }
     }
   }
 
-  search_skip_mode(fi, ts, cw, bsize, tile_bo, cw_checkpoint, &mut best);
-  best
+  // libaom: warped motion has no interpolation filter to refine.
+  let Some(k) = s.owner else { return };
+  let c = s.tried[k];
+  let ranked = &s.rankings[c.base];
+  match c.motion_mode {
+    MotionMode::WARPED_CAUSAL => {}
+    MotionMode::OBMC_CAUSAL => {
+      // libaom: motion_mode_rd predicts OBMC with the filters that
+      // interp_filter_search chose for the translation candidate.
+      let p = s.tried[c.parent];
+      let first_rd = if p.searched {
+        p.rd
+      } else {
+        run(ts, cw, best, tx_choices, &p, Passes::Both, None).rd(fi)
+      };
+      let filters = translation_filters(ranked, first_rd, |filters| {
+        let p = Staged { filters, ..p };
+        run(ts, cw, best, tx_choices, &p, Passes::Both, None).rd(fi)
+      });
+      if filters != ranked[0] {
+        let c = Staged { filters, ..c };
+        run(ts, cw, best, tx_choices, &c, Passes::Both, None);
+      }
+    }
+    _ => {
+      for &filters in &ranked[1..] {
+        let c = Staged { filters, ..c };
+        run(ts, cw, best, tx_choices, &c, Passes::Both, None);
+      }
+    }
+  }
 }
 
 /// The filters of a translation candidate, from its filter pairs ranked best
@@ -2681,12 +3484,60 @@ fn search_skip_mode<T: Pixel>(
   cw.rollback(checkpoint);
 }
 
+/// Whether an intra mode's estimated cost rules out its transform search.
+/// The estimate is the SATD of the prediction error; `top` keeps the four
+/// lowest estimates so far.
+// libaom: prune_intra_y_mode, top_intra_model_count_allowed = 4
+fn prune_intra_y_mode(
+  model_rd: u32, best: &mut u32, top: &mut [u32; 4],
+) -> bool {
+  if let Some(i) = top.iter().position(|&t| model_rd < t) {
+    top.copy_within(i..3, i + 1);
+    top[i] = model_rd;
+  }
+  if model_rd > top[3] {
+    return true;
+  }
+  if *best != u32::MAX && model_rd > *best + (*best >> 1) {
+    return true;
+  }
+  *best = (*best).min(model_rd);
+  false
+}
+
+#[cfg(test)]
+mod intra_prune_test {
+  use super::prune_intra_y_mode;
+
+  #[test]
+  fn prune_intra_y_mode_keeps_top_four() {
+    let mut best = u32::MAX;
+    let mut top = [u32::MAX; 4];
+    // Within 1.5 times the best, the first four always pass.
+    for rd in [100, 120, 140, 145] {
+      assert!(!prune_intra_y_mode(rd, &mut best, &mut top));
+    }
+    assert_eq!(top, [100, 120, 140, 145]);
+    // Worse than the fourth best.
+    assert!(prune_intra_y_mode(146, &mut best, &mut top));
+    // Among the four best.
+    assert!(!prune_intra_y_mode(110, &mut best, &mut top));
+    assert_eq!(top, [100, 110, 120, 140]);
+    // More than 1.5 times the best.
+    let mut best = 100;
+    let mut top = [100, u32::MAX, u32::MAX, u32::MAX];
+    assert!(prune_intra_y_mode(151, &mut best, &mut top));
+    assert!(!prune_intra_y_mode(150, &mut best, &mut top));
+  }
+}
+
 #[profiling::function]
 fn intra_frame_rdo_mode_decision<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, bsize: BlockSize, tile_bo: TileBlockOffset,
   cw_checkpoint: &ContextWriterCheckpoint, rdo_type: RDOType,
   mut best: PartitionParameters, is_chroma_block: bool,
+  tx_choices: &mut TxChoices,
 ) -> PartitionParameters {
   let mut modes = ArrayVec::<_, INTRA_MODES>::new();
 
@@ -2721,7 +3572,7 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
 
   // If tx partition (i.e. fi.tx_mode_select) is enabled, the below intra prediction screening
   // may be improved by emulating prediction for each tx block.
-  {
+  let satds = {
     let satds = {
       // FIXME: If tx partition is used, this whole sads block should be fixed
       let tx_size = bsize.tx_size();
@@ -2759,7 +3610,9 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
       };
 
       let mut satds_all = [0; INTRA_MODES];
-      for &luma_mode in modes.iter().skip(num_modes_rdo / 2) {
+      // The transform search prunes every candidate by its estimate.
+      let first = if fi.config.tx_search { 0 } else { num_modes_rdo / 2 };
+      for &luma_mode in modes.iter().skip(first) {
         let tile_rect = ts.tile_rect();
         let rec = &mut ts.rec.planes[0];
         let mut rec_region =
@@ -2794,11 +3647,23 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
     };
 
     modes[num_modes_rdo / 2..].sort_by_key(|&a| satds[a as usize]);
-  }
+    satds
+  };
 
   debug_assert!(num_modes_rdo >= 1);
 
+  let mut top_model_rd = [u32::MAX; 4];
+  let mut best_model_rd = u32::MAX;
   modes.iter().take(num_modes_rdo).for_each(|&luma_mode| {
+    if fi.config.tx_search
+      && prune_intra_y_mode(
+        satds[luma_mode as usize],
+        &mut best_model_rd,
+        &mut top_model_rd,
+      )
+    {
+      return;
+    }
     let mvs = [MotionVector::default(); 2];
     let ref_frames = [INTRA_FRAME, NONE_FRAME];
     let mut mode_set_chroma = ArrayVec::<_, 2>::new();
@@ -2826,6 +3691,9 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
       0,
       &ArrayVec::<CandidateMV, 9>::new(),
       AngleDelta::default(),
+      tx_choices,
+      Passes::Both,
+      None,
     );
   });
 
@@ -2863,6 +3731,9 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
           0,
           &mv_stack,
           AngleDelta { y, uv },
+          tx_choices,
+          Passes::Both,
+          None,
         );
       }
       best.angle_delta
