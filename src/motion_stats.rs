@@ -267,7 +267,7 @@ pub fn hierarchical_levels<T: Pixel>(fi: &FrameInvariants<T>) -> u64 {
 
 /// The SAH sequence quantizer of an encode.
 pub fn sequence_qp<T: Pixel>(fi: &FrameInvariants<T>) -> u32 {
-  (fi.config.quantizer as u32 / 4).min(63)
+  (crate::seq_qp::sequence_quantizer(&fi.config) as u32 / 4).min(63)
 }
 
 #[cfg(test)]

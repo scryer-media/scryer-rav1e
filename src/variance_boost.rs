@@ -610,7 +610,7 @@ impl SbQuantizers {
 /// 16x16 block.
 ///
 /// `frame_q_idx` is the frame's quantizer index before the boost and
-/// `seq_q_idx` the encoder's configured one, which sets the delta-q
+/// `seq_q_idx` the encoder's sequence quantizer, which sets the delta-q
 /// resolution with variance boost. Without it the resolution is 1.
 ///
 /// Superblock quantizers are coded with delta-q with variance boost, or when
