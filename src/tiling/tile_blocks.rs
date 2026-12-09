@@ -8,9 +8,9 @@
 // PATENTS file, you can obtain it at www.aomedia.org/license/patent.
 
 use crate::context::*;
-use crate::mc::MotionVector;
+use crate::mc::{FilterMode, MotionVector};
 use crate::partition::*;
-use crate::predict::PredictionMode;
+use crate::predict::{FilterIntraMode, PredictionMode};
 use crate::transform::*;
 
 use std::cmp;
@@ -226,8 +226,12 @@ impl TileBlocksMut<'_> {
   #[inline(always)]
   pub fn set_mode(
     &mut self, bo: TileBlockOffset, bsize: BlockSize, mode: PredictionMode,
+    filter_intra: Option<FilterIntraMode>,
   ) {
-    self.for_each(bo, bsize, |block| block.mode = mode);
+    self.for_each(bo, bsize, |block| {
+      block.mode = mode;
+      block.filter_intra = filter_intra;
+    });
   }
 
   #[inline(always)]
@@ -267,6 +271,13 @@ impl TileBlocksMut<'_> {
     &mut self, bo: TileBlockOffset, bsize: BlockSize, r: [RefType; 2],
   ) {
     self.for_each(bo, bsize, |block| block.ref_frames = r);
+  }
+
+  #[inline(always)]
+  pub(crate) fn set_interp_filters(
+    &mut self, bo: TileBlockOffset, bsize: BlockSize, filters: [FilterMode; 2],
+  ) {
+    self.for_each(bo, bsize, |block| block.interp_filters = filters);
   }
 
   #[inline(always)]

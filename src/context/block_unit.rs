@@ -11,7 +11,9 @@ use std::mem::MaybeUninit;
 
 use super::*;
 
-use crate::predict::PredictionMode;
+use crate::ec::WriterCounter;
+use crate::mc::FilterMode;
+use crate::predict::{FilterIntraMode, PredictionMode};
 
 pub const MAX_PLANES: usize = 3;
 
@@ -164,9 +166,12 @@ impl TileBlockOffset {
 #[derive(Copy, Clone)]
 pub struct Block {
   pub mode: PredictionMode,
+  pub filter_intra: Option<FilterIntraMode>,
   pub partition: PartitionType,
   pub skip: bool,
   pub ref_frames: [RefType; 2],
+  /// Interpolation filters in AV1 syntax order, vertical then horizontal.
+  pub interp_filters: [FilterMode; 2],
   pub mv: [MotionVector; 2],
   // note: indexes are reflist index, NOT the same as libaom
   pub neighbors_ref_counts: [u8; INTER_REFS_PER_FRAME],
@@ -195,9 +200,11 @@ impl Default for Block {
   fn default() -> Block {
     Block {
       mode: PredictionMode::DC_PRED,
+      filter_intra: None,
       partition: PartitionType::PARTITION_NONE,
       skip: false,
       ref_frames: [INTRA_FRAME; 2],
+      interp_filters: [FilterMode::REGULAR; 2],
       mv: [MotionVector::default(); 2],
       neighbors_ref_counts: [0; INTER_REFS_PER_FRAME],
       cdef_index: 0,
@@ -757,11 +764,19 @@ impl ContextWriter<'_> {
     );
   }
 
-  pub fn write_use_filter_intra<W: Writer>(
-    &mut self, w: &mut W, enable: bool, block_size: BlockSize,
+  pub fn write_filter_intra<W: Writer>(
+    &mut self, w: &mut W, mode: Option<FilterIntraMode>, block_size: BlockSize,
   ) {
     let cdf = &self.fc.filter_intra_cdfs[block_size as usize];
-    symbol_with_update!(self, w, enable as u32, cdf);
+    symbol_with_update!(self, w, mode.is_some() as u32, cdf);
+    if let Some(mode) = mode {
+      symbol_with_update!(
+        self,
+        w,
+        mode as u32,
+        &self.fc.filter_intra_mode_cdf
+      );
+    }
   }
 
   /// # Panics
@@ -1692,6 +1707,62 @@ impl ContextWriter<'_> {
     symbol_with_update!(self, w, val, &self.fc.compound_mode_cdf[ctx]);
   }
 
+  fn interp_filter_contexts(
+    &self, bo: TileBlockOffset, refs: [RefType; 2],
+  ) -> [usize; 2] {
+    // Only neighbours sharing the current block's first reference contribute.
+    let filters = |block: &Block| {
+      if block.is_inter() && block.ref_frames.contains(&refs[0]) {
+        block.interp_filters.map(|filter| filter as usize)
+      } else {
+        [SWITCHABLE_FILTERS; 2]
+      }
+    };
+    let above = if bo.0.y > 0 {
+      filters(self.bc.blocks.above_of(bo))
+    } else {
+      [SWITCHABLE_FILTERS; 2]
+    };
+    let left = if bo.0.x > 0 {
+      filters(self.bc.blocks.left_of(bo))
+    } else {
+      [SWITCHABLE_FILTERS; 2]
+    };
+    let compound = usize::from(!matches!(refs[1], INTRA_FRAME | NONE_FRAME));
+    std::array::from_fn(|dir| {
+      let context = match (above[dir], left[dir]) {
+        (SWITCHABLE_FILTERS, other) | (other, SWITCHABLE_FILTERS) => other,
+        (a, b) if a == b => a,
+        _ => SWITCHABLE_FILTERS,
+      };
+      (2 * dir + compound) * (SWITCHABLE_FILTERS + 1) + context
+    })
+  }
+
+  pub(crate) fn interp_filter_rate(
+    &self, bo: TileBlockOffset, refs: [RefType; 2], filters: [FilterMode; 2],
+  ) -> u32 {
+    let contexts = self.interp_filter_contexts(bo, refs);
+    let mut counter = WriterCounter::new();
+    let start = counter.tell_frac();
+    for (filter, context) in filters.into_iter().zip(contexts) {
+      counter.symbol(filter as u32, &self.fc.switchable_interp_cdf[context]);
+    }
+    counter.tell_frac() - start
+  }
+
+  pub(crate) fn write_interp_filters<W: Writer>(
+    &mut self, w: &mut W, bo: TileBlockOffset, refs: [RefType; 2],
+    filters: [FilterMode; 2],
+  ) {
+    let contexts = self.interp_filter_contexts(bo, refs);
+    for (filter, context) in filters.into_iter().zip(contexts) {
+      let cdf = &self.fc.switchable_interp_cdf[context];
+      symbol_with_update!(self, w, filter as u32, cdf);
+      w.mark_interp_filter(filter as u8);
+    }
+  }
+
   pub fn write_inter_mode<W: Writer>(
     &mut self, w: &mut W, mode: PredictionMode, ctx: usize,
   ) {
@@ -1785,7 +1856,7 @@ impl ContextWriter<'_> {
     eob: u16, pred_mode: PredictionMode, tx_size: TxSize, tx_type: TxType,
     plane_bsize: BlockSize, xdec: usize, ydec: usize,
     use_reduced_tx_set: bool, frame_clipped_txw: usize,
-    frame_clipped_txh: usize,
+    frame_clipped_txh: usize, use_coded_eob: bool,
   ) -> bool {
     debug_assert!(frame_clipped_txw != 0);
     debug_assert!(frame_clipped_txh != 0);
@@ -1848,7 +1919,14 @@ impl ContextWriter<'_> {
       );
     }
 
-    self.encode_eob(eob, tx_size, tx_class, txs_ctx, plane_type, w);
+    self.encode_eob(
+      eob,
+      eob_multi_size(tx_size, use_coded_eob),
+      tx_class,
+      txs_ctx,
+      plane_type,
+      w,
+    );
     self.encode_coeffs(
       coeffs, levels, scan, eob, tx_size, tx_class, txs_ctx, plane_type, w,
     );
@@ -1859,11 +1937,10 @@ impl ContextWriter<'_> {
   }
 
   fn encode_eob<W: Writer>(
-    &mut self, eob: u16, tx_size: TxSize, tx_class: TxClass, txs_ctx: usize,
-    plane_type: usize, w: &mut W,
+    &mut self, eob: u16, eob_multi_size: usize, tx_class: TxClass,
+    txs_ctx: usize, plane_type: usize, w: &mut W,
   ) {
     let (eob_pt, eob_extra) = Self::get_eob_pos_token(eob);
-    let eob_multi_size: usize = tx_size.area_log2() - 4;
     let eob_multi_ctx: usize = usize::from(tx_class != TX_CLASS_2D);
 
     match eob_multi_size {
@@ -2013,5 +2090,121 @@ impl ContextWriter<'_> {
     BlockContext::set_dc_sign(&mut new_cul_level, i32::cast_from(coeffs[0]));
 
     new_cul_level
+  }
+}
+
+#[cfg(test)]
+mod interp_tests {
+  use super::*;
+  use std::assert_eq;
+  use FilterMode::{REGULAR, SHARP, SMOOTH};
+
+  #[test]
+  fn interp_filter_global_eligibility() {
+    use crate::partition::{GlobalMVMode, INTER_REFS_PER_FRAME};
+    use GlobalMVMode::{IDENTITY, TRANSLATION};
+    use PredictionMode::{DC_PRED, GLOBALMV, GLOBAL_GLOBALMV, NEARESTMV};
+
+    let single = [LAST_FRAME, NONE_FRAME];
+    let compound = [LAST_FRAME, BWDREF_FRAME];
+    let mut models = [IDENTITY; INTER_REFS_PER_FRAME];
+    for bsize in [BlockSize::BLOCK_4X8, BlockSize::BLOCK_8X4] {
+      assert!(GLOBALMV.needs_interp_filter(bsize, single, &models));
+      assert!(GLOBAL_GLOBALMV.needs_interp_filter(bsize, compound, &models));
+    }
+    let bsize = BlockSize::BLOCK_8X8;
+    assert!(!DC_PRED.needs_interp_filter(
+      bsize,
+      [INTRA_FRAME, NONE_FRAME],
+      &models
+    ));
+    assert!(NEARESTMV.needs_interp_filter(bsize, single, &models));
+    models[GOLDEN_FRAME.to_index()] = TRANSLATION;
+    assert!(!GLOBALMV.needs_interp_filter(bsize, single, &models));
+    assert!(!GLOBAL_GLOBALMV.needs_interp_filter(bsize, compound, &models));
+    models[BWDREF_FRAME.to_index()] = TRANSLATION;
+    assert!(!GLOBALMV.needs_interp_filter(bsize, single, &models));
+    assert!(GLOBAL_GLOBALMV.needs_interp_filter(bsize, compound, &models));
+    models[BWDREF_FRAME.to_index()] = IDENTITY;
+    models[LAST_FRAME.to_index()] = TRANSLATION;
+    assert!(GLOBALMV.needs_interp_filter(bsize, single, &models));
+    assert!(GLOBAL_GLOBALMV.needs_interp_filter(bsize, compound, &models));
+  }
+
+  #[test]
+  fn interp_filter_neighbor_contexts() {
+    let single = [LAST_FRAME, NONE_FRAME];
+    let compound = [LAST_FRAME, BWDREF_FRAME];
+    let inter = Block {
+      mode: PredictionMode::NEARESTMV,
+      ref_frames: single,
+      interp_filters: [SMOOTH, SHARP],
+      ..Block::default()
+    };
+    let bo = TileBlockOffset(BlockOffset { x: 1, y: 1 });
+    let mut frame = FrameBlocks::new(2, 2);
+    let mut blocks = frame.as_tile_blocks_mut();
+    let mut fc = CDFContext::new(100);
+    let cw = ContextWriter::new(&mut fc, BlockContext::new(&mut blocks));
+
+    // Equal filters in both neighbours, then a conflict in only one axis.
+    cw.bc.blocks[0][1] = inter;
+    cw.bc.blocks[1][0] = inter;
+    assert_eq!(cw.interp_filter_contexts(bo, single), [1, 10]);
+    cw.bc.blocks[1][0].interp_filters = [REGULAR, SHARP];
+    assert_eq!(cw.interp_filter_contexts(bo, single), [3, 10]);
+    assert_eq!(cw.interp_filter_contexts(bo, compound), [7, 14]);
+
+    // A compound neighbour's second reference can match. An unrelated
+    // reference or an intra block contributes the unavailable sentinel.
+    cw.bc.blocks[0][1].ref_frames = [GOLDEN_FRAME, LAST_FRAME];
+    cw.bc.blocks[1][0].ref_frames = [GOLDEN_FRAME, BWDREF_FRAME];
+    assert_eq!(cw.interp_filter_contexts(bo, compound), [5, 14]);
+    cw.bc.blocks[1][0] = Block::default();
+    assert_eq!(cw.interp_filter_contexts(bo, single), [1, 10]);
+
+    // At the first row only the left neighbour is available.
+    let top = TileBlockOffset(BlockOffset { x: 1, y: 0 });
+    cw.bc.blocks[0][0] = inter;
+    assert_eq!(cw.interp_filter_contexts(top, single), [1, 10]);
+    let origin = TileBlockOffset(BlockOffset { x: 0, y: 0 });
+    assert_eq!(cw.interp_filter_contexts(origin, single), [3, 11]);
+  }
+
+  #[test]
+  fn interp_filter_rate_and_adaptation() {
+    let bo = TileBlockOffset(BlockOffset { x: 0, y: 0 });
+    let refs = [LAST_FRAME, NONE_FRAME];
+    let mut frame = FrameBlocks::new(1, 1);
+    let mut blocks = frame.as_tile_blocks_mut();
+    let mut fc = CDFContext::new(100);
+    let mut cw = ContextWriter::new(&mut fc, BlockContext::new(&mut blocks));
+    let checkpoint = cw.checkpoint(&bo, ChromaSampling::Cs420);
+    let initial = cw.fc.switchable_interp_cdf;
+    for vertical in [REGULAR, SMOOTH, SHARP] {
+      for horizontal in [REGULAR, SMOOTH, SHARP] {
+        let pair = [vertical, horizontal];
+        let costs = cw.interp_filter_rate(bo, refs, pair);
+        let mut writer = WriterCounter::new();
+        let start = writer.tell_frac();
+        cw.write_interp_filters(&mut writer, bo, refs, pair);
+        assert_eq!(writer.tell_frac() - start, costs);
+        assert_eq!(cw.fc.switchable_interp_cdf[3][2], 1);
+        assert_eq!(cw.fc.switchable_interp_cdf[11][2], 1);
+        cw.rollback(&checkpoint);
+        assert_eq!(cw.fc.switchable_interp_cdf, initial);
+      }
+    }
+    assert!(
+      cw.interp_filter_rate(bo, refs, [REGULAR; 2])
+        < cw.interp_filter_rate(bo, refs, [SHARP; 2])
+    );
+    cw.write_interp_filters(&mut WriterCounter::new(), bo, refs, [SHARP; 2]);
+    let adapted = cw.fc.switchable_interp_cdf;
+    cw.fc.reset_counts();
+    for (before, after) in adapted.iter().zip(&cw.fc.switchable_interp_cdf) {
+      assert_eq!(after[2], 0);
+      assert_eq!(before[..2], after[..2]);
+    }
   }
 }

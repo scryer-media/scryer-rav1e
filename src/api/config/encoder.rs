@@ -63,6 +63,10 @@ pub struct EncoderConfig {
   /// Still picture mode flag.
   pub still_picture: bool,
 
+  /// Search the five AV1 filter-intra luma predictors.
+  #[cfg_attr(feature = "serialize", serde(default))]
+  pub filter_intra: bool,
+
   /// Flag to force all frames to be error resilient.
   pub error_resilient: bool,
 
@@ -93,6 +97,18 @@ pub struct EncoderConfig {
   pub deep_pyramids: bool,
   /// The base quantizer to use.
   pub quantizer: usize,
+  /// Development switch for AV1 quantization matrices. Disabled by default.
+  #[cfg_attr(feature = "serialize", serde(default))]
+  pub quant_matrices: bool,
+  /// Optimize quantized transform coefficients against their coded rate.
+  #[cfg_attr(feature = "serialize", serde(default))]
+  pub coeff_opt: bool,
+  /// Search frame-level CDEF strengths and damping on the deblocked picture.
+  #[cfg_attr(feature = "serialize", serde(default))]
+  pub cdef_search: bool,
+  /// Search and signal separate vertical and horizontal interpolation filters.
+  #[cfg_attr(feature = "serialize", serde(default))]
+  pub switchable_filters: bool,
   /// The minimum allowed base quantizer to use in bitrate mode.
   pub min_quantizer: u8,
   /// The target bitrate for the bitrate mode.
@@ -164,6 +180,7 @@ impl EncoderConfig {
       enable_timing_info: false,
 
       still_picture: false,
+      filter_intra: false,
 
       error_resilient: false,
       switch_frame_interval: 0,
@@ -175,6 +192,10 @@ impl EncoderConfig {
       low_latency: false,
       deep_pyramids: false,
       quantizer: 100,
+      quant_matrices: false,
+      coeff_opt: false,
+      cdef_search: false,
+      switchable_filters: false,
       bitrate: 0,
       tune: Tune::default(),
       film_grain_params: None,

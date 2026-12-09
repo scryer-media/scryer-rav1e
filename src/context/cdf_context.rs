@@ -49,6 +49,8 @@ pub struct CDFContext {
   pub coeff_base_eob_cdf:
     [[[[u16; 3]; SIG_COEF_CONTEXTS_EOB]; PLANE_TYPES]; TxSize::TX_SIZES],
   pub lrf_switchable_cdf: [u16; 3],
+  pub switchable_interp_cdf:
+    [[u16; SWITCHABLE_FILTERS]; SWITCHABLE_FILTER_CONTEXTS],
   pub tx_size_cdf: [[[u16; MAX_TX_DEPTH + 1]; TX_SIZE_CONTEXTS]; BIG_TX_CATS],
 
   pub coeff_base_cdf:
@@ -59,6 +61,7 @@ pub struct CDFContext {
   pub deblock_delta_multi_cdf: [[u16; DELTA_LF_PROBS + 1]; FRAME_LF_COUNT],
   pub partition_w8_cdf: [[u16; 4]; PARTITION_TYPES],
 
+  pub filter_intra_mode_cdf: [u16; crate::predict::FilterIntraMode::ALL.len()],
   pub eob_flag_cdf16: [[[u16; 5]; 2]; PLANE_TYPES],
   pub intra_tx_2_cdf: [[[u16; 5]; INTRA_MODES]; TX_SIZE_SQR_CONTEXTS],
 
@@ -133,6 +136,7 @@ impl CDFContext {
       intra_inter_cdfs: default_intra_inter_cdf,
       angle_delta_cdf: default_angle_delta_cdf,
       filter_intra_cdfs: default_filter_intra_cdfs,
+      filter_intra_mode_cdf: default_filter_intra_mode_cdf,
       palette_y_mode_cdfs: default_palette_y_mode_cdfs,
       palette_uv_mode_cdfs: default_palette_uv_mode_cdfs,
       comp_mode_cdf: default_comp_mode_cdf,
@@ -141,6 +145,7 @@ impl CDFContext {
       comp_bwd_ref_cdf: default_comp_bwdref_cdf,
       single_ref_cdfs: default_single_ref_cdf,
       drl_cdfs: default_drl_cdf,
+      switchable_interp_cdf: default_switchable_interp_cdf,
       compound_mode_cdf: default_compound_mode_cdf,
       nmv_context: default_nmv_context,
       deblock_delta_multi_cdf: default_delta_lf_multi_cdf,
@@ -229,6 +234,7 @@ impl CDFContext {
     reset_2d!(self.intra_inter_cdfs);
     reset_2d!(self.angle_delta_cdf);
     reset_2d!(self.filter_intra_cdfs);
+    reset_1d!(self.filter_intra_mode_cdf);
     reset_3d!(self.palette_y_mode_cdfs);
     reset_2d!(self.palette_uv_mode_cdfs);
     reset_2d!(self.comp_mode_cdf);
@@ -237,6 +243,7 @@ impl CDFContext {
     reset_3d!(self.comp_bwd_ref_cdf);
     reset_3d!(self.single_ref_cdfs);
     reset_2d!(self.drl_cdfs);
+    reset_2d!(self.switchable_interp_cdf);
     reset_2d!(self.compound_mode_cdf);
     reset_2d!(self.deblock_delta_multi_cdf);
     reset_1d!(self.deblock_delta_cdf);
@@ -363,6 +370,10 @@ impl CDFContext {
       self.filter_intra_cdfs.first().unwrap().as_ptr() as usize;
     let filter_intra_cdfs_end =
       filter_intra_cdfs_start + size_of_val(&self.filter_intra_cdfs);
+    let filter_intra_mode_cdf_start =
+      self.filter_intra_mode_cdf.as_ptr() as usize;
+    let filter_intra_mode_cdf_end =
+      filter_intra_mode_cdf_start + size_of_val(&self.filter_intra_mode_cdf);
     let palette_y_mode_cdfs_start =
       self.palette_y_mode_cdfs.first().unwrap().as_ptr() as usize;
     let palette_y_mode_cdfs_end =
@@ -393,6 +404,8 @@ impl CDFContext {
       single_ref_cdfs_start + size_of_val(&self.single_ref_cdfs);
     let drl_cdfs_start = self.drl_cdfs.first().unwrap().as_ptr() as usize;
     let drl_cdfs_end = drl_cdfs_start + size_of_val(&self.drl_cdfs);
+    let interp_start = self.switchable_interp_cdf.as_ptr() as usize;
+    let interp_end = interp_start + size_of_val(&self.switchable_interp_cdf);
     let compound_mode_cdf_start =
       self.compound_mode_cdf.first().unwrap().as_ptr() as usize;
     let compound_mode_cdf_end =
@@ -498,6 +511,11 @@ impl CDFContext {
       ("angle_delta_cdf", angle_delta_cdf_start, angle_delta_cdf_end),
       ("filter_intra_cdfs", filter_intra_cdfs_start, filter_intra_cdfs_end),
       (
+        "filter_intra_mode_cdf",
+        filter_intra_mode_cdf_start,
+        filter_intra_mode_cdf_end,
+      ),
+      (
         "palette_y_mode_cdfs",
         palette_y_mode_cdfs_start,
         palette_y_mode_cdfs_end,
@@ -513,6 +531,7 @@ impl CDFContext {
       ("comp_bwd_ref_cdf", comp_bwd_ref_cdf_start, comp_bwd_ref_cdf_end),
       ("single_ref_cdfs", single_ref_cdfs_start, single_ref_cdfs_end),
       ("drl_cdfs", drl_cdfs_start, drl_cdfs_end),
+      ("switchable_interp_cdf", interp_start, interp_end),
       ("compound_mode_cdf", compound_mode_cdf_start, compound_mode_cdf_end),
       ("nmv_context", nmv_context_start, nmv_context_end),
       (

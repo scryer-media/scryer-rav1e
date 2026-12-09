@@ -113,6 +113,18 @@ pub struct CliOptions {
   /// Quantizer (0-255), smaller values are higher quality [default: 100]
   #[clap(long, value_parser, help_heading = "ENCODE SETTINGS")]
   pub quantizer: Option<u8>,
+  /// Enable AV1 quantization matrices (development switch)
+  #[clap(long, help_heading = "ENCODE SETTINGS")]
+  pub quant_matrices: bool,
+  /// Optimize transform coefficients for rate and distortion
+  #[clap(long, help_heading = "ENCODE SETTINGS")]
+  pub coeff_opt: bool,
+  /// Search frame-level CDEF strengths and damping
+  #[clap(long, help_heading = "ENCODE SETTINGS")]
+  pub cdef_search: bool,
+  /// Search vertical and horizontal interpolation filters per inter block
+  #[clap(long, help_heading = "ENCODE SETTINGS")]
+  pub switchable_filters: bool,
   /// Minimum quantizer (0-255) to use in bitrate mode [default: 0]
   #[clap(long, value_parser, help_heading = "ENCODE SETTINGS")]
   pub min_quantizer: Option<u8>,
@@ -183,6 +195,9 @@ pub struct CliOptions {
   /// Still picture mode
   #[clap(long, help_heading = "ENCODE SETTINGS")]
   pub still_picture: bool,
+  /// Search filter-intra luma prediction modes
+  #[clap(long, help_heading = "ENCODE SETTINGS")]
+  pub filter_intra: bool,
   /// Uses grain synthesis to add photon noise to the resulting encode.
   /// Takes a strength value 0-64.
   #[clap(
@@ -327,7 +342,7 @@ pub enum Commands {
     #[clap(long, short, value_parser)]
     save_config: Option<PathBuf>,
     /// Load the encoder configuration from a toml file
-    #[clap(long, short, value_parser, conflicts_with = "save-config")]
+    #[clap(long, short, value_parser, conflicts_with = "save_config")]
     load_config: Option<PathBuf>,
   },
 }
@@ -469,7 +484,12 @@ pub fn parse_cli() -> Result<ParsedCliOptions, CliError> {
     rec,
   };
 
-  let enc = enc.map_or_else(|| parse_config(&matches), Ok)?;
+  let mut enc = enc.map_or_else(|| parse_config(&matches), Ok)?;
+  enc.quant_matrices |= matches.quant_matrices;
+  enc.coeff_opt |= matches.coeff_opt;
+  enc.cdef_search |= matches.cdef_search;
+  enc.switchable_filters |= matches.switchable_filters;
+  enc.filter_intra |= matches.filter_intra;
 
   let verbose = if matches.quiet {
     Verboseness::Quiet

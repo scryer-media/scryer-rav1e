@@ -149,7 +149,7 @@ pub trait UncompressedHeader {
   ) -> io::Result<()>;
   fn write_frame_header_obu<T: Pixel>(
     &mut self, fi: &FrameInvariants<T>, fs: &FrameState<T>,
-    inter_cfg: &InterConfig,
+    inter_cfg: &InterConfig, fixed_filter: Option<crate::mc::FilterMode>,
   ) -> io::Result<()>;
   fn write_sequence_header<T: Pixel>(
     &mut self, fi: &FrameInvariants<T>,
@@ -355,7 +355,6 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
       assert!(!seq.enable_interintra_compound);
       assert!(!seq.enable_masked_compound);
       assert!(!seq.enable_warped_motion);
-      assert!(!seq.enable_dual_filter);
       assert!(!seq.enable_order_hint);
       assert!(!seq.enable_jnt_comp);
       assert!(!seq.enable_ref_frame_mvs);
@@ -461,7 +460,7 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
   #[allow(unused)]
   fn write_frame_header_obu<T: Pixel>(
     &mut self, fi: &FrameInvariants<T>, fs: &FrameState<T>,
-    inter_cfg: &InterConfig,
+    inter_cfg: &InterConfig, fixed_filter: Option<crate::mc::FilterMode>,
   ) -> io::Result<()> {
     if fi.sequence.reduced_still_picture_hdr {
       assert!(!fi.is_show_existing_frame());
@@ -642,9 +641,9 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
         self.write_bit(fi.allow_high_precision_mv);
       }
 
-      self.write_bit(fi.is_filter_switchable)?;
-      if !fi.is_filter_switchable {
-        self.write::<2, u8>(fi.default_filter as u8)?;
+      self.write_bit(fixed_filter.is_none())?;
+      if let Some(filter) = fixed_filter {
+        self.write::<2, u8>(filter as u8)?;
       }
       self.write_bit(fi.is_motion_mode_switchable)?;
 
@@ -751,7 +750,17 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
         self.write_delta_q(fi.ac_delta_q[2])?;
       }
     }
-    self.write_bit(false)?; // no qm
+    let [qm_y, qm_u, qm_v] = fi.qm_levels;
+    let using_qmatrix = fi.qm_levels != [15; 3];
+    self.write_bit(using_qmatrix)?;
+    if using_qmatrix {
+      self.write::<4, _>(qm_y)?;
+      self.write::<4, _>(qm_u)?;
+      // Monochrome sequences infer separate_uv_delta_q = 0 and qm_v = qm_u.
+      if fi.sequence.chroma_sampling != ChromaSampling::Cs400 {
+        self.write::<4, _>(qm_v)?;
+      }
+    }
 
     // segmentation
     self.write_segment_data(fi, &fs.segmentation)?;

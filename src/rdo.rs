@@ -24,11 +24,13 @@ use crate::deblock::*;
 use crate::dist::*;
 use crate::ec::{Writer, WriterCounter, OD_BITRES};
 use crate::encode_block_with_modes;
-use crate::encoder::{FrameInvariants, IMPORTANCE_BLOCK_SIZE};
+use crate::encoder::{
+  CDEFSearchMethod, FrameInvariants, IMPORTANCE_BLOCK_SIZE,
+};
 use crate::frame::*;
 use crate::header::ReferenceMode;
 use crate::lrf::*;
-use crate::mc::MotionVector;
+use crate::mc::{FilterMode, MotionVector};
 use crate::me::estimate_motion;
 use crate::me::MVSamplingMode;
 use crate::me::MotionSearchResult;
@@ -37,8 +39,9 @@ use crate::partition::PartitionType::*;
 use crate::partition::RefType::*;
 use crate::partition::*;
 use crate::predict::{
-  luma_ac, AngleDelta, IntraEdgeFilterParameters, IntraParam, PredictionMode,
-  RAV1E_INTER_COMPOUND_MODES, RAV1E_INTER_MODES_MINIMAL, RAV1E_INTRA_MODES,
+  luma_ac, AngleDelta, FilterIntraMode, IntraEdgeFilterParameters, IntraParam,
+  PredictionMode, RAV1E_INTER_COMPOUND_MODES, RAV1E_INTER_MODES_MINIMAL,
+  RAV1E_INTRA_MODES,
 };
 use crate::rdo_tables::*;
 use crate::tiling::*;
@@ -54,16 +57,30 @@ pub enum RDOType {
   PixelDistRealRate,
   TxDistRealRate,
   TxDistEstRate,
+  LumaPixelDistRealRate,
+  LumaTxDistRealRate,
 }
 
 impl RDOType {
+  pub(crate) const fn luma_only(self) -> bool {
+    matches!(self, Self::LumaPixelDistRealRate | Self::LumaTxDistRealRate)
+  }
+
+  const fn real_rate(self) -> Self {
+    if self.needs_tx_dist() {
+      Self::TxDistRealRate
+    } else {
+      Self::PixelDistRealRate
+    }
+  }
+
   #[inline]
   pub const fn needs_tx_dist(self) -> bool {
     match self {
       // Pixel-domain distortion and exact ec rate
-      RDOType::PixelDistRealRate => false,
+      RDOType::PixelDistRealRate | RDOType::LumaPixelDistRealRate => false,
       // Tx-domain distortion and exact ec rate
-      RDOType::TxDistRealRate => true,
+      RDOType::TxDistRealRate | RDOType::LumaTxDistRealRate => true,
       // Tx-domain distortion and txdist-based rate
       RDOType::TxDistEstRate => true,
     }
@@ -71,8 +88,8 @@ impl RDOType {
   #[inline]
   pub const fn needs_coeff_rate(self) -> bool {
     match self {
-      RDOType::PixelDistRealRate => true,
-      RDOType::TxDistRealRate => true,
+      RDOType::PixelDistRealRate | RDOType::LumaPixelDistRealRate => true,
+      RDOType::TxDistRealRate | RDOType::LumaTxDistRealRate => true,
       RDOType::TxDistEstRate => false,
     }
   }
@@ -91,11 +108,13 @@ pub struct PartitionParameters {
   pub bo: TileBlockOffset,
   pub bsize: BlockSize,
   pub pred_mode_luma: PredictionMode,
+  pub filter_intra: Option<FilterIntraMode>,
   pub pred_mode_chroma: PredictionMode,
   pub pred_cfl_params: CFLParams,
   pub angle_delta: AngleDelta,
   pub ref_frames: [RefType; 2],
   pub mvs: [MotionVector; 2],
+  pub interp_filters: [FilterMode; 2],
   pub skip: bool,
   pub has_coeff: bool,
   pub tx_size: TxSize,
@@ -110,11 +129,13 @@ impl Default for PartitionParameters {
       bo: TileBlockOffset::default(),
       bsize: BlockSize::BLOCK_32X32,
       pred_mode_luma: PredictionMode::default(),
+      filter_intra: None,
       pred_mode_chroma: PredictionMode::default(),
       pred_cfl_params: CFLParams::default(),
       angle_delta: AngleDelta::default(),
       ref_frames: [RefType::INTRA_FRAME, RefType::NONE_FRAME],
       mvs: [MotionVector::default(); 2],
+      interp_filters: [FilterMode::REGULAR; 2],
       skip: false,
       has_coeff: true,
       tx_size: TxSize::TX_4X4,
@@ -135,7 +156,8 @@ pub fn estimate_rate(qindex: u8, ts: TxSize, fast_distortion: u64) -> u64 {
   let y0 = RDO_RATE_TABLE[q_bin_idx][bs_index][bin_idx_down as usize] as i64;
   let y1 = RDO_RATE_TABLE[q_bin_idx][bs_index][bin_idx_up as usize] as i64;
   let slope = ((y1 - y0) << 8) / (x1 - x0);
-  (y0 + (((fast_distortion as i64 - x0) * slope) >> 8)).max(0) as u64
+  let delta = (fast_distortion as i64 - x0).wrapping_mul(slope);
+  (y0 + (delta >> 8)).max(0) as u64
 }
 
 #[allow(unused)]
@@ -611,7 +633,9 @@ impl DistortionScale {
   /// Internal implementation, so don't use multiply trait.
   #[inline]
   pub const fn mul_u64(self, dist: u64) -> u64 {
-    (self.0 as u64 * dist + (1 << Self::SHIFT >> 1)) >> Self::SHIFT
+    // Legacy 12-bit transform scores can exceed the fixed-point product range.
+    (self.0 as u64).wrapping_mul(dist).wrapping_add(1 << (Self::SHIFT - 1))
+      >> Self::SHIFT
   }
 }
 
@@ -725,7 +749,8 @@ pub fn compute_rd_cost<T: Pixel>(
 pub fn rdo_tx_size_type<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, bsize: BlockSize, tile_bo: TileBlockOffset,
-  luma_mode: PredictionMode, ref_frames: [RefType; 2], mvs: [MotionVector; 2],
+  luma_mode: PredictionMode, filter_intra: Option<FilterIntraMode>,
+  ref_frames: [RefType; 2], mvs: [MotionVector; 2], filters: [FilterMode; 2],
   skip: bool,
 ) -> (TxSize, TxType) {
   let is_inter = !luma_mode.is_intra();
@@ -767,8 +792,10 @@ pub fn rdo_tx_size_type<T: Pixel>(
       cw,
       &mut cw_checkpoint,
       luma_mode,
+      filter_intra,
       ref_frames,
       mvs,
+      filters,
       bsize,
       tile_bo,
       tx_size,
@@ -811,18 +838,33 @@ const fn dmv_in_range(mv: MotionVector, ref_mv: MotionVector) -> bool {
     && diff_col <= MV_UPP
 }
 
+enum LumaCandidate {
+  Mode(PredictionMode),
+  Filter(FilterIntraMode),
+}
+
+impl From<PredictionMode> for LumaCandidate {
+  fn from(mode: PredictionMode) -> Self {
+    Self::Mode(mode)
+  }
+}
+
 #[inline]
 #[profiling::function]
 fn luma_chroma_mode_rdo<T: Pixel>(
-  luma_mode: PredictionMode, fi: &FrameInvariants<T>, bsize: BlockSize,
-  tile_bo: TileBlockOffset, ts: &mut TileStateMut<'_, T>,
+  candidate: impl Into<LumaCandidate>, fi: &FrameInvariants<T>,
+  bsize: BlockSize, tile_bo: TileBlockOffset, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, rdo_type: RDOType,
   cw_checkpoint: &ContextWriterCheckpoint, best: &mut PartitionParameters,
-  mvs: [MotionVector; 2], ref_frames: [RefType; 2],
+  mvs: [MotionVector; 2], ref_frames: [RefType; 2], filters: [FilterMode; 2],
   mode_set_chroma: &[PredictionMode], luma_mode_is_intra: bool,
   mode_context: usize, mv_stack: &ArrayVec<CandidateMV, 9>,
   angle_delta: AngleDelta,
 ) {
+  let (luma_mode, filter_intra) = match candidate.into() {
+    LumaCandidate::Mode(mode) => (mode, None),
+    LumaCandidate::Filter(filter) => (PredictionMode::DC_PRED, Some(filter)),
+  };
   let PlaneConfig { xdec, ydec, .. } = ts.input.planes[1].cfg;
 
   let is_chroma_block =
@@ -861,7 +903,17 @@ fn luma_chroma_mode_rdo<T: Pixel>(
       cw.bc.blocks.set_segmentation_idx(tile_bo, bsize, sidx);
 
       let (tx_size, tx_type) = rdo_tx_size_type(
-        fi, ts, cw, bsize, tile_bo, luma_mode, ref_frames, mvs, skip,
+        fi,
+        ts,
+        cw,
+        bsize,
+        tile_bo,
+        luma_mode,
+        filter_intra,
+        ref_frames,
+        mvs,
+        filters,
+        skip,
       );
       for &chroma_mode in mode_set_chroma.iter() {
         let wr = &mut WriterCounter::new();
@@ -889,8 +941,10 @@ fn luma_chroma_mode_rdo<T: Pixel>(
           luma_mode,
           chroma_mode,
           angle_delta,
+          filter_intra,
           ref_frames,
           mvs,
+          filters,
           bsize,
           tile_bo,
           skip,
@@ -914,10 +968,17 @@ fn luma_chroma_mode_rdo<T: Pixel>(
             tile_bo,
             tx_dist,
             skip,
-            false,
+            rdo_type.luma_only(),
           )
         } else {
-          compute_distortion(fi, ts, bsize, is_chroma_block, tile_bo, false)
+          compute_distortion(
+            fi,
+            ts,
+            bsize,
+            is_chroma_block,
+            tile_bo,
+            rdo_type.luma_only(),
+          )
         };
         let is_zero_dist = distortion.0 == 0;
         let rd = compute_rd_cost(fi, rate, distortion);
@@ -925,10 +986,12 @@ fn luma_chroma_mode_rdo<T: Pixel>(
           //if rd < best.rd_cost || luma_mode == PredictionMode::NEW_NEWMV {
           best.rd_cost = rd;
           best.pred_mode_luma = luma_mode;
+          best.filter_intra = filter_intra;
           best.pred_mode_chroma = chroma_mode;
           best.angle_delta = angle_delta;
           best.ref_frames = ref_frames;
           best.mvs = mvs;
+          best.interp_filters = filters;
           best.skip = skip;
           best.has_coeff = has_coeff;
           best.tx_size = tx_size;
@@ -1011,6 +1074,11 @@ pub fn rdo_mode_decision<T: Pixel>(
   }
 
   if best.pred_mode_luma.is_intra() && is_chroma_block && bsize.cfl_allowed() {
+    let rdo_type = if best.filter_intra.is_some() {
+      rdo_type.real_rate()
+    } else {
+      rdo_type
+    };
     cw.bc.blocks.set_segmentation_idx(tile_bo, bsize, best.sidx);
 
     let chroma_mode = PredictionMode::UV_CFL_PRED;
@@ -1026,6 +1094,7 @@ pub fn rdo_mode_decision<T: Pixel>(
       best.pred_mode_luma,
       best.pred_mode_luma,
       angle_delta,
+      best.filter_intra,
       tile_bo,
       bsize,
       best.tx_size,
@@ -1059,8 +1128,10 @@ pub fn rdo_mode_decision<T: Pixel>(
           best.pred_mode_luma,
           chroma_mode,
           angle_delta,
+          best.filter_intra,
           best.ref_frames,
           best.mvs,
+          best.interp_filters,
           bsize,
           tile_bo,
           best.skip,
@@ -1093,9 +1164,15 @@ pub fn rdo_mode_decision<T: Pixel>(
     }
   }
 
-  cw.bc.blocks.set_mode(tile_bo, bsize, best.pred_mode_luma);
+  cw.bc.blocks.set_mode(
+    tile_bo,
+    bsize,
+    best.pred_mode_luma,
+    best.filter_intra,
+  );
   cw.bc.blocks.set_ref_frames(tile_bo, bsize, best.ref_frames);
   cw.bc.blocks.set_motion_vectors(tile_bo, bsize, best.mvs);
+  cw.bc.blocks.set_interp_filters(tile_bo, bsize, best.interp_filters);
 
   assert!(best.rd_cost >= 0_f64);
 
@@ -1103,11 +1180,13 @@ pub fn rdo_mode_decision<T: Pixel>(
     bo: tile_bo,
     bsize,
     pred_mode_luma: best.pred_mode_luma,
+    filter_intra: best.filter_intra,
     pred_mode_chroma: best.pred_mode_chroma,
     pred_cfl_params: best.pred_cfl_params,
     angle_delta: best.angle_delta,
     ref_frames: best.ref_frames,
     mvs: best.mvs,
+    interp_filters: best.interp_filters,
     rd_cost: best.rd_cost,
     skip: best.skip,
     has_coeff: best.has_coeff,
@@ -1115,6 +1194,145 @@ pub fn rdo_mode_decision<T: Pixel>(
     tx_type: best.tx_type,
     sidx: best.sidx,
   }
+}
+
+/// The smallest independently moving chroma region is 2x2 in 4:2:0.
+fn interp_satd<T: Pixel>(
+  src: &PlaneRegion<'_, T>, dst: &PlaneRegion<'_, T>, w: usize, h: usize,
+  bit_depth: usize, cpu: CpuFeatureLevel,
+) -> u32 {
+  if w.min(h) >= 4 {
+    // The 8-bit AArch64 4x8 SATD kernel overwrites callee-saved d8.
+    #[cfg(target_arch = "aarch64")]
+    let cpu = if w == 4 && h == 8 && std::mem::size_of::<T>() == 1 {
+      CpuFeatureLevel::RUST
+    } else {
+      cpu
+    };
+    return get_satd(src, dst, w, h, bit_depth, cpu);
+  }
+  let mut sum = 0;
+  for y in (0..h).step_by(2) {
+    for x in (0..w).step_by(2) {
+      let diff = |y: usize, x: usize| {
+        Into::<i32>::into(src[y][x]) - Into::<i32>::into(dst[y][x])
+      };
+      let (a, b) = (diff(y, x), diff(y, x + 1));
+      let (c, d) = (diff(y + 1, x), diff(y + 1, x + 1));
+      sum += (a + b + c + d).unsigned_abs()
+        + (a + b - c - d).unsigned_abs()
+        + (a - b + c - d).unsigned_abs()
+        + (a - b - c + d).unsigned_abs();
+    }
+  }
+  (sum + 1) >> 1
+}
+
+/// Rank distinct predictions, retaining the cheapest syntax for equivalent pairs.
+fn rank_interp_filters<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>, cw: &ContextWriter,
+  bsize: BlockSize, tile_bo: TileBlockOffset, mode: PredictionMode,
+  ref_frames: [RefType; 2], mvs: [MotionVector; 2], scratch: &mut Plane<T>,
+) -> ArrayVec<[FilterMode; 2], 4> {
+  if !mode.needs_interp_filter(
+    bsize,
+    ref_frames,
+    &fi.globalmv_transformation_type,
+  ) {
+    return std::iter::once([FilterMode::REGULAR; 2]).collect();
+  }
+  let refs = if mode.is_compound() { 2 } else { 1 };
+  let chroma_sampling = fi.sequence.chroma_sampling;
+  let planes = if chroma_sampling == ChromaSampling::Cs400 { 1 } else { 3 };
+  let PlaneConfig { xdec, ydec, .. } = ts.input.planes[planes - 1].cfg;
+  let vertical = mvs[..refs].iter().any(|mv| mv.row & ((8 << ydec) - 1) != 0);
+  let horizontal =
+    mvs[..refs].iter().any(|mv| mv.col & ((8 << xdec) - 1) != 0);
+  let modes = [FilterMode::REGULAR, FilterMode::SMOOTH, FilterMode::SHARP];
+  let mut choices = [[None; 3]; 3];
+  for (y, &v) in modes.iter().enumerate() {
+    for (x, &h) in modes.iter().enumerate() {
+      let pair = [v, h];
+      let rate = cw.interp_filter_rate(tile_bo, ref_frames, pair);
+      let choice = &mut choices[if vertical { y } else { 0 }]
+        [if horizontal { x } else { 0 }];
+      if choice.map_or(true, |(_, best_rate)| rate < best_rate) {
+        *choice = Some((pair, rate));
+      }
+    }
+  }
+
+  let tile_rect = ts.tile_rect();
+  let block_scale = f64::from(spatiotemporal_scale(
+    fi,
+    ts.to_frame_block_offset(tile_bo),
+    bsize,
+  ))
+  .sqrt();
+  let shared_chroma = has_chroma(tile_bo, bsize, xdec, ydec, chroma_sampling);
+  let mut prediction = scratch.as_region_mut();
+  let mut scores = ArrayVec::<_, 9>::new();
+  for (pair, rate) in choices.into_iter().flatten().flatten() {
+    if !vertical && !horizontal {
+      return std::iter::once(pair).collect();
+    }
+    let mut weighted_satd = 0.0;
+    for p in 0..planes {
+      let plane = &ts.input_tile.planes[p];
+      let &PlaneConfig { xdec, ydec, .. } = plane.plane_cfg;
+      let (part_w, part_h) = (bsize.width() >> xdec, bsize.height() >> ydec);
+      // A sub-8x8 owner predicts a whole 4x4 chroma region using its
+      // neighbours. Earlier partitions contribute only their own samples.
+      let (w, h, po) = if p == 0 || shared_chroma {
+        (part_w.max(4), part_h.max(4), tile_bo.plane_offset(plane.plane_cfg))
+      } else {
+        (
+          part_w,
+          part_h,
+          PlaneOffset {
+            x: ((tile_bo.0.x << MI_SIZE_LOG2) >> xdec) as isize,
+            y: ((tile_bo.0.y << MI_SIZE_LOG2) >> ydec) as isize,
+          },
+        )
+      };
+      crate::encoder::predict_inter_plane(
+        fi,
+        tile_rect.decimated(xdec, ydec),
+        p,
+        po,
+        &mut prediction,
+        w,
+        h,
+        part_w,
+        part_h,
+        mode,
+        ref_frames,
+        mvs,
+        pair,
+        &cw.bc.blocks.as_const(),
+        tile_bo,
+        &mut ts.inter_compound_buffers,
+      );
+      let source = plane.subregion(Area::StartingAt { x: po.x, y: po.y });
+      let satd = interp_satd(
+        &source,
+        &prediction.as_const(),
+        w,
+        h,
+        fi.sequence.bit_depth,
+        fi.cpu_feature_level,
+      );
+      weighted_satd += f64::from(satd) * f64::from(fi.dist_scale[p]).sqrt();
+    }
+    // Plane and spatiotemporal scales multiply squared-error distortion in
+    // RDO. Their square roots weight the amplitude measured by SATD.
+    // Full-resolution subpel ME uses half the linear-domain lambda per bit.
+    let bits = f64::from(rate) / f64::from(1 << OD_BITRES);
+    let cost = weighted_satd * block_scale + 0.5 * fi.me_lambda * bits;
+    scores.push((pair, cost));
+  }
+  scores.sort_by(|a, b| a.1.total_cmp(&b.1));
+  scores.into_iter().take(4).map(|(pair, _)| pair).collect()
 }
 
 #[profiling::function]
@@ -1351,6 +1569,7 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
         bsize.height(),
         ref_frames_set[i],
         mvs,
+        [fi.default_filter; 2],
         &mut ts.inter_compound_buffers,
       );
 
@@ -1378,30 +1597,64 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
     sorted.sort_by_key(|((_mode, _i), _mvs, satd)| *satd);
   }
 
-  sorted.iter().take(num_modes_rdo).for_each(
-    |&((luma_mode, i), mvs, _satd)| {
-      let mode_set_chroma = ArrayVec::from([luma_mode]);
+  let mut evaluate = |ts: &mut TileStateMut<'_, T>,
+                      cw: &mut ContextWriter,
+                      luma_mode,
+                      i: usize,
+                      mvs,
+                      filters| {
+    let previous_best = best.rd_cost;
+    luma_chroma_mode_rdo(
+      luma_mode,
+      fi,
+      bsize,
+      tile_bo,
+      ts,
+      cw,
+      rdo_type,
+      cw_checkpoint,
+      &mut best,
+      mvs,
+      ref_frames_set[i],
+      filters,
+      &[luma_mode],
+      false,
+      mode_contexts[i],
+      &mv_stacks[i],
+      AngleDelta::default(),
+    );
+    best.rd_cost < previous_best
+  };
 
-      luma_chroma_mode_rdo(
-        luma_mode,
+  let mut scratch = fi
+    .is_filter_switchable
+    .then(|| Plane::new(bsize.width(), bsize.height(), 0, 0, 0, 0));
+  let mut refine = None;
+  for &((mode, i), mvs, _) in sorted.iter().take(num_modes_rdo) {
+    if let Some(scratch) = &mut scratch {
+      let ranked = rank_interp_filters(
         fi,
-        bsize,
-        tile_bo,
         ts,
         cw,
-        rdo_type,
-        cw_checkpoint,
-        &mut best,
-        mvs,
+        bsize,
+        tile_bo,
+        mode,
         ref_frames_set[i],
-        &mode_set_chroma,
-        false,
-        mode_contexts[i],
-        &mv_stacks[i],
-        AngleDelta::default(),
+        mvs,
+        scratch,
       );
-    },
-  );
+      if evaluate(ts, cw, mode, i, mvs, ranked[0]) {
+        refine = Some((mode, i, mvs, ranked));
+      }
+    } else {
+      evaluate(ts, cw, mode, i, mvs, [fi.default_filter; 2]);
+    }
+  }
+  if let Some((mode, i, mvs, ranked)) = refine {
+    for &pair in &ranked[1..] {
+      evaluate(ts, cw, mode, i, mvs, pair);
+    }
+  }
 
   best
 }
@@ -1543,6 +1796,7 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
       &mut best,
       mvs,
       ref_frames,
+      [fi.default_filter; 2],
       &mode_set_chroma,
       true,
       0,
@@ -1550,6 +1804,21 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
       AngleDelta::default(),
     );
   });
+
+  if fi.sequence.enable_filter_intra && FilterIntraMode::allowed(bsize) {
+    search_filter_luma_and_chroma(
+      fi,
+      ts,
+      cw,
+      bsize,
+      tile_bo,
+      cw_checkpoint,
+      rdo_type,
+      &modes[..num_modes_rdo],
+      is_chroma_block,
+      &mut best,
+    );
+  }
 
   if fi.config.speed_settings.prediction.fine_directional_intra
     && bsize >= BlockSize::BLOCK_8X8
@@ -1565,18 +1834,28 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
     let mut best_angle_delta = best.angle_delta;
     let mut angle_delta_rdo = |y, uv| -> AngleDelta {
       if best.angle_delta.y != y || best.angle_delta.uv != uv {
+        let candidate = best.filter_intra.map_or(
+          LumaCandidate::Mode(best.pred_mode_luma),
+          LumaCandidate::Filter,
+        );
+        let trial_type = if best.filter_intra.is_some() {
+          rdo_type.real_rate()
+        } else {
+          rdo_type
+        };
         luma_chroma_mode_rdo(
-          best.pred_mode_luma,
+          candidate,
           fi,
           bsize,
           tile_bo,
           ts,
           cw,
-          rdo_type,
+          trial_type,
           cw_checkpoint,
           &mut best,
           mvs,
           ref_frames,
+          [fi.default_filter; 2],
           &mode_set_chroma,
           true,
           0,
@@ -1600,6 +1879,147 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
   }
 
   best
+}
+
+fn search_filter_luma_and_chroma<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
+  cw: &mut ContextWriter, bsize: BlockSize, bo: TileBlockOffset,
+  checkpoint: &ContextWriterCheckpoint, rdo_type: RDOType,
+  ordinary_modes: &[PredictionMode], chroma: bool,
+  best: &mut PartitionParameters,
+) {
+  let mvs = [MotionVector::default(); 2];
+  let refs = [INTRA_FRAME, NONE_FRAME];
+  let stack = ArrayVec::new();
+  let luma_trial = if fi.use_tx_domain_distortion {
+    RDOType::LumaTxDistRealRate
+  } else {
+    RDOType::LumaPixelDistRealRate
+  };
+  let mut luma = PartitionParameters::default();
+  for filter in FilterIntraMode::ALL {
+    luma_chroma_mode_rdo(
+      LumaCandidate::Filter(filter),
+      fi,
+      bsize,
+      bo,
+      ts,
+      cw,
+      luma_trial,
+      checkpoint,
+      &mut luma,
+      mvs,
+      refs,
+      [FilterMode::REGULAR; 2],
+      &[PredictionMode::DC_PRED],
+      true,
+      0,
+      &stack,
+      AngleDelta::default(),
+    );
+  }
+  let filter =
+    luma.filter_intra.expect("all five filter-intra modes were evaluated");
+  // These are the UV predictors tested by the regular intra search. CfL is
+  // evaluated using the winning luma reconstruction in rdo_mode_decision.
+  let mut uv_modes = ArrayVec::<_, INTRA_MODES>::new();
+  uv_modes.push(PredictionMode::DC_PRED);
+  if chroma {
+    uv_modes.extend(
+      ordinary_modes.iter().copied().filter(|&m| m != PredictionMode::DC_PRED),
+    );
+  }
+  let real_rate = rdo_type.real_rate();
+  let mut filtered = PartitionParameters::default();
+  luma_chroma_mode_rdo(
+    LumaCandidate::Filter(filter),
+    fi,
+    bsize,
+    bo,
+    ts,
+    cw,
+    real_rate,
+    checkpoint,
+    &mut filtered,
+    mvs,
+    refs,
+    [FilterMode::REGULAR; 2],
+    &uv_modes,
+    true,
+    0,
+    &stack,
+    AngleDelta::default(),
+  );
+  let incumbent_cost = if rdo_type == RDOType::TxDistEstRate {
+    measure_incumbent(
+      fi, ts, cw, bsize, bo, checkpoint, best, chroma, real_rate,
+    )
+  } else {
+    best.rd_cost
+  };
+  if filtered.rd_cost < incumbent_cost {
+    *best = filtered;
+  }
+}
+
+// Only the direct competitor needs an exact remeasurement when the normal
+// search used estimated coefficient rates. Keep its decisions fixed.
+fn measure_incumbent<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
+  cw: &mut ContextWriter, bsize: BlockSize, bo: TileBlockOffset,
+  checkpoint: &ContextWriterCheckpoint, p: &PartitionParameters, chroma: bool,
+  rdo_type: RDOType,
+) -> f64 {
+  let mut stack = ArrayVec::new();
+  let mode_context = cw.find_mvrefs(
+    bo,
+    p.ref_frames,
+    &mut stack,
+    bsize,
+    fi,
+    p.ref_frames[1] != NONE_FRAME,
+  );
+  let mut w = WriterCounter::new();
+  let start = w.tell_frac();
+  cw.bc.blocks.set_segmentation_idx(bo, bsize, p.sidx);
+  if bsize >= BlockSize::BLOCK_8X8 && bsize.is_sqr() {
+    cw.write_partition(&mut w, bo, PartitionType::PARTITION_NONE, bsize);
+  }
+  let need_recon =
+    p.pred_mode_luma.is_intra() && p.tx_size.block_size() != bsize;
+  encode_block_pre_cdef(&fi.sequence, ts, cw, &mut w, bsize, bo, p.skip);
+  let (_, tx_dist) = encode_block_post_cdef(
+    fi,
+    ts,
+    cw,
+    &mut w,
+    p.pred_mode_luma,
+    p.pred_mode_chroma,
+    p.angle_delta,
+    p.filter_intra,
+    p.ref_frames,
+    p.mvs,
+    p.interp_filters,
+    bsize,
+    bo,
+    p.skip,
+    p.pred_cfl_params,
+    p.tx_size,
+    p.tx_type,
+    mode_context,
+    &stack,
+    rdo_type,
+    need_recon,
+    None,
+  );
+  let dist = if fi.use_tx_domain_distortion && !need_recon {
+    compute_tx_distortion(fi, ts, bsize, chroma, bo, tx_dist, p.skip, false)
+  } else {
+    compute_distortion(fi, ts, bsize, chroma, bo, false)
+  };
+  let rd = compute_rd_cost(fi, w.tell_frac() - start, dist);
+  cw.rollback(checkpoint);
+  rd
 }
 
 /// # Panics
@@ -1717,7 +2137,8 @@ pub fn rdo_cfl_alpha<T: Pixel>(
 pub fn rdo_tx_type_decision<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, cw_checkpoint: &mut Option<ContextWriterCheckpoint>,
-  mode: PredictionMode, ref_frames: [RefType; 2], mvs: [MotionVector; 2],
+  mode: PredictionMode, filter_intra: Option<FilterIntraMode>,
+  ref_frames: [RefType; 2], mvs: [MotionVector; 2], filters: [FilterMode; 2],
   bsize: BlockSize, tile_bo: TileBlockOffset, tx_size: TxSize, tx_set: TxSet,
   tx_types: &[TxType], cur_best_rd: f64,
 ) -> (TxType, f64) {
@@ -1753,7 +2174,7 @@ pub fn rdo_tx_type_decision<T: Pixel>(
 
     if is_inter {
       motion_compensate(
-        fi, ts, cw, mode, ref_frames, mvs, bsize, tile_bo, true,
+        fi, ts, cw, mode, ref_frames, mvs, filters, bsize, tile_bo, true,
       );
     }
 
@@ -1785,6 +2206,7 @@ pub fn rdo_tx_type_decision<T: Pixel>(
         mode,
         mode,
         AngleDelta::default(),
+        filter_intra,
         tile_bo,
         bsize,
         tx_size,
@@ -2045,6 +2467,17 @@ fn rdo_loop_plane_error<T: Pixel>(
   sb_w: usize, sb_h: usize, fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>,
   blocks: &TileBlocks<'_>, test: &Frame<T>, src: &Tile<'_, T>, pli: usize,
 ) -> ScaledDistortion {
+  let base = ts.to_frame_block_offset(base_sbo.block_offset(0, 0));
+  ScaledDistortion(frame_loop_plane_error(
+    base, offset_sbo, sb_w, sb_h, fi, blocks, test, src, pli,
+  ))
+}
+
+pub(crate) fn frame_loop_plane_error<T: Pixel>(
+  base: PlaneBlockOffset, offset_sbo: TileSuperBlockOffset, sb_w: usize,
+  sb_h: usize, fi: &FrameInvariants<T>, blocks: &TileBlocks<'_>,
+  test: &Frame<T>, src: &Tile<'_, T>, pli: usize,
+) -> u64 {
   let sb_w_blocks =
     if fi.sequence.use_128x128_superblock { 16 } else { 8 } * sb_w;
   let sb_h_blocks =
@@ -2066,12 +2499,9 @@ fn rdo_loop_plane_error<T: Pixel>(
         // Frame-absolute addressing, so we need a block offset
         // relative to the full frame origin (not the tile or analysis
         // area)
-        let frame_bo = (base_sbo + offset_sbo).block_offset(bx << 1, by << 1);
-        let bias = distortion_scale(
-          fi,
-          ts.to_frame_block_offset(frame_bo),
-          BlockSize::BLOCK_8X8,
-        );
+        let frame_bo =
+          base.with_offset(loop_bo.0.x as isize, loop_bo.0.y as isize);
+        let bias = distortion_scale(fi, frame_bo, BlockSize::BLOCK_8X8);
 
         let src_region =
           src_plane.subregion(Area::BlockStartingAt { bo: loop_bo.0 });
@@ -2105,7 +2535,7 @@ fn rdo_loop_plane_error<T: Pixel>(
       }
     }
   }
-  err * fi.dist_scale[pli]
+  (err * fi.dist_scale[pli]).0
 }
 
 /// Passed in a superblock offset representing the upper left corner of
@@ -2204,7 +2634,9 @@ pub fn rdo_loop_decision<T: Pixel, W: Writer>(
   // to setting up for cdef.
   let mut cdef_skip = [true; MAX_SB_SIZE * MAX_SB_SIZE];
   let mut cdef_skip_all = true;
-  if fi.sequence.enable_cdef {
+  if fi.sequence.enable_cdef
+    && fi.cdef_search_method != CDEFSearchMethod::FullSearch
+  {
     for sby in 0..sb_h {
       for sbx in 0..sb_w {
         let blocks = tileblocks_subset.subregion(16 * sbx, 16 * sby, 16, 16);

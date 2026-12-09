@@ -51,37 +51,31 @@ impl<T: Pixel> TestDecoder<T> for Dav1dDecoder<T> {
     &mut self, packet: &[u8], rec_fifo: &mut VecDeque<Frame<T>>, w: usize,
     h: usize, chroma_sampling: ChromaSampling, bit_depth: usize, verify: bool,
   ) -> DecodeResult {
-    let mut corrupted_count = 0;
-    let mut data = SafeDav1dData::new(packet);
-    let ret = data.send(self.dec);
+    let ret = if packet.is_empty() {
+      0 // Drain any pictures delayed by frame threading.
+    } else {
+      SafeDav1dData::new(packet).send(self.dec)
+    };
     debug!("Decoded. -> {}", ret);
     if ret != 0 {
-      corrupted_count += 1;
+      return DecodeResult::Corrupted(1);
     }
-
-    if ret == 0 {
-      loop {
-        let mut pic = SafeDav1dPicture::default();
-        debug!("Retrieving frame");
-        let ret = pic.get(self.dec);
-        debug!("Retrieved.");
-        if ret == DAV1D_ERR_AGAIN {
-          return DecodeResult::Done;
-        }
-        if ret != 0 {
-          panic!("Decode fail");
-        }
-
-        if verify {
-          let rec = rec_fifo.pop_front().unwrap();
-          compare_pic(&pic.0, &rec, bit_depth, w, h, chroma_sampling);
-        }
+    loop {
+      let mut pic = SafeDav1dPicture::default();
+      debug!("Retrieving frame");
+      let ret = pic.get(self.dec);
+      debug!("Retrieved.");
+      if ret == DAV1D_ERR_AGAIN {
+        return DecodeResult::Done;
       }
-    }
-    if corrupted_count > 0 {
-      DecodeResult::Corrupted(corrupted_count)
-    } else {
-      DecodeResult::NotDone
+      if ret != 0 {
+        panic!("Decode fail");
+      }
+
+      if verify {
+        let rec = rec_fifo.pop_front().unwrap();
+        compare_pic(&pic.0, &rec, bit_depth, w, h, chroma_sampling);
+      }
     }
   }
 }

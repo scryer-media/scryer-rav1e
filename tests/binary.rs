@@ -57,6 +57,68 @@ mod binary {
     cmd
   }
 
+  #[test]
+  fn switchable_filters_cpu_paths_match() {
+    let mut input = b"YUV4MPEG2 W112 H80 F30:1 Ip C420\n".to_vec();
+    for frame in 0..8 {
+      input.extend_from_slice(b"FRAME\n");
+      for p in 0..3 {
+        let (w, h) = if p == 0 { (112, 80) } else { (56, 40) };
+        for y in 0..h {
+          let sample = |x| {
+            let xx = x + (y / 11) * if p == 0 { 2 } else { 1 };
+            (29 * (xx / 5) + 47 * (y / 9) + 19 * ((xx * y % 61) / 6) + p * 31)
+              % 256
+          };
+          for x in 0..w {
+            let x = x + frame / 4;
+            let frac = frame % 4;
+            input.push(
+              (((4 - frac) * sample(x) + frac * sample(x + 1) + 2) / 4) as u8,
+            );
+          }
+        }
+      }
+    }
+    let encode = |rust: bool| {
+      let mut cmd = get_rav1e_command(false);
+      cmd.env_remove("RAV1E_CPU_TARGET");
+      if rust {
+        cmd.env("RAV1E_CPU_TARGET", "rust");
+      }
+      cmd
+        .args([
+          "--speed",
+          "0",
+          "--quantizer",
+          "140",
+          "--threads",
+          "1",
+          "--switchable-filters",
+          "-q",
+          "-o",
+          "-",
+          "-",
+        ])
+        .write_stdin(input.clone())
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone()
+    };
+    let native = encode(false);
+    let portable = encode(true);
+    assert!(native.starts_with(b"DKIF"));
+    assert!(
+      native == portable,
+      "first differing byte {:?}, lengths {} and {}",
+      native.iter().zip(&portable).position(|(a, b)| a != b),
+      native.len(),
+      portable.len()
+    );
+  }
+
   #[interpolate_test(low_bitdepth, false)]
   #[interpolate_test(high_bitdepth, true)]
   fn one_pass_qp_based(high_bitdepth: bool) {

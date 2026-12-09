@@ -62,6 +62,9 @@ pub use partition_unit::*;
 mod superblock_unit;
 pub use superblock_unit::*;
 
+mod coeff_rate;
+pub(crate) use coeff_rate::{CoeffRateModel, COEFF_RATE_BITS};
+
 mod transform_unit;
 pub use transform_unit::TxClass::*;
 pub use transform_unit::*;
@@ -99,6 +102,14 @@ pub const fn av1_get_coded_tx_size(tx_size: TxSize) -> TxSize {
     TX_64X16 => TX_32X16,
     _ => tx_size,
   }
+}
+
+// AV1 selects the EOB alphabet from the coded coefficient count. Preserve the
+// pre-optimizer EOB table choice for legacy encodes of 16×64 and 64×16.
+fn eob_multi_size(tx_size: TxSize, use_coded_extent: bool) -> usize {
+  let size =
+    if use_coded_extent { av1_get_coded_tx_size(tx_size) } else { tx_size };
+  size.area_log2() - 4
 }
 
 /* Symbols for coding magnitude class of nonzero components */
