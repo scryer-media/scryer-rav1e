@@ -113,7 +113,7 @@ pub struct CliOptions {
   /// Quantizer (0-255), smaller values are higher quality [default: 100]
   #[clap(long, value_parser, help_heading = "ENCODE SETTINGS")]
   pub quantizer: Option<u8>,
-  /// Search frame-level CDEF strengths and damping
+  /// Search frame-level CDEF strengths
   #[clap(long, help_heading = "ENCODE SETTINGS")]
   pub cdef_search: bool,
   /// Search vertical and horizontal interpolation filters per inter block

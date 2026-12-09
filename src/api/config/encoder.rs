@@ -83,7 +83,7 @@ pub struct EncoderConfig {
   pub low_latency: bool,
   /// The base quantizer to use.
   pub quantizer: usize,
-  /// Search frame-level CDEF strengths and damping on the deblocked picture.
+  /// Search frame-level CDEF strengths on the deblocked picture.
   #[cfg_attr(feature = "serialize", serde(default))]
   pub cdef_search: bool,
   /// Search and signal separate vertical and horizontal interpolation filters.

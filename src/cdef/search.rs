@@ -1,12 +1,37 @@
 use super::*;
-use crate::rdo::frame_loop_plane_error;
+use crate::rdo::{sse_wxh, DistortionScale};
 use rayon::prelude::*;
 use std::cmp::Reverse;
 
-const STRENGTHS: usize = 64;
-const DAMPINGS: usize = 4;
+// SAH: set_cdef_search_controls, search level 2 (the preset 2 level). Luma
+// tries the primaries below with every secondary; chroma tries the primaries
+// with secondary 0 only.
+const PRIMARIES: [u8; 12] = [0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14];
+const LUMA: usize = PRIMARIES.len() * CDEF_SEC_STRENGTHS as usize;
+const CHROMA: usize = PRIMARIES.len();
 const ZERO_SB: TileSuperBlockOffset =
   TileSuperBlockOffset(SuperBlockOffset { x: 0, y: 0 });
+
+/// Combined strengths in search order: the first pass (secondary 0) for every
+/// primary, then secondaries 1 to 3 for each primary in turn. Ties resolve to
+/// the earlier entry, so the order is part of the selection.
+const fn luma_candidates() -> [u8; LUMA] {
+  let mut list = [0; LUMA];
+  let mut i = 0;
+  while i < CHROMA {
+    let pf = PRIMARIES[i] * CDEF_SEC_STRENGTHS;
+    list[i] = pf;
+    let mut j = 1;
+    while j < CDEF_SEC_STRENGTHS {
+      list[CHROMA + 3 * i + (j as usize - 1)] = pf + j;
+      j += 1;
+    }
+    i += 1;
+  }
+  list
+}
+
+const LUMA_CANDIDATES: [u8; LUMA] = luma_candidates();
 
 pub(crate) struct CdefDecision {
   pub(crate) damping: u8,
@@ -39,12 +64,14 @@ impl CdefDecision {
 struct MeasuredBlock {
   sbo: TileSuperBlockOffset,
   directions: CdefDirections,
-  errors: [StrengthErrors; DAMPINGS],
+  errors: StrengthErrors,
 }
 
+/// Squared error per candidate, indexed like `LUMA_CANDIDATES` and
+/// `PRIMARIES`. Chroma holds the sum of both chroma planes.
 struct StrengthErrors {
-  y: [u64; STRENGTHS],
-  uv: [u64; STRENGTHS],
+  y: [u64; LUMA],
+  uv: [u64; CHROMA],
 }
 
 type Pair = (u8, u8);
@@ -62,15 +89,63 @@ impl StrengthErrors {
   }
 }
 
+/// Plain squared error over the listed 8×8 luma units, scaled to 8 bits.
+// SAH: svt_aom_compute_cdef_dist_8bit_c, svt_aom_compute_cdef_dist_16bit_c
+fn units_sse<T: Pixel>(
+  src: &PlaneRegion<'_, T>, filtered: &PlaneRegion<'_, T>,
+  units: &[(usize, usize)], bit_depth: usize, cpu: CpuFeatureLevel,
+) -> u64 {
+  let PlaneConfig { xdec, ydec, .. } = *src.plane_cfg;
+  let (w, h) = (8 >> xdec, 8 >> ydec);
+  let one = DistortionScale::default();
+  let sum: u64 = units
+    .iter()
+    .map(|&(bx, by)| {
+      let area = Area::Rect {
+        x: (bx * w) as isize,
+        y: (by * h) as isize,
+        width: w,
+        height: h,
+      };
+      sse_wxh(
+        &src.subregion(area),
+        &filtered.subregion(area),
+        w,
+        h,
+        |_, _| one,
+        bit_depth,
+        cpu,
+      )
+      .0
+    })
+    .sum();
+  sum >> (2 * (bit_depth - 8))
+}
+
+// SAH: cdef_seg_search
 fn measure_block<T: Pixel>(
   fi: &FrameInvariants<T>, input: &Frame<T>, source: &Frame<T>,
-  frame_blocks: &FrameBlocks, sbo: TileSuperBlockOffset,
+  frame_blocks: &FrameBlocks, sbo: TileSuperBlockOffset, damping: u8,
 ) -> Option<MeasuredBlock> {
   let bo = sbo.block_offset(0, 0).0;
   let cols = (frame_blocks.cols - bo.x).min(MIB_SIZE);
   let rows = (frame_blocks.rows - bo.y).min(MIB_SIZE);
   let blocks = TileBlocks::new(frame_blocks, bo.x, bo.y, cols, rows);
-  if (0..rows).all(|y| blocks[y].iter().all(|b| b.skip)) {
+  // SAH: svt_sb_compute_cdef_list. Only 8×8 units with a coded block are
+  // filtered, so only they are measured.
+  let units: Vec<_> = (0..8)
+    .flat_map(|by| (0..8).map(move |bx| (bx, by)))
+    .filter(|&(bx, by)| {
+      let b = ZERO_SB.block_offset(2 * bx, 2 * by);
+      b.0.x < blocks.cols()
+        && b.0.y < blocks.rows()
+        && !(blocks[b].skip
+          & blocks[ZERO_SB.block_offset(2 * bx + 1, 2 * by)].skip
+          & blocks[ZERO_SB.block_offset(2 * bx, 2 * by + 1)].skip
+          & blocks[ZERO_SB.block_offset(2 * bx + 1, 2 * by + 1)].skip)
+    })
+    .collect();
+  if units.is_empty() {
     return None;
   }
 
@@ -90,56 +165,58 @@ fn measure_block<T: Pixel>(
     fi.sequence.chroma_sampling,
     0,
   );
-  let planes = if fi.sequence.chroma_sampling == Cs400 { 1 } else { 3 };
-  let errors = std::array::from_fn(|d| {
-    let mut errors = StrengthErrors { y: [0; STRENGTHS], uv: [0; STRENGTHS] };
-    for strength in 0..STRENGTHS {
-      // Each plane filters independently, so the diagonal of the Cartesian
-      // product supplies every luma and chroma error for joint selection.
-      // Read the halo from the same deblocked frame used by the final filter.
-      filter_superblock_with_strengths(
-        fi,
-        input,
-        &mut filtered.as_tile_mut(),
-        &blocks,
-        ZERO_SB,
-        &directions,
-        origin,
-        3 + d as u8,
-        strength as u8,
-        strength as u8,
-      );
-      let error = |pli| {
-        frame_loop_plane_error(
-          PlaneBlockOffset(bo),
-          ZERO_SB,
-          1,
-          1,
-          fi,
-          &blocks,
-          &filtered,
-          &src,
-          pli,
-        )
-      };
-      errors.y[strength] = error(0);
-      errors.uv[strength] = (1..planes).map(error).sum();
+  let chroma = fi.sequence.chroma_sampling != Cs400;
+  let bit_depth = fi.sequence.bit_depth;
+  let mut errors = StrengthErrors { y: [0; LUMA], uv: [0; CHROMA] };
+  for (i, &y) in LUMA_CANDIDATES.iter().enumerate() {
+    // The first pass entries share their strength with the chroma list.
+    let uv = if i < CHROMA { y } else { 0 };
+    // Read the halo from the same deblocked frame used by the final filter.
+    filter_superblock_with_strengths(
+      fi,
+      input,
+      &mut filtered.as_tile_mut(),
+      &blocks,
+      ZERO_SB,
+      &directions,
+      origin,
+      damping,
+      y,
+      uv,
+    );
+    let error = |pli: usize| {
+      units_sse(
+        &src.planes[pli],
+        &filtered.planes[pli].region(Area::Rect {
+          x: 0,
+          y: 0,
+          width: rect.width >> filtered.planes[pli].cfg.xdec,
+          height: rect.height >> filtered.planes[pli].cfg.ydec,
+        }),
+        &units,
+        bit_depth,
+        fi.cpu_feature_level,
+      )
+    };
+    errors.y[i] = error(0);
+    if chroma && i < CHROMA {
+      errors.uv[i] = error(1) + error(2);
     }
-    errors
-  });
+  }
   Some(MeasuredBlock { sbo, directions, errors })
 }
 
 // Add the pair giving the greatest reduction from the current block minima.
-// Ties use the first pair in luma-major order, as in the reference search.
+// Ties keep the earliest pair in luma-major candidate order.
+// SAH: svt_search_one_dual_c
 fn best_addition(
   blocks: &[&StrengthErrors], existing: &[Pair], chroma: bool,
 ) -> Pair {
-  let uv_count = if chroma { STRENGTHS } else { 1 };
+  let uv_count = if chroma { CHROMA } else { 1 };
   if existing.is_empty() {
     // With one pair all blocks use the same two strengths. The two sums
-    // separate exactly, without evaluating 4096 combinations.
-    let (_, y) = (0..STRENGTHS)
+    // separate exactly, without evaluating every combination.
+    let (_, y) = (0..LUMA)
       .into_par_iter()
       .map(|i| (blocks.iter().map(|b| b.y[i]).sum::<u64>(), i))
       .min()
@@ -164,11 +241,11 @@ fn best_addition(
   // Each job owns contiguous luma rows. Keep the chroma loop contiguous so
   // every candidate in a row reuses the same per-block bounds and UV errors.
   const ROWS: usize = 4;
-  let (_, y, uv) = (0..STRENGTHS / ROWS)
+  let (_, y, uv) = (0..LUMA / ROWS)
     .into_par_iter()
     .map(|group| {
       let first = group * ROWS;
-      let mut gains = [[0u64; STRENGTHS]; ROWS];
+      let mut gains = [[0u64; CHROMA]; ROWS];
       for &(block, current, max_y) in &bounds {
         for (row, &y) in gains.iter_mut().zip(&block.y[first..first + ROWS]) {
           if y < max_y {
@@ -195,6 +272,8 @@ fn best_addition(
   (y, uv)
 }
 
+/// Choose the number of strength bits and the pairs, as candidate indices.
+// SAH: finish_cdef_search, joint_strength_search_dual
 fn select_table(
   blocks: &[&StrengthErrors], lambda: f64, chroma: bool,
 ) -> (f64, u8, [Pair; 8]) {
@@ -209,7 +288,7 @@ fn select_table(
     }
     seed_len = n;
     let mut pairs = seed;
-    // Full joint search cycles through the table four times. An unchanged
+    // The refinement cycles through the table four times. An unchanged
     // pass is a fixed point since every replacement has a deterministic tie.
     if n > 1 {
       for _ in 0..4 {
@@ -225,27 +304,16 @@ fn select_table(
     }
     let distortion: u64 =
       blocks.iter().map(|b| b.closest(&pairs[..n]).1).sum();
-    let rate = 4 + n * if chroma { 12 } else { 6 } + blocks.len() * bits;
+    // An index per measured block plus a luma and a chroma strength per
+    // entry; libaom: av1_cdef_search signals no chroma strength in 4:0:0.
+    let strength_bits = 6 * if chroma { 2 } else { 1 };
+    let rate = blocks.len() * bits + n * strength_bits;
     let cost = lambda.mul_add(rate as f64, distortion as f64);
     if cost < best.0 {
       best = (cost, bits as u8, pairs);
     }
   }
   best
-}
-
-fn select_damping(
-  measured: &[MeasuredBlock], lambda: f64, chroma: bool,
-) -> (f64, usize, u8, [Pair; 8]) {
-  (0..DAMPINGS)
-    .into_par_iter()
-    .map(|d| {
-      let errors: Vec<_> = measured.iter().map(|b| &b.errors[d]).collect();
-      let (cost, bits, pairs) = select_table(&errors, lambda, chroma);
-      (cost, d, bits, pairs)
-    })
-    .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
-    .unwrap()
 }
 
 pub(crate) fn search_frame_cdef<T: Pixel>(
@@ -255,6 +323,8 @@ pub(crate) fn search_frame_cdef<T: Pixel>(
   // A 128×128 superblock signals an index for each of its four 64×64 units.
   // Split measurement, index storage and filter application by unit before enabling it.
   debug_assert!(!fi.sequence.use_128x128_superblock);
+  // SAH: cdef_seg_search fixes the damping from the base quantizer.
+  let damping = 3 + (fi.base_q_idx >> 6);
   let sb_cols = blocks.cols.div_ceil(MIB_SIZE);
   let sb_rows = blocks.rows.div_ceil(MIB_SIZE);
   let measured: Vec<_> = (0..sb_cols * sb_rows)
@@ -264,23 +334,28 @@ pub(crate) fn search_frame_cdef<T: Pixel>(
         x: i % sb_cols,
         y: i / sb_cols,
       });
-      measure_block(fi, deblocked, source, blocks, sbo)
+      measure_block(fi, deblocked, source, blocks, sbo, damping)
     })
     .collect();
   let chroma = fi.sequence.chroma_sampling != Cs400;
-  let (_, d, bits, pairs) = select_damping(&measured, fi.lambda, chroma);
+  // The errors are in 8-bit units, as is the lambda before its bit-depth
+  // scaling. SAH: finish_cdef_search weighs literal bits by the frame lambda.
+  let lambda = fi.lambda / f64::from(1u32 << (2 * (fi.sequence.bit_depth - 8)));
+  let errors: Vec<_> = measured.iter().map(|b| &b.errors).collect();
+  let (_, bits, pairs) = select_table(&errors, lambda, chroma);
   let mut tb = blocks.as_tile_blocks_mut();
   let mut directions = Vec::with_capacity(measured.len());
   for block in measured {
-    let (index, _) = block.errors[d].closest(&pairs[..1 << bits]);
+    let (index, _) = block.errors.closest(&pairs[..1 << bits]);
     tb.set_cdef(block.sbo, index as u8);
     directions.push((block.sbo, block.directions));
   }
   CdefDecision {
-    damping: 3 + d as u8,
+    damping,
     bits,
-    y_strengths: pairs.map(|p| p.0),
-    uv_strengths: pairs.map(|p| p.1),
+    y_strengths: pairs.map(|p| LUMA_CANDIDATES[usize::from(p.0)]),
+    uv_strengths: pairs
+      .map(|p| PRIMARIES[usize::from(p.1)] * CDEF_SEC_STRENGTHS),
     directions,
   }
 }
@@ -290,78 +365,141 @@ mod tests {
   use super::*;
 
   fn preferred(y: usize, uv: usize) -> StrengthErrors {
-    let mut errors =
-      StrengthErrors { y: [1000; STRENGTHS], uv: [1000; STRENGTHS] };
+    let mut errors = StrengthErrors { y: [1000; LUMA], uv: [1000; CHROMA] };
     errors.y[y] = 0;
     errors.uv[uv] = 0;
     errors
   }
 
   #[test]
-  fn cdef_one_pair_is_best_everywhere() {
-    let block = preferred(13, 28);
-    let (cost, bits, pairs) = select_table(&[&block; 10], 1.0, true);
-    assert_eq!(cost, 16.0);
-    assert_eq!(bits, 0);
-    assert_eq!(pairs[0], (13, 28));
+  fn cdef_candidates_follow_reference_level_two() {
+    let expected: [u8; LUMA] = [
+      0, 4, 8, 16, 20, 24, 32, 36, 40, 48, 52, 56, // first pass
+      1, 2, 3, 5, 6, 7, 9, 10, 11, 17, 18, 19, 21, 22, 23, 25, 26, 27, 33, 34,
+      35, 37, 38, 39, 41, 42, 43, 49, 50, 51, 53, 54, 55, 57, 58, 59,
+    ];
+    assert_eq!(LUMA_CANDIDATES, expected);
   }
 
-  #[test]
-  fn cdef_joint_pairs_separate_populations() {
-    let first = preferred(6, 41);
-    let second = preferred(53, 2);
-    let blocks = [&first, &second, &second, &first];
-    let (cost, bits, pairs) = select_table(&blocks, 1.0, true);
-    assert_eq!(cost, 32.0);
-    assert_eq!(bits, 1);
-    let table = &pairs[..1 << bits];
-    assert!(table.contains(&(6, 41)) && table.contains(&(53, 2)));
-    for block in blocks {
-      let (index, error) = block.closest(table);
-      assert!(index < 1 << bits);
-      assert_eq!(error, 0);
-    }
-    let (_, bits, _) = select_table(&blocks, 1000.0, true);
-    assert_eq!(bits, 0);
-  }
-
-  #[test]
-  fn cdef_table_rate_matches_header_and_index_literals() {
-    for chroma in [false, true] {
-      for bits in 0..=3 {
-        let n = 1 << bits;
-        let blocks: Vec<_> =
-          (0..n).map(|i| preferred(i, if chroma { i } else { 0 })).collect();
-        let blocks: Vec<_> = blocks.iter().collect();
-        let (cost, chosen, _) = select_table(&blocks, 1.0, chroma);
-        assert_eq!(chosen, bits as u8);
-        // Every block can reach zero distortion, so only literal bits remain.
-        let header = 2 + 2 + n * 6 * if chroma { 2 } else { 1 };
-        assert_eq!(cost, (header + blocks.len() * bits) as f64);
+  fn planes<T: Pixel>(
+    size: usize, dec: usize, error: impl Fn(usize, usize) -> u16,
+  ) -> (Plane<T>, Plane<T>) {
+    let mut a = Plane::<T>::new(size, size, dec, dec, 0, 0);
+    let mut b = Plane::<T>::new(size, size, dec, dec, 0, 0);
+    let stride = a.cfg.stride;
+    for y in 0..size {
+      for x in 0..size {
+        a.data[y * stride + x] = T::cast_from(100u16);
+        b.data[y * stride + x] = T::cast_from(100 + error(x, y));
       }
     }
+    (a, b)
+  }
+
+  fn sse<T: Pixel>(
+    (a, b): &(Plane<T>, Plane<T>), units: &[(usize, usize)], depth: usize,
+  ) -> u64 {
+    let full =
+      Area::Rect { x: 0, y: 0, width: a.cfg.width, height: a.cfg.height };
+    let cpu = CpuFeatureLevel::default();
+    units_sse(&a.region(full), &b.region(full), units, depth, cpu)
+  }
+
+  #[test]
+  fn cdef_units_sse_is_plain_and_bit_depth_scaled() {
+    // 16×16 luma: unit (0, 0) differs by 3, unit (1, 1) by 5, others by 7.
+    let error = |x: usize, y: usize| match (x / 8, y / 8) {
+      (0, 0) => 3,
+      (1, 1) => 5,
+      _ => 7,
+    };
+    let luma8 = planes::<u8>(16, 0, error);
+    // 64 samples × 3² and 64 × 5²; the units with error 7 are not listed.
+    assert_eq!(sse(&luma8, &[(0, 0), (1, 1)], 8), 576 + 1600);
+    assert_eq!(sse(&luma8, &[], 8), 0);
+    // At 10 bits the sum drops two bits per extra depth bit: 2176 >> 4.
+    let luma10 = planes::<u16>(16, 0, error);
+    assert_eq!(sse(&luma10, &[(0, 0), (1, 1)], 10), 136);
+
+    // 4:2:0 chroma units are 4×4: only unit (1, 0) differs, by 2.
+    let chroma = planes::<u8>(8, 1, |x, y| u16::from(x >= 4 && y < 4) * 2);
+    assert_eq!(sse(&chroma, &[(1, 0)], 8), 16 * 4);
+    assert_eq!(sse(&chroma, &[(0, 0), (0, 1), (1, 1)], 8), 0);
+  }
+
+  #[test]
+  fn cdef_one_pair_is_best_everywhere() {
+    let block = preferred(13, 7);
+    let (cost, bits, pairs) = select_table(&[&block; 10], 1.0, true);
+    // No index bits; one luma and one chroma strength of 6 bits each.
+    assert_eq!(cost, 12.0);
+    assert_eq!(bits, 0);
+    assert_eq!(pairs[0], (13, 7));
+  }
+
+  #[test]
+  fn cdef_lambda_decides_index_bits() {
+    // Two populations of 2 blocks each. One shared pair misses both strengths
+    // of one population, 1000 + 1000 per block: distortion 4000 for 12 bits.
+    // Two pairs reach zero distortion for 4 × 1 + 2 × 12 = 28 bits.
+    let first = preferred(6, 3);
+    let second = preferred(40, 9);
+    let blocks = [&first, &second, &second, &first];
+    // λ = 1: 4000 + 12 against 0 + 28, so two pairs win.
+    let (cost, bits, pairs) = select_table(&blocks, 1.0, true);
+    assert_eq!((cost, bits), (28.0, 1));
+    let table = &pairs[..2];
+    assert!(table.contains(&(6, 3)) && table.contains(&(40, 9)));
+    for block in blocks {
+      assert_eq!(block.closest(table).1, 0);
+    }
+    // λ = 250: 4000 + 12 × 250 = 7000 equals 28 × 250; the tie keeps the
+    // smaller table. Just below it, two pairs win.
+    let (cost, bits, pairs) = select_table(&blocks, 250.0, true);
+    assert_eq!((cost, bits, pairs[0]), (7000.0, 0, (6, 3)));
+    let (_, bits, _) = select_table(&blocks, 249.0, true);
+    assert_eq!(bits, 1);
+  }
+
+  #[test]
+  fn cdef_monochrome_rate_has_no_chroma_strengths() {
+    let block = preferred(20, 0);
+    let (cost, bits, pairs) = select_table(&[&block; 3], 2.0, false);
+    assert_eq!((cost, bits, pairs[0]), (12.0, 0, (20, 0)));
+  }
+
+  #[test]
+  fn cdef_greedy_search_matches_reference_sums() {
+    // Block errors chosen by hand. One pair: luma sums 10, 7, 9 and chroma
+    // sums 5, 6, so (1, 0). Adding a second pair to {(1, 0)}: block minima
+    // are 8 and 4; the best gain is (2, 1) reaching 1 + 1 on the first block.
+    let mut a = StrengthErrors { y: [100; LUMA], uv: [100; CHROMA] };
+    let mut b = StrengthErrors { y: [100; LUMA], uv: [100; CHROMA] };
+    a.y[..3].copy_from_slice(&[4, 5, 1]);
+    b.y[..3].copy_from_slice(&[6, 2, 8]);
+    a.uv[..2].copy_from_slice(&[3, 1]);
+    b.uv[..2].copy_from_slice(&[2, 5]);
+    let blocks = [&a, &b];
+    assert_eq!(best_addition(&blocks, &[], true), (1, 0));
+    assert_eq!(a.closest(&[(1, 0)]), (0, 8));
+    assert_eq!(b.closest(&[(1, 0)]), (0, 4));
+    assert_eq!(best_addition(&blocks, &[(1, 0)], true), (2, 1));
   }
 
   #[test]
   fn cdef_parallel_selection_matches_serial_candidates() {
     // Nonuniform errors with repeated minima across row groups and UV indices.
     let measured: Vec<_> = (0..21)
-      .map(|i| MeasuredBlock {
-        sbo: ZERO_SB,
-        directions: CdefDirections { dir: [[0; 8]; 8], var: [[0; 8]; 8] },
-        errors: std::array::from_fn(|d| StrengthErrors {
-          y: std::array::from_fn(|y| {
-            ((i * 3 + y % 23) % 17 * 3 + usize::from(d == 0)) as u64
-          }),
-          uv: std::array::from_fn(|uv| ((i * 7 + uv % 29) % 19 * 2) as u64),
-        }),
+      .map(|i| StrengthErrors {
+        y: std::array::from_fn(|y| ((i * 3 + y % 23) % 17 * 3) as u64),
+        uv: std::array::from_fn(|uv| ((i * 7 + uv % 29) % 19 * 2) as u64),
       })
       .collect();
-    let blocks: Vec<_> = measured.iter().map(|b| &b.errors[1]).collect();
-    let existing = [(11, 14), (22, 7)];
+    let blocks: Vec<_> = measured.iter().collect();
+    let existing = [(11, 4), (22, 7)];
     let expected = |chroma: bool| {
-      let uv_count = if chroma { STRENGTHS } else { 1 };
-      (0..STRENGTHS)
+      let uv_count = if chroma { CHROMA } else { 1 };
+      (0..LUMA)
         .flat_map(|y| (0..uv_count).map(move |uv| (y, uv)))
         .map(|(y, uv)| {
           let distortion = blocks
@@ -388,15 +526,14 @@ mod tests {
         let pair = pool.install(|| best_addition(&blocks, &existing, chroma));
         assert_eq!(pair, expected(chroma));
       }
-      let table = pool.install(|| select_damping(&measured, 0.25, true));
-      assert_eq!(table.1, 1); // Dampings 4, 5 and 6 have identical error.
+      let table = pool.install(|| select_table(&blocks, 0.25, true));
       assert_eq!(*first_table.get_or_insert(table), table);
     }
   }
 
   #[test]
   fn cdef_ties_and_all_skipped_choose_zero() {
-    let tied = StrengthErrors { y: [2; STRENGTHS], uv: [3; STRENGTHS] };
+    let tied = StrengthErrors { y: [2; LUMA], uv: [3; CHROMA] };
     for blocks in [&[&tied][..], &[]] {
       for chroma in [false, true] {
         let (_, bits, pairs) = select_table(blocks, 1.0, chroma);
