@@ -108,6 +108,8 @@ pub struct QuantizationContext {
   ac_offset0: u32,
   ac_offset1: u32,
   ac_mul_add: (u32, u32, u32),
+
+  is_intra: bool,
 }
 
 impl Default for QuantizationContext {
@@ -122,6 +124,7 @@ impl Default for QuantizationContext {
       ac_offset0: Default::default(),
       ac_offset1: Default::default(),
       ac_mul_add: Default::default(),
+      is_intra: false,
     }
   }
 }
@@ -255,14 +258,46 @@ impl QuantizationContext {
     // post-deadzoning.
     //
     // [1] https://jmvalin.ca/notes/theoretical_results.pdf
-    self.dc_offset =
-      self.dc_quant.get() as u32 * (if is_intra { 109 } else { 108 }) / 256;
-    self.ac_offset0 =
-      self.ac_quant.get() as u32 * (if is_intra { 98 } else { 97 }) / 256;
-    self.ac_offset1 =
-      self.ac_quant.get() as u32 * (if is_intra { 109 } else { 108 }) / 256;
-    self.ac_offset_eob =
-      self.ac_quant.get() as u32 * (if is_intra { 88 } else { 44 }) / 256;
+    self.is_intra = is_intra;
+    let [dc, ac0, ac1, eob] = Self::biases(is_intra);
+    self.dc_offset = self.dc_quant.get() as u32 * dc / 256;
+    self.ac_offset0 = self.ac_quant.get() as u32 * ac0 / 256;
+    self.ac_offset1 = self.ac_quant.get() as u32 * ac1 / 256;
+    self.ac_offset_eob = self.ac_quant.get() as u32 * eob / 256;
+  }
+
+  /// Rounding biases, in 1/256 of a quantizer step, for the DC coefficient,
+  /// AC coefficients in the tail of zeroes and ones, other AC coefficients,
+  /// and the eob decision.
+  const fn biases(is_intra: bool) -> [u32; 4] {
+    if is_intra {
+      [109, 98, 109, 88]
+    } else {
+      [108, 97, 108, 44]
+    }
+  }
+
+  /// A copy whose rounding biases keep `rate_weight` percent of their rate
+  /// term. Each bias is `1/2 - lambda * rate / 2`, so a weight of 100 keeps
+  /// the biases and a weight of 0 rounds to the nearest level.
+  pub fn with_rate_weight(&self, rate_weight: u32) -> Self {
+    let weighted = |quant: NonZeroU16, bias: u32| {
+      quant.get() as u32 * (128 * 100 - (128 - bias) * rate_weight)
+        / (256 * 100)
+    };
+    let [dc, ac0, ac1, eob] = Self::biases(self.is_intra);
+    Self {
+      dc_offset: weighted(self.dc_quant, dc),
+      ac_offset0: weighted(self.ac_quant, ac0),
+      ac_offset1: weighted(self.ac_quant, ac1),
+      ac_offset_eob: weighted(self.ac_quant, eob),
+      ..*self
+    }
+  }
+
+  /// The AC quantizer step.
+  pub const fn ac_quant(&self) -> u32 {
+    self.ac_quant.get() as u32
   }
 
   #[inline]

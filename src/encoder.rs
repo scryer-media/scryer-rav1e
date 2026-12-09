@@ -459,7 +459,10 @@ impl<T: Pixel> FrameState<T> {
       cdfs: CDFContext::new(0),
       context_update_tile_id: 0,
       max_tile_size_bytes: 0,
-      deblock: Default::default(),
+      deblock: DeblockState {
+        sharpness: crate::sah_tune::deblock_sharpness(&fi.config),
+        ..Default::default()
+      },
       segmentation: Default::default(),
       restoration: rs,
       frame_me_stats: me_stats,
@@ -497,7 +500,10 @@ impl<T: Pixel> FrameState<T> {
       cdfs: CDFContext::new(0),
       context_update_tile_id: 0,
       max_tile_size_bytes: 0,
-      deblock: Default::default(),
+      deblock: DeblockState {
+        sharpness: crate::sah_tune::deblock_sharpness(&fi.config),
+        ..Default::default()
+      },
       segmentation: Default::default(),
       restoration: rs,
       // A still picture is one key frame: no block is inter coded and no
@@ -1273,7 +1279,27 @@ impl<T: Pixel> FrameInvariants<T> {
     self.lambda =
       qps.lambda * ((1 << (2 * (self.sequence.bit_depth - 8))) as f64);
     self.me_lambda = self.lambda.sqrt();
-    self.dist_scale = qps.dist_scale.map(DistortionScale::from);
+    let mut dist_scale = qps.dist_scale;
+    if self.config.sah_tune
+      && self.sequence.chroma_sampling != ChromaSampling::Cs400
+    {
+      // SAH: svt_av1_rc_calc_qindex_crf_cqp (chroma qindex block)
+      let [u_dc, u_ac, v_dc, v_ac] = crate::sah_tune::chroma_delta_q(
+        self.base_q_idx,
+        self.config.color_description,
+      );
+      let bit_depth = self.sequence.bit_depth;
+      for (pi, dc, ac) in [(1, u_dc, u_ac), (2, v_dc, v_ac)] {
+        // Keep the chroma distortion weight in step with the chroma
+        // quantizer: it scales with the inverse square of the step.
+        let old = ac_q(qps.ac_qi[pi], 0, bit_depth).get() as f64;
+        let new = ac_q(self.base_q_idx, ac, bit_depth).get() as f64;
+        dist_scale[pi] *= (old / new) * (old / new);
+        self.dc_delta_q[pi] = dc;
+        self.ac_delta_q[pi] = ac;
+      }
+    }
+    self.dist_scale = dist_scale.map(DistortionScale::from);
 
     match self.cdef_search_method {
       CDEFSearchMethod::PickFromQ => {
@@ -1581,7 +1607,20 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
   // SAFETY: forward_transform initialized coeffs
   let coeffs = unsafe { slice_assume_init_mut(coeffs) };
 
-  let eob = ts.qc.quantize(coeffs, qcoeffs, tx_size, tx_type);
+  let eob = if fi.config.sah_tune {
+    crate::sah_tune::quantize(
+      fi,
+      &ts.qc,
+      ts.encode_pass,
+      p,
+      coeffs,
+      qcoeffs,
+      tx_size,
+      tx_type,
+    )
+  } else {
+    ts.qc.quantize(coeffs, qcoeffs, tx_size, tx_type)
+  };
 
   let has_coeff = if need_recon_pixel || rdo_type.needs_coeff_rate() {
     debug_assert!((((fi.w_in_b - frame_bo.0.x) << MI_SIZE_LOG2) >> xdec) >= 4);
@@ -1888,6 +1927,8 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
 ) -> (bool, ScaledDistortion) {
   let planes =
     if fi.sequence.chroma_sampling == ChromaSampling::Cs400 { 1 } else { 3 };
+  // Only the coding of a block for the bitstream carries encoder stats.
+  ts.encode_pass = enc_stats.is_some();
   let is_inter = !luma_mode.is_intra();
   if is_inter {
     assert!(luma_mode == chroma_mode);

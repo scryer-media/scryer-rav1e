@@ -91,6 +91,7 @@ mod predict;
 mod quantize;
 mod rdo;
 mod rdo_tables;
+mod sah_tune;
 #[macro_use]
 mod util;
 mod ac_bias;
