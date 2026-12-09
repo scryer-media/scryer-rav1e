@@ -48,7 +48,6 @@ use crate::rdo_tables::*;
 use crate::tiling::*;
 use crate::transform::{TxSet, TxSize, TxType, RAV1E_TX_TYPES};
 use crate::util::{init_slice_repeat_mut, Aligned, Pixel};
-use crate::motion_stats::{PRUNE_OBMC, PRUNE_WARP};
 use crate::warp::{warp_plane, WarpModel};
 use crate::write_tx_blocks;
 use crate::write_tx_tree;
@@ -852,7 +851,7 @@ fn luma_chroma_mode_rdo<T: Pixel>(
   motion_mode: MotionMode, mode_set_chroma: &[PredictionMode],
   luma_mode_is_intra: bool, mode_context: usize,
   mv_stack: &ArrayVec<CandidateMV, 9>, angle_delta: AngleDelta,
-) {
+) -> f64 {
   let PlaneConfig { xdec, ydec, .. } = ts.input.planes[1].cfg;
 
   let is_chroma_block =
@@ -870,17 +869,18 @@ fn luma_chroma_mode_rdo<T: Pixel>(
       || luma_mode == PredictionMode::NEW_NEARESTMV)
       && !dmv_in_range(mvs[0], ref_mvs[0])
     {
-      return;
+      return f64::MAX;
     }
 
     if (luma_mode == PredictionMode::NEW_NEWMV
       || luma_mode == PredictionMode::NEAREST_NEWMV)
       && !dmv_in_range(mvs[1], ref_mvs[1])
     {
-      return;
+      return f64::MAX;
     }
   }
 
+  let mut cand_rd = f64::MAX;
   // Find the best chroma prediction mode for the current luma prediction mode
   let mut chroma_rdo = |skip: bool| -> bool {
     use crate::segmentation::select_segment;
@@ -953,6 +953,7 @@ fn luma_chroma_mode_rdo<T: Pixel>(
         };
         let is_zero_dist = distortion.0 == 0;
         let rd = compute_rd_cost(fi, rate, distortion);
+        cand_rd = cand_rd.min(rd);
         if rd < best.rd_cost {
           //if rd < best.rd_cost || luma_mode == PredictionMode::NEW_NEWMV {
           best.rd_cost = rd;
@@ -985,6 +986,7 @@ fn luma_chroma_mode_rdo<T: Pixel>(
   if !zero_distortion {
     chroma_rdo(false);
   }
+  cand_rd
 }
 
 /// RDO-based mode decision
@@ -1158,7 +1160,7 @@ pub fn rdo_mode_decision<T: Pixel>(
 
 mod interp_model;
 mod motion_mode_search;
-use motion_mode_search::{block_variance, MotionModeSearch};
+use motion_mode_search::MotionModeSearch;
 
 /// Rank distinct predictions, retaining the cheapest syntax for equivalent pairs.
 fn rank_interp_filters<T: Pixel>(
@@ -1497,10 +1499,8 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
   for k in 0..inter_mode_set.len() {
     let (luma_mode, i) = inter_mode_set[k];
     let mvs = mvs_set[k];
-    let face_off = motion_mode_set[k] == MotionMode::SIMPLE_TRANSLATION
-      && motion_modes.faces_off_obmc(fi, cw, luma_mode, ref_frames_set[i]);
     // Calculate SATD for each mode
-    if num_modes_rdo != inter_mode_set.len() || face_off {
+    if num_modes_rdo != inter_mode_set.len() {
       let tile_rect = ts.tile_rect();
       let rec = &mut ts.rec.planes[0];
       let po = tile_bo.plane_offset(rec.plane_cfg);
@@ -1563,7 +1563,7 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
       } else {
         cpu
       };
-      let mut satd = get_satd(
+      let satd = get_satd(
         &plane_org,
         &plane_ref,
         bsize.width(),
@@ -1571,39 +1571,14 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
         fi.sequence.bit_depth,
         cpu,
       );
-      if face_off {
-        // SAH: obmc_trans_face_off compares the fast cost of translation
-        // and of OBMC with the unrefined vector, with the variance as the
-        // distortion.
-        let (w, h) = (bsize.width(), bsize.height());
-        let translation = block_variance(&plane_org, &plane_ref, w, h);
-        motion_modes.blend_obmc(&mut rec_region, fi.cpu_feature_level);
-        let plane_ref = rec_region.as_const();
-        let obmc = block_variance(&plane_org, &plane_ref, w, h);
-        let rate = motion_modes.obmc_rate_delta(fi, cw, ref_frames_set[i]);
-        let delta = obmc as f64 - translation as f64
-          + fi.lambda * rate as f64 / f64::from(1 << OD_BITRES);
-        if delta <= 0.0 {
-          motion_mode_set[k] = MotionMode::OBMC_CAUSAL;
-          satd = get_satd(
-            &plane_org,
-            &plane_ref,
-            bsize.width(),
-            bsize.height(),
-            fi.sequence.bit_depth,
-            cpu,
-          );
-        }
-      }
       satds.push(satd);
     } else {
       satds.push(0);
     }
   }
 
-  let mut sorted =
-    izip!(inter_mode_set, mvs_set, satds, motion_mode_set)
-      .collect::<ArrayVec<_, 48>>();
+  let mut sorted = izip!(inter_mode_set, mvs_set, satds, motion_mode_set)
+    .collect::<ArrayVec<_, 48>>();
   if num_modes_rdo != sorted.len() {
     sorted.sort_by_key(|((_mode, _i), _mvs, satd, _)| *satd);
   }
@@ -1616,7 +1591,7 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
                       filters,
                       motion_mode| {
     let previous_best = best.rd_cost;
-    luma_chroma_mode_rdo(
+    let rd = luma_chroma_mode_rdo(
       luma_mode,
       fi,
       bsize,
@@ -1636,7 +1611,7 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
       &mv_stacks[i],
       AngleDelta::default(),
     );
-    best.rd_cost < previous_best
+    (best.rd_cost < previous_best, rd)
   };
 
   let mut scratch = fi
@@ -1650,73 +1625,107 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
   } else {
     fi.default_filter
   }; 2];
-  let mut evaluate_modes = |ts: &mut TileStateMut<'_, T>,
-                            cw: &mut ContextWriter,
-                            mode: PredictionMode,
-                            i: usize,
-                            mvs: [MotionVector; 2],
-                            filters,
-                            motion_mode: MotionMode| {
-    let refs = ref_frames_set[i];
-    let mut won = None;
-    match motion_mode {
-      // SAH: a candidate keeps the motion mode it was injected or faced
-      // off with.
-      MotionMode::WARPED_CAUSAL => {
-        let mvs = motion_modes
-          .staged_warp_mvs(fi, ts, cw, mode, refs, mvs, &mv_stacks[i]);
-        if evaluate(ts, cw, mode, i, mvs, warp_filters, motion_mode) {
-          won = Some((motion_mode, mvs));
+  let winners_cap = crate::motion_stats::motion_mode_winners(fi);
+  let mut evaluate_modes =
+    |ts: &mut TileStateMut<'_, T>,
+     cw: &mut ContextWriter,
+     mode: PredictionMode,
+     i: usize,
+     mvs: [MotionVector; 2],
+     filters,
+     motion_mode: MotionMode| {
+      let refs = ref_frames_set[i];
+      let mut won = None;
+      match motion_mode {
+        // SAH: a warped candidate keeps the motion mode it was injected with.
+        MotionMode::WARPED_CAUSAL => {
+          let mvs = motion_modes.staged_warp_mvs(
+            fi,
+            ts,
+            cw,
+            mode,
+            refs,
+            mvs,
+            &mv_stacks[i],
+          );
+          if evaluate(ts, cw, mode, i, mvs, warp_filters, motion_mode).0 {
+            won = Some((motion_mode, mvs));
+          }
+          (won, f64::MAX)
         }
-        return won;
-      }
-      MotionMode::OBMC_CAUSAL => {
-        let mvs = motion_modes
-          .faced_off_obmc_mvs(fi, ts, mode, refs, mvs, &mv_stacks[i]);
-        if evaluate(ts, cw, mode, i, mvs, filters, motion_mode) {
-          won = Some((motion_mode, mvs));
-        }
-      }
-      _ => {
-        if evaluate(ts, cw, mode, i, mvs, filters, motion_mode) {
-          won = Some((motion_mode, mvs));
-        }
-        if !PRUNE_OBMC {
+        MotionMode::OBMC_CAUSAL => {
           if let Some(mvs) =
             motion_modes.obmc_mvs(fi, ts, cw, mode, refs, mvs, &mv_stacks[i])
           {
-            if evaluate(ts, cw, mode, i, mvs, filters, MotionMode::OBMC_CAUSAL)
-            {
-              won = Some((MotionMode::OBMC_CAUSAL, mvs));
+            if evaluate(ts, cw, mode, i, mvs, filters, motion_mode).0 {
+              won = Some((motion_mode, mvs));
             }
           }
+          (won, f64::MAX)
+        }
+        _ => {
+          let (better, rd) =
+            evaluate(ts, cw, mode, i, mvs, filters, motion_mode);
+          if better {
+            won = Some((motion_mode, mvs));
+          }
+          if winners_cap.is_none() {
+            if let Some(mvs) =
+              motion_modes.obmc_mvs(fi, ts, cw, mode, refs, mvs, &mv_stacks[i])
+            {
+              if evaluate(
+                ts,
+                cw,
+                mode,
+                i,
+                mvs,
+                filters,
+                MotionMode::OBMC_CAUSAL,
+              )
+              .0
+              {
+                won = Some((MotionMode::OBMC_CAUSAL, mvs));
+              }
+            }
+          }
+          (won, rd)
         }
       }
-    }
-    if !PRUNE_WARP {
-      if let Some(mvs) =
-        motion_modes.warp_mvs(fi, ts, cw, mode, refs, mvs, &mv_stacks[i])
-      {
-        if evaluate(
-          ts,
-          cw,
-          mode,
-          i,
-          mvs,
-          warp_filters,
-          MotionMode::WARPED_CAUSAL,
-        ) {
-          won = Some((MotionMode::WARPED_CAUSAL, mvs));
-        }
-      }
-    }
-    won
-  };
+    };
   let mut refine = None;
+  // libaom: handle_winner_cand keeps the best translation candidates, by RD,
+  // for evaluate_motion_mode_for_winner_candidates.
+  let mut winners = ArrayVec::<
+    (
+      f64,
+      PredictionMode,
+      usize,
+      [MotionVector; 2],
+      Option<ArrayVec<[FilterMode; 2], 4>>,
+    ),
+    10,
+  >::new();
+  let mut add_winner = |rd: f64,
+                        entry: (
+    PredictionMode,
+    usize,
+    [MotionVector; 2],
+    Option<ArrayVec<[FilterMode; 2], 4>>,
+  )| {
+    let Some(cap) = winners_cap else { return };
+    let at = winners.iter().position(|w| rd < w.0).unwrap_or(winners.len());
+    if at < cap {
+      if winners.len() == cap {
+        winners.pop();
+      }
+      winners.insert(at, (rd, entry.0, entry.1, entry.2, entry.3));
+    }
+  };
   for &((mode, i), mvs, _, motion_mode) in sorted.iter().take(num_modes_rdo) {
     if motion_mode == MotionMode::WARPED_CAUSAL {
       // libaom: warped motion has no interpolation filter to refine.
       if evaluate_modes(ts, cw, mode, i, mvs, warp_filters, motion_mode)
+        .0
         .is_some()
       {
         refine = None;
@@ -1733,13 +1742,33 @@ fn inter_frame_rdo_mode_decision<T: Pixel>(
         mvs,
         scratch,
       );
-      if let Some(won) =
-        evaluate_modes(ts, cw, mode, i, mvs, ranked[0], motion_mode)
-      {
+      let (won, rd) =
+        evaluate_modes(ts, cw, mode, i, mvs, ranked[0], motion_mode);
+      add_winner(rd, (mode, i, mvs, Some(ranked.clone())));
+      if let Some(won) = won {
         refine = Some((mode, i, won, ranked));
       }
     } else {
-      evaluate_modes(ts, cw, mode, i, mvs, [fi.default_filter; 2], motion_mode);
+      let (_, rd) = evaluate_modes(
+        ts,
+        cw,
+        mode,
+        i,
+        mvs,
+        [fi.default_filter; 2],
+        motion_mode,
+      );
+      add_winner(rd, (mode, i, mvs, None));
+    }
+  }
+  drop(add_winner);
+  // libaom: evaluate_motion_mode_for_winner_candidates
+  for (_, mode, i, mvs, ranked) in winners {
+    let filters = ranked.as_ref().map_or([fi.default_filter; 2], |r| r[0]);
+    let (won, _) =
+      evaluate_modes(ts, cw, mode, i, mvs, filters, MotionMode::OBMC_CAUSAL);
+    if let (Some(won), Some(ranked)) = (won, ranked) {
+      refine = Some((mode, i, won, ranked));
     }
   }
   drop(evaluate_modes);

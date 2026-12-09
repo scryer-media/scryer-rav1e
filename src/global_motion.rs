@@ -51,8 +51,7 @@ const GM_ALPHA_MAX: i32 = 1 << GM_ABS_ALPHA_BITS;
 const ERRORADV_TR: f64 = 0.65;
 const ERRORADV_EARLY_TR: f64 = 0.70;
 const ERRORADV_PROD_TR: f64 = 20000.0;
-const NUM_REFINEMENT_STEPS: u32 =
-  if crate::motion_stats::PRUNE_GM { 2 } else { 5 };
+const NUM_REFINEMENT_STEPS: u32 = 2;
 const AV1_PROB_COST_SHIFT: u32 = 9;
 
 // libaom: warped_motion.h
@@ -1519,7 +1518,8 @@ fn global_motion_for_ref<T: Pixel>(
   if ref_frame_error == 0 {
     return best;
   }
-  let warp_error = ctx.refine(fi, rf, &mut gm, ref_frame_error, NUM_REFINEMENT_STEPS);
+  let warp_error =
+    ctx.refine(fi, rf, &mut gm, ref_frame_error, NUM_REFINEMENT_STEPS);
   if gm.wmtype <= GlobalMVMode::TRANSLATION {
     return best;
   }
@@ -1576,7 +1576,7 @@ fn search_refs<T: Pixel>(
       continue;
     }
     // libaom: a reference above the frame in the pyramid is not searched.
-    if crate::motion_stats::PRUNE_GM && rec.pyramid_level > fi.pyramid_level {
+    if rec.pyramid_level > fi.pyramid_level {
       continue;
     }
     let dist = fi.sequence.get_relative_dist(rec.order_hint, fi.order_hint);
@@ -1612,7 +1612,7 @@ pub fn estimate_global_motion<T: Pixel>(
     [GlobalMVMode::IDENTITY; INTER_REFS_PER_FRAME];
   if !fi.config.motion_modes
     || fi.frame_type != crate::api::FrameType::INTER
-    || (crate::motion_stats::PRUNE_GM && fi.motion_stats.gm_search_disabled)
+    || fi.motion_stats.gm_search_disabled
   {
     return;
   }
@@ -1883,8 +1883,13 @@ mod tests {
     assert_eq!(error, EXPECTED_UNREFINED_ERROR);
     assert_eq!((unrefined.wmtype, unrefined.mat), EXPECTED_CONVERTED);
     let mut speed2 = gm;
-    let error =
-      ctx.refine(&fi, LAST_FRAME, &mut speed2, ref_error, NUM_REFINEMENT_STEPS);
+    let error = ctx.refine(
+      &fi,
+      LAST_FRAME,
+      &mut speed2,
+      ref_error,
+      NUM_REFINEMENT_STEPS,
+    );
     assert_eq!((error, speed2.wmtype, speed2.mat), EXPECTED_SPEED2_REFINED);
     let warp_error = ctx.refine(&fi, LAST_FRAME, &mut gm, ref_error, 5);
     assert_eq!(
