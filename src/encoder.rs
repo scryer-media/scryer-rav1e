@@ -1402,7 +1402,7 @@ fn diff<T: Pixel>(
   }
 }
 
-fn get_qidx<T: Pixel>(
+pub(crate) fn get_qidx<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, cw: &ContextWriter,
   tile_bo: TileBlockOffset,
 ) -> u8 {
@@ -1415,192 +1415,69 @@ fn get_qidx<T: Pixel>(
   qidx
 }
 
-// Average the distortion scale over the visible samples of this transform.
-fn mean_tx_distortion_scale(
-  frame_bo: PlaneBlockOffset, xdec: usize, ydec: usize, width: usize,
-  height: usize, scale_at: impl Fn(PlaneBlockOffset) -> f64,
-) -> f64 {
-  if width == 0 || height == 0 {
-    return 1.0;
-  }
-  let x0 = (frame_bo.0.x << MI_SIZE_LOG2) >> xdec;
-  let y0 = (frame_bo.0.y << MI_SIZE_LOG2) >> ydec;
-  let (x1, y1) = (x0 + width, y0 + height);
-  let cell_w = IMPORTANCE_BLOCK_SIZE >> xdec;
-  let cell_h = IMPORTANCE_BLOCK_SIZE >> ydec;
-  let mut total = 0.0;
-  for y in y0 / cell_h..y1.div_ceil(cell_h) {
-    let rows = y1.min((y + 1) * cell_h) - y0.max(y * cell_h);
-    for x in x0 / cell_w..x1.div_ceil(cell_w) {
-      let cols = x1.min((x + 1) * cell_w) - x0.max(x * cell_w);
-      let bo = PlaneBlockOffset(BlockOffset {
-        x: x << IMPORTANCE_BLOCK_TO_BLOCK_SHIFT,
-        y: y << IMPORTANCE_BLOCK_TO_BLOCK_SHIFT,
-      });
-      total += (rows * cols) as f64 * scale_at(bo);
-    }
-  }
-  total / (width * height) as f64
-}
-
-fn coeff_candidate_distortion<T: Pixel>(
-  fi: &FrameInvariants<T>, qc: &QuantizationContext, p: usize,
-  src: &PlaneRegion<'_, T>, pred: &PlaneRegion<'_, T>, levels: &[T::Coeff],
-  eob: u16, tx: TxSize, ty: TxType, matrix: Option<&[u8]>, w: usize, h: usize,
-  source_coeffs: &[T::Coeff], cell_source: Option<&PlaneRegion<'_, T>>,
-) -> f64 {
-  let measure = |rec: &PlaneRegion<'_, T>, dequant: &[T::Coeff]| {
-    let bias = |area, size| {
-      distortion_scale(fi, src.subregion(area).frame_block_offset(), size)
-    };
-    let dist = if let Some(tile) = cell_source {
-      // Score the enclosing 8x8 activity cell. Its source outside the current
-      // transform contributes to variance, with zero assumed prediction error.
-      let x0 = src.rect().x as usize;
-      let y0 = src.rect().y as usize;
-      let cfg = PlaneConfig::new(8, 8, 0, 0, 0, 0, mem::size_of::<T>());
-      let mut pixels = Aligned::new([T::cast_from(0); 8 * 64]);
-      let mut cell = PlaneRegionMut::from_slice(
-        &mut pixels.data,
-        &cfg,
-        Rect { x: 0, y: 0, width: 8, height: 8 },
-      );
-      let mut sum = Distortion::zero();
-      for y in (y0 & !7..y0 + h).step_by(8) {
-        for x in (x0 & !7..x0 + w).step_by(8) {
-          let source = tile.subregion(Area::StartingAt {
-            x: x as isize - tile.rect().x,
-            y: y as isize - tile.rect().y,
-          });
-          let cw = 8.min(fi.width - x);
-          let ch = 8.min(fi.height - y);
-          for yy in 0..ch {
-            cell[yy][..cw].copy_from_slice(&source[yy][..cw]);
-            if (y0..y0 + h).contains(&(y + yy)) {
-              let a = x.max(x0);
-              let b = (x + cw).min(x0 + w);
-              cell[yy][a - x..b - x]
-                .copy_from_slice(&rec[y + yy - y0][a - x0..b - x0]);
-            }
-          }
-          sum += cdef_dist_wxh(
-            &source,
-            &cell.as_const(),
-            cw,
-            ch,
-            fi.sequence.bit_depth,
-            |_, size| distortion_scale(fi, source.frame_block_offset(), size),
-            fi.cpu_feature_level,
-          );
-        }
-      }
-      sum
-    } else if p == 0 && fi.config.tune == Tune::Psychovisual {
-      cdef_dist_wxh(
-        src,
-        rec,
-        w,
-        h,
-        fi.sequence.bit_depth,
-        bias,
-        fi.cpu_feature_level,
-      )
-    } else if w % 4 != 0 || h % 4 != 0 {
-      // The SIMD SSE kernels operate on whole 4x4 units. Include every
-      // visible edge sample when the frame ends part way through a unit.
-      let mut sum = Distortion::zero();
-      let block = BlockSize::from_width_and_height(
-        4 << src.plane_cfg.xdec,
-        4 << src.plane_cfg.ydec,
-      );
-      for y in (0..h).step_by(4) {
-        for x in (0..w).step_by(4) {
-          let mut sse = 0_u64;
-          for yy in y..(y + 4).min(h) {
-            for xx in x..(x + 4).min(w) {
-              sse += u64::from(
-                i32::cast_from(src[yy][xx])
-                  .abs_diff(i32::cast_from(rec[yy][xx])),
-              )
-              .pow(2);
-            }
-          }
-          sum += RawDistortion::new(sse)
-            * bias(Area::StartingAt { x: x as isize, y: y as isize }, block);
-        }
-      }
-      sum
-    } else {
-      sse_wxh(
-        src,
-        rec,
-        w,
-        h,
-        bias,
-        fi.sequence.bit_depth,
-        fi.cpu_feature_level,
-      )
-    };
-    let mut cost = dist.0 as f64;
-    if let Some(weights) = matrix {
-      // Apply the forward matrix's weighted/unweighted residual-energy ratio
-      // to the measured pixel error. Uniform weights leave its scale intact,
-      // and the spatial activity and temporal weights still apply per cell.
-      let mut error = 0i64;
-      let mut weighted = 0i64;
-      for (i, &c) in source_coeffs.iter().enumerate() {
-        let diff = i64::from(i32::cast_from(c))
-          - dequant.get(i).map_or(0, |&r| i64::from(i32::cast_from(r)));
-        let sq = diff * diff;
-        error += sq;
-        let forward = weights
-          .get(i)
-          .map_or(32, |&v| (1024 + i64::from(v) / 2) / i64::from(v));
-        weighted += sq * forward * forward;
-      }
-      if error > 0 {
-        cost *= weighted as f64 / (1024.0 * error as f64);
-      }
-    }
-    cost * f64::from(fi.dist_scale[p])
+fn coeff_opt_lambda<T: Pixel>(
+  fi: &FrameInvariants<T>, bo: PlaneBlockOffset, width: usize, height: usize,
+  plane: usize,
+) -> u64 {
+  // SAH: svt_aom_compute_rd_mult_based_on_qindex.
+  let depth = fi.sequence.bit_depth;
+  // SAH: reset_enc_dec. Segmentation alters quantization but not the picture lambda.
+  let q = f64::from(dc_q(fi.base_q_idx, 0, depth).get());
+  let base = if fi.intra_only {
+    3.3
+  } else if fi.pyramid_level == 0 {
+    3.25
+  } else {
+    3.2
   };
-  if eob == 0 {
-    return measure(pred, &[]);
+  let mut lambda = ((base + 0.0015 * q) * q * q) as u64;
+  let shift = 2 * (depth - 8);
+  lambda = ((lambda + ((1 << shift) >> 1)) >> shift).clamp(1, i32::MAX as u64);
+  // SAH: update_lambda, svt_aom_lambda_assign. Shown leaf pictures use LF_UPDATE.
+  let leaf = !fi.intra_only && fi.pyramid_level != 0 && fi.show_frame;
+  let factor =
+    [[150, 180], [128, 144]][usize::from(depth != 8)][usize::from(leaf)];
+  lambda = (lambda * factor) >> 7;
+  if depth == 10 {
+    lambda *= 16;
   }
-  let cfg = PlaneConfig::new(
-    tx.width(),
-    tx.height(),
-    src.plane_cfg.xdec,
-    src.plane_cfg.ydec,
-    0,
-    0,
-    mem::size_of::<T>(),
-  );
-  let mut pixels = Aligned::new([T::cast_from(0); 64 * 64]);
-  let mut rec = PlaneRegionMut::from_slice(
-    &mut pixels.data,
-    &cfg,
-    Rect { x: 0, y: 0, width: tx.width(), height: tx.height() },
-  );
-  for (d, s) in rec.rows_iter_mut().zip(pred.rows_iter()) {
-    d.copy_from_slice(s);
+  let temporal_rdo = fi.config.temporal_rdo();
+  let activity_rdo = plane == 0 && fi.config.tune == Tune::Psychovisual;
+  if (temporal_rdo || activity_rdo) && width != 0 && height != 0 {
+    // SAH: svt_aom_set_tuned_blk_lambda, aom_av1_set_ssim_rdmult.
+    // Use the native 8x8 distortion factors covered by this transform.
+    // Their reciprocals scale lambda. The chroma pixel metric uses SSE.
+    let data = fi.coded_frame_data.as_ref().unwrap();
+    let x0 = bo.0.x >> IMPORTANCE_BLOCK_TO_BLOCK_SHIFT;
+    let y0 = bo.0.y >> IMPORTANCE_BLOCK_TO_BLOCK_SHIFT;
+    let x1 = ((bo.0.x << MI_SIZE_LOG2) + width)
+      .div_ceil(IMPORTANCE_BLOCK_SIZE)
+      .min(data.w_in_imp_b);
+    let y1 = ((bo.0.y << MI_SIZE_LOG2) + height)
+      .div_ceil(IMPORTANCE_BLOCK_SIZE)
+      .min(data.h_in_imp_b);
+    let count = (x1 - x0) * (y1 - y0);
+    if count != 0 {
+      let mut temporal = 0.0;
+      let mut activity = 0.0;
+      for y in y0..y1 {
+        for x in x0..x1 {
+          let index = y * data.w_in_imp_b + x;
+          if temporal_rdo {
+            temporal -= f64::from(data.distortion_scales[index]).ln();
+          }
+          if activity_rdo {
+            activity -= f64::from(data.activity_scales[index]).ln();
+          }
+        }
+      }
+      lambda =
+        (lambda as f64 * (temporal / count as f64).exp()).round() as u64;
+      lambda =
+        (lambda as f64 * (activity / count as f64).exp()).round() as u64;
+    }
   }
-  let mut dequant =
-    Aligned::<[MaybeUninit<T::Coeff>; 32 * 32]>::uninit_array();
-  let dequant = &mut dequant.data[..levels.len()];
-  qc.dequantize_optimized(levels, dequant, matrix, fi.sequence.bit_depth);
-  // SAFETY: dequantize_optimized initialized every entry.
-  let dequant = unsafe { slice_assume_init_mut(dequant) };
-  inverse_transform_add(
-    dequant,
-    &mut rec,
-    eob,
-    tx,
-    ty,
-    fi.sequence.bit_depth,
-    fi.cpu_feature_level,
-  );
-  measure(&rec.as_const(), dequant)
+  lambda
 }
 
 fn tx_coefficient_distortion<T: Coefficient, const WIDE: bool>(
@@ -1626,6 +1503,29 @@ fn tx_coefficient_distortion<T: Coefficient, const WIDE: bool>(
     .map(|&a| square_error(i32::cast_from(a), 0));
   let rounding = 1 << (scale_bits - 1);
   coded.chain(tail).fold(rounding, u64::wrapping_add) >> scale_bits
+}
+
+fn qm_tx_distortion<T: Coefficient>(
+  coeffs: &[T], reconstructed: &[T], matrix: Option<&[u8]>, tx_size: TxSize,
+  scale_bits: usize,
+) -> u64 {
+  // SAH: svt_av1_init_qmpsnr_weights. The outer metric indexes the DCT scan
+  // by column-major coefficient position, including rectangular transforms.
+  let scan = crate::scan_order::av1_scan_orders[tx_size as usize]
+    [TxType::DCT_DCT as usize]
+    .scan;
+  let mut distortion = 0;
+  for (pos, (&c, &r)) in coeffs.iter().zip(reconstructed).enumerate() {
+    let error = i64::from(i32::cast_from(c)) - i64::from(i32::cast_from(r));
+    let weight = i64::from(forward_weight(matrix, usize::from(scan[pos])));
+    // SAH: svt_qm_full_distortion_c. Round each weighted squared error.
+    distortion += ((error * weight).unsigned_abs().pow(2) + 512) >> 10;
+  }
+  // SAH: tx_type_search. Uncoded quadrants contribute their energy.
+  for &c in &coeffs[reconstructed.len()..] {
+    distortion += i64::from(i32::cast_from(c)).unsigned_abs().pow(2);
+  }
+  distortion >> scale_bits
 }
 
 /// For a transform block,
@@ -1818,33 +1718,13 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
         frame_clipped_txh,
       )
     };
-    // SVT's full-search plane multipliers with neutral sharpness, normalized
-    // to inter luma. The frame lambda already accounts for bit depth.
-    let multiplier = [[17.0, 13.0], [16.0, 10.0]]
-      [usize::from(!mode.is_intra())][usize::from(p != 0)]
-      / 16.0;
-    // Spatial RDO weights each 8x8 separately. Transform coefficients span
-    // the full block, so use its mean activity and temporal weight for the proposal.
-    let perceptual_luma = p == 0 && fi.config.tune == Tune::Psychovisual;
-    let bias = if fi.config.temporal_rdo() || perceptual_luma {
-      mean_tx_distortion_scale(
-        frame_bo,
-        xdec,
-        ydec,
-        visible_tx_w,
-        visible_tx_h,
-        |bo| {
-          f64::from(if perceptual_luma {
-            spatiotemporal_scale(fi, bo, BlockSize::BLOCK_8X8)
-          } else {
-            distortion_scale(fi, bo, BlockSize::BLOCK_8X8)
-          })
-        },
-      )
-    } else {
-      1.0
-    };
-    let lambda = fi.lambda * multiplier / (bias * f64::from(fi.dist_scale[p]));
+    let lambda = coeff_opt_lambda(
+      fi,
+      frame_bo,
+      visible_tx_w << xdec,
+      visible_tx_h << ydec,
+      p,
+    );
     ts.qc.quantize_optimized(
       coeffs,
       qcoeffs,
@@ -1853,29 +1733,10 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
       matrix,
       fi.sequence.bit_depth,
       lambda,
+      !mode.is_intra(),
+      p != 0,
+      rdo_type == RDOType::Encode,
       rate,
-      |levels, eob, bits| {
-        let distortion = coeff_candidate_distortion(
-          fi,
-          &ts.qc,
-          p,
-          &ts.input_tile.planes[p].subregion(area),
-          &rec.subregion(area),
-          levels,
-          eob,
-          tx_size,
-          tx_type,
-          matrix,
-          visible_tx_w,
-          visible_tx_h,
-          coeffs,
-          (perceptual_luma
-            && bsize.width().min(bsize.height()) >= 8
-            && tx_size.width().min(tx_size.height()) < 8)
-            .then_some(&ts.input_tile.planes[p]),
-        );
-        distortion + fi.lambda * bits
-      },
     )
   } else if let Some(matrix) = matrix {
     ts.qc.quantize_with_matrix(coeffs, qcoeffs, tx_size, tx_type, Some(matrix))
@@ -1947,9 +1808,11 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
   // SAFETY: dequantize initialized rcoeffs
   let rcoeffs = unsafe { slice_assume_init_mut(rcoeffs) };
 
+  let flat_qm_plane =
+    rdo_type == RDOType::QmTxDistRealRate && fi.qm_levels[p] == 15;
   if eob == 0 {
     // All zero coefficients is a no-op
-  } else if !fi.use_tx_domain_distortion || need_recon_pixel {
+  } else if !fi.use_tx_domain_distortion || need_recon_pixel || flat_qm_plane {
     inverse_transform_add(
       rcoeffs,
       &mut rec.subregion_mut(area),
@@ -1961,27 +1824,39 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
     );
   }
 
-  let tx_dist =
-    if rdo_type.needs_tx_dist() && visible_tx_w != 0 && visible_tx_h != 0 {
-      let scale_bits = 2 * (3 - get_log_tx_scale(tx_size));
-      let raw_tx_dist = if fi.config.coeff_opt {
-        tx_coefficient_distortion::<_, true>(coeffs, rcoeffs, scale_bits)
-      } else {
-        tx_coefficient_distortion::<_, false>(coeffs, rcoeffs, scale_bits)
-      };
-
-      if rdo_type == RDOType::TxDistEstRate && !optimize {
-        // look up rate and distortion in table
-        let estimated_rate =
-          estimate_rate(fi.base_q_idx, tx_size, raw_tx_dist);
-        w.add_bits_frac(estimated_rate as u32);
-      }
-
-      let bias = distortion_scale(fi, ts.to_frame_block_offset(tx_bo), bsize);
-      RawDistortion::new(raw_tx_dist) * bias * fi.dist_scale[p]
+  let tx_dist = if rdo_type.needs_tx_dist()
+    && !flat_qm_plane
+    && visible_tx_w != 0
+    && visible_tx_h != 0
+  {
+    let scale_bits = 2 * (3 - get_log_tx_scale(tx_size));
+    let raw_tx_dist = if rdo_type == RDOType::QmTxDistRealRate {
+      qm_tx_distortion(coeffs, rcoeffs, matrix, tx_size, scale_bits)
+    } else if fi.config.coeff_opt {
+      tx_coefficient_distortion::<_, true>(coeffs, rcoeffs, scale_bits)
     } else {
-      ScaledDistortion::zero()
+      tx_coefficient_distortion::<_, false>(coeffs, rcoeffs, scale_bits)
     };
+
+    if rdo_type == RDOType::TxDistEstRate && !optimize {
+      // look up rate and distortion in table
+      let estimated_rate = estimate_rate(fi.base_q_idx, tx_size, raw_tx_dist);
+      w.add_bits_frac(estimated_rate as u32);
+    }
+
+    let bias = if rdo_type == RDOType::QmTxDistRealRate {
+      let footprint = BlockSize::from_width_and_height(
+        tx_size.width() << xdec,
+        tx_size.height() << ydec,
+      );
+      spatiotemporal_scale(fi, frame_bo, footprint)
+    } else {
+      distortion_scale(fi, frame_bo, bsize)
+    };
+    RawDistortion::new(raw_tx_dist) * bias * fi.dist_scale[p]
+  } else {
+    ScaledDistortion::zero()
+  };
 
   (has_coeff, tx_dist)
 }
@@ -2963,7 +2838,7 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
   bsize: BlockSize, tile_bo: TileBlockOffset, ref_rd_cost: f64,
   inter_cfg: &InterConfig, enc_stats: &mut EncoderStats,
 ) -> PartitionGroupParameters {
-  let rdo_type = RDOType::PixelDistRealRate;
+  let rdo_type = RDOType::Encode;
   let mut rd_cost = f64::MAX;
   let mut best_rd = f64::MAX;
   let mut rdo_output = PartitionGroupParameters {
@@ -3468,7 +3343,7 @@ fn encode_partition_topdown<T: Pixel, W: Writer>(
         tx_type,
         mode_context,
         &mv_stack,
-        RDOType::PixelDistRealRate,
+        RDOType::Encode,
         true,
         Some(enc_stats),
       );
@@ -4181,41 +4056,61 @@ mod test {
   use super::*;
 
   #[test]
-  fn coeff_opt_mean_temporal_scale_weights_visible_samples() {
-    // The last 4:2:2 importance cell holds just one of 13 visible chroma
-    // samples, while each preceding cell holds four.
-    let origin = PlaneBlockOffset(BlockOffset { x: 0, y: 0 });
-    let weight = mean_tx_distortion_scale(origin, 1, 0, 13, 8, |bo| {
-      if bo.0.x == 6 {
-        14.0
-      } else {
-        1.0
+  fn coeff_opt_outer_qm_distortion_matches_reference() {
+    // SAH: svt_av1_init_qmpsnr_weights, svt_qm_full_distortion_c, tx_type_search.
+    // Reference outputs include the unweighted energy outside the coded extent.
+    for (tx, expected) in [
+      (TxSize::TX_4X8, [568, 518]),
+      (TxSize::TX_16X32, [31_269, 28_932]),
+      (TxSize::TX_16X64, [4_594_863, 4_592_526]),
+      (TxSize::TX_64X16, [4_594_863, 4_592_526]),
+      (TxSize::TX_64X64, [109_603_438, 109_582_503]),
+    ] {
+      let c: Vec<i32> =
+        (0..tx.area()).map(|i| (i as i32 * 991) % 1307 - 653).collect();
+      let coded = tx.width().min(32) * tx.height().min(32);
+      let r: Vec<i32> = c[..coded].iter().map(|v| v / 67 * 65).collect();
+      for (plane, result) in expected.into_iter().enumerate() {
+        let m = quant_matrix(7, plane != 0, tx);
+        assert_eq!(
+          qm_tx_distortion(&c, &r, m, tx, 2 * (3 - get_log_tx_scale(tx))),
+          result
+        );
       }
-    });
-    assert_eq!(weight, 2.0);
-
-    // Independent per-sample lookup with a non-cell-aligned luma origin
-    // and partial cells in both dimensions.
-    let offset = PlaneBlockOffset(BlockOffset { x: 3, y: 1 });
-    for (xdec, ydec) in [(0, 0), (1, 0), (1, 1)] {
-      let (w, h) = (13usize, 9usize);
-      let mut sum = 0;
-      for y in 0..h {
-        for x in 0..w {
-          let cell_x = (12 + (x << xdec)) / 8;
-          let cell_y = (4 + (y << ydec)) / 8;
-          sum += 3 * cell_x + 7 * cell_y + 1;
-        }
-      }
-      let value = mean_tx_distortion_scale(offset, xdec, ydec, w, h, |bo| {
-        (3 * (bo.0.x / 2) + 7 * (bo.0.y / 2) + 1) as f64
-      });
-      assert_eq!(value, sum as f64 / (w * h) as f64);
     }
-    assert_eq!(
-      mean_tx_distortion_scale(origin, 1, 0, 0, 4, |_| panic!()),
-      1.0
+  }
+
+  #[test]
+  fn coeff_opt_lambda_uses_transform_cells_and_plane_metric() {
+    let mut config = EncoderConfig::with_speed_preset(2);
+    config.width = 17;
+    config.height = 8;
+    config.tune = Tune::Psychovisual;
+    config.speed_settings.transform.tx_domain_distortion = false;
+    let sequence = Arc::new(Sequence::new(&config));
+    let mut fi = FrameInvariants::<u8>::new_key_frame(
+      Arc::new(config),
+      sequence,
+      0,
+      Box::new([]),
     );
+    fi.base_q_idx = 100;
+    let bo = |x| PlaneBlockOffset(BlockOffset { x, y: 0 });
+    let base = coeff_opt_lambda(&fi, bo(0), 8, 8, 0);
+    let data = fi.coded_frame_data.as_mut().unwrap();
+    data.distortion_scales[1] = DistortionScale::from(4.0);
+    data.activity_scales[1] = DistortionScale::from(2.0);
+    assert_eq!(coeff_opt_lambda(&fi, bo(0), 8, 8, 0), base);
+    let temporal = (base as f64 / 4.0).round();
+    assert_eq!(coeff_opt_lambda(&fi, bo(2), 8, 8, 1), temporal as u64);
+    assert_eq!(
+      coeff_opt_lambda(&fi, bo(2), 8, 8, 0),
+      (temporal / 2.0).round() as u64
+    );
+    // A subsampled plane's 8x4 transform covers two luma importance cells.
+    assert_eq!(coeff_opt_lambda(&fi, bo(0), 16, 8, 1), (base + 1) / 2);
+    assert_eq!(coeff_opt_lambda(&fi, bo(4), 1, 8, 0), base);
+    assert_eq!(coeff_opt_lambda(&fi, bo(4), 0, 8, 0), base);
   }
 
   #[test]

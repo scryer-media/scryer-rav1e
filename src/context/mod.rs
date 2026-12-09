@@ -63,7 +63,9 @@ mod superblock_unit;
 pub use superblock_unit::*;
 
 mod coeff_rate;
-pub(crate) use coeff_rate::{CoeffRateModel, COEFF_RATE_BITS};
+pub(crate) use coeff_rate::CoeffRateModel;
+#[cfg(test)]
+pub(crate) use coeff_rate::COEFF_RATE_BITS;
 
 mod transform_unit;
 pub use transform_unit::TxClass::*;
