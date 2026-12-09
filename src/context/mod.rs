@@ -71,6 +71,9 @@ pub use block_unit::*;
 
 mod frame_header;
 
+mod motion_mode;
+pub use motion_mode::*;
+
 #[derive(Debug, Default)]
 pub struct FieldMap {
   map: Vec<(&'static str, usize, usize)>,

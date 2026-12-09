@@ -104,6 +104,7 @@ mod levels;
 mod lrf;
 mod mc;
 mod me;
+mod obmc;
 mod rate;
 mod recon_intra;
 mod scan_order;
@@ -112,6 +113,9 @@ mod stats;
 #[doc(hidden)]
 pub mod tiling;
 mod token_cdfs;
+mod warp;
+
+mod global_motion;
 
 mod api;
 mod frame;

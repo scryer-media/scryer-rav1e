@@ -800,9 +800,13 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
     self.write_bit(fi.use_reduced_tx_set)?; // reduced tx
 
     // global motion
+    // libaom: write_global_motion, write_global_motion_params
     if !fi.intra_only {
+      let prev = crate::global_motion::prev_params(fi);
       for i in 0..7 {
-        let mode = fi.globalmv_transformation_type[i];
+        let gm = &fi.global_motion[i];
+        let mode = gm.wmtype;
+        debug_assert_eq!(mode, fi.globalmv_transformation_type[i]);
         self.write_bit(mode != GlobalMVMode::IDENTITY)?;
         if mode != GlobalMVMode::IDENTITY {
           self.write_bit(mode == GlobalMVMode::ROTZOOM)?;
@@ -810,33 +814,13 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
             self.write_bit(mode == GlobalMVMode::TRANSLATION)?;
           }
         }
-        match mode {
-          GlobalMVMode::IDENTITY => { /* Nothing to do */ }
-          GlobalMVMode::TRANSLATION => {
-            let mv_x = 0;
-            let mv_x_ref = 0;
-            let mv_y = 0;
-            let mv_y_ref = 0;
-            let bits = 12 - 6 + 3 - !fi.allow_high_precision_mv as u8;
-            let bits_diff = 12 - 3 + fi.allow_high_precision_mv as u8;
-            BCodeWriter::write_s_refsubexpfin(
-              self,
-              (1 << bits) + 1,
-              3,
-              mv_x_ref >> bits_diff,
-              mv_x >> bits_diff,
-            )?;
-            BCodeWriter::write_s_refsubexpfin(
-              self,
-              (1 << bits) + 1,
-              3,
-              mv_y_ref >> bits_diff,
-              mv_y >> bits_diff,
-            )?;
-          }
-          GlobalMVMode::ROTZOOM => unimplemented!(),
-          GlobalMVMode::AFFINE => unimplemented!(),
-        };
+        for (n, r, v) in crate::global_motion::coded_params(
+          gm,
+          &prev[i],
+          fi.allow_high_precision_mv,
+        ) {
+          BCodeWriter::write_s_refsubexpfin(self, n, 3, r, v)?;
+        }
       }
     }
 

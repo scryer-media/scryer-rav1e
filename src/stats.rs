@@ -30,6 +30,10 @@ pub struct EncoderStats {
   /// contributes no new frame header choice.
   #[serde(default)]
   pub interp_frame_counts: [usize; 4],
+  /// Blocks with a coded motion mode choosing simple translation, OBMC or
+  /// local warped motion.
+  #[serde(default)]
+  pub motion_mode_counts: [usize; 3],
   #[cfg(test)]
   #[serde(skip)]
   pub(crate) interp_filter_masks: [u16; 2],
@@ -70,6 +74,7 @@ impl Default for EncoderStats {
       interp_filter_counts: [0; 3],
       interp_motion_counts: [0; 2],
       interp_frame_counts: [0; 4],
+      motion_mode_counts: [0; 3],
       #[cfg(test)]
       interp_filter_masks: [0; 2],
       #[cfg(test)]
@@ -140,6 +145,11 @@ impl AddAssign<&Self> for EncoderStats {
     }
     for (s, v) in
       self.interp_filter_counts.iter_mut().zip(rhs.interp_filter_counts)
+    {
+      *s += v;
+    }
+    for (s, v) in
+      self.motion_mode_counts.iter_mut().zip(rhs.motion_mode_counts)
     {
       *s += v;
     }

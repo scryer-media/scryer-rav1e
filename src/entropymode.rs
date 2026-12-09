@@ -730,7 +730,6 @@ pub static default_wedge_idx_cdf: [[u16; 16]; BlockSize::BLOCK_SIZES_ALL] =
     ],
   ]);
 
-#[allow(unused)]
 pub static default_motion_mode_cdf: [[u16;
   MotionMode::MOTION_MODES as usize];
   BlockSize::BLOCK_SIZES_ALL] = cdf_2d([
@@ -758,7 +757,6 @@ pub static default_motion_mode_cdf: [[u16;
   [29742, 31203],
 ]);
 
-#[allow(unused)]
 pub static default_obmc_cdf: [[u16; 2]; BlockSize::BLOCK_SIZES_ALL] =
   cdf_2d([
     [16384],

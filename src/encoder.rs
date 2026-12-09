@@ -25,6 +25,7 @@ use crate::context::*;
 use crate::deblock::*;
 use crate::ec::*;
 use crate::frame::*;
+use crate::global_motion::{global_warp, GlobalMotion};
 use crate::header::*;
 use crate::lrf::*;
 use crate::mc::{FilterMode, MotionVector};
@@ -32,6 +33,7 @@ use crate::me::*;
 use crate::partition::PartitionType::*;
 use crate::partition::RefType::*;
 use crate::partition::*;
+use crate::predict::MotionMode;
 use crate::predict::{
   luma_ac, AngleDelta, InterCompoundBuffers, IntraEdgeFilterParameters,
   IntraParam, PredictionMode,
@@ -47,6 +49,9 @@ use crate::stats::EncoderStats;
 use crate::tiling::*;
 use crate::transform::*;
 use crate::util::*;
+use crate::warp::{
+  find_samples, local_warp_model, warp_plane, warps_chroma, WarpModel,
+};
 use crate::wasm_bindgen::*;
 
 mod partition_search;
@@ -92,6 +97,7 @@ pub struct ReferenceFrame<T: Pixel> {
   pub(crate) temporal_counts: [usize; 3],
   pub output_frameno: u64,
   pub segmentation: SegmentationState,
+  pub global_motion: [GlobalMotion; INTER_REFS_PER_FRAME],
 }
 
 #[derive(Debug, Clone, Default)]
@@ -313,7 +319,7 @@ impl Sequence {
       enable_order_hint: !config.still_picture,
       enable_jnt_comp: false,
       enable_ref_frame_mvs: config.temporal_mv && !config.still_picture,
-      enable_warped_motion: false,
+      enable_warped_motion: config.motion_modes && !config.still_picture,
       enable_superres: false,
       enable_cdef: config.speed_settings.cdef && enable_restoration_filters,
       enable_restoration: config.speed_settings.lrf
@@ -598,6 +604,7 @@ pub struct FrameInvariants<T: Pixel> {
   pub use_prev_frame_mvs: bool,
   pub partition_range: PartitionRange,
   pub globalmv_transformation_type: [GlobalMVMode; INTER_REFS_PER_FRAME],
+  pub global_motion: [GlobalMotion; INTER_REFS_PER_FRAME],
   pub num_tg: usize,
   pub large_scale_tile: bool,
   pub disable_cdf_update: bool,
@@ -851,6 +858,7 @@ impl<T: Pixel> FrameInvariants<T> {
       partition_range: config.speed_settings.partition.partition_range,
       globalmv_transformation_type: [GlobalMVMode::IDENTITY;
         INTER_REFS_PER_FRAME],
+      global_motion: [GlobalMotion::IDENTITY; INTER_REFS_PER_FRAME],
       num_tg: 1,
       large_scale_tile: false,
       disable_cdf_update: false,
@@ -863,7 +871,8 @@ impl<T: Pixel> FrameInvariants<T> {
       projected_field: None,
       skip_mode_refs: None,
       is_filter_switchable: sequence.enable_dual_filter,
-      is_motion_mode_switchable: false, // 0: only the SIMPLE motion mode will be used.
+      // Lets each inter block signal its motion mode.
+      is_motion_mode_switchable: config.motion_modes && !config.still_picture,
       disable_frame_end_update_cdf: sequence.reduced_still_picture_hdr,
       allow_warped_motion: false,
       cdef_search_method: if config.cdef_search && sequence.enable_cdef {
@@ -968,6 +977,9 @@ impl<T: Pixel> FrameInvariants<T> {
 
     fi.use_ref_frame_mvs =
       fi.sequence.enable_ref_frame_mvs && !fi.error_resilient;
+    // AV1: allow_warped_motion is coded only without error resilience.
+    fi.allow_warped_motion =
+      fi.sequence.enable_warped_motion && !fi.error_resilient;
     fi.frame_size_override_flag = if fi.frame_type == FrameType::SWITCH {
       true
     } else if fi.sequence.reduced_still_picture_hdr {
@@ -1125,6 +1137,7 @@ impl<T: Pixel> FrameInvariants<T> {
       use_prev_frame_mvs: self.use_prev_frame_mvs,
       partition_range: self.partition_range,
       globalmv_transformation_type: self.globalmv_transformation_type,
+      global_motion: self.global_motion,
       num_tg: self.num_tg,
       large_scale_tile: self.large_scale_tile,
       disable_cdf_update: self.disable_cdf_update,
@@ -1646,8 +1659,8 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
 pub fn motion_compensate<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, luma_mode: PredictionMode, ref_frames: [RefType; 2],
-  mvs: [MotionVector; 2], filters: [FilterMode; 2], bsize: BlockSize,
-  tile_bo: TileBlockOffset, luma_only: bool,
+  mvs: [MotionVector; 2], filters: [FilterMode; 2], motion_mode: MotionMode,
+  bsize: BlockSize, tile_bo: TileBlockOffset, luma_only: bool,
 ) {
   debug_assert!(!luma_mode.is_intra());
 
@@ -1669,6 +1682,13 @@ pub fn motion_compensate<T: Pixel>(
       0
     };
 
+  // dav1d: derive_warpmv; a block without a valid model uses translation.
+  let warp = (motion_mode == MotionMode::WARPED_CAUSAL)
+    .then(|| warp_model(ts, cw, bsize, tile_bo, ref_frames[0], mvs[0]))
+    .flatten()
+    // dav1d: mc (gmv_warp_allowed)
+    .or_else(|| global_warp(fi, luma_mode, ref_frames[0], bsize));
+  let frame_bo = ts.to_frame_block_offset(tile_bo).0;
   let luma_tile_rect = ts.tile_rect();
   let compound_buffer = &mut ts.inter_compound_buffers;
   for p in 0..num_planes {
@@ -1684,6 +1704,21 @@ pub fn motion_compensate<T: Pixel>(
     let tile_rect = luma_tile_rect.decimated(xdec, ydec);
 
     let area = Area::BlockStartingAt { bo: tile_bo.0 };
+    if let Some(model) =
+      warp.as_ref().filter(|_| p == 0 || warps_chroma(bsize, xdec, ydec))
+    {
+      warp_plane(
+        fi,
+        p,
+        ref_frames[0],
+        model,
+        (frame_bo.x * MI_SIZE, frame_bo.y * MI_SIZE),
+        &mut rec.subregion_mut(area),
+        plane_bsize.width(),
+        plane_bsize.height(),
+      );
+      continue;
+    }
     predict_inter_plane(
       fi,
       tile_rect,
@@ -1702,6 +1737,38 @@ pub fn motion_compensate<T: Pixel>(
       tile_bo,
       compound_buffer,
     );
+  }
+  if motion_mode == MotionMode::OBMC_CAUSAL {
+    overlap_neighbours(fi, ts, cw, bsize, tile_bo, num_planes);
+  }
+}
+
+/// The local warp model of a block from its neighbours as coded so far.
+///
+/// libaom: av1_findSamples, av1_selectSamples, av1_find_projection
+pub(crate) fn warp_model<T: Pixel>(
+  ts: &TileStateMut<'_, T>, cw: &ContextWriter, bsize: BlockSize,
+  tile_bo: TileBlockOffset, ref_frame: RefType, mv: MotionVector,
+) -> Option<WarpModel> {
+  let samples =
+    find_samples(&cw.bc.blocks.as_const(), tile_bo, bsize, ref_frame);
+  local_warp_model(&samples, bsize, mv, ts.to_frame_block_offset(tile_bo).0)
+}
+
+/// Blend the above and left neighbours' motion into the block's prediction.
+///
+/// libaom: av1_build_obmc_inter_predictors_sb; dav1d: obmc
+fn overlap_neighbours<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>, cw: &ContextWriter,
+  bsize: BlockSize, tile_bo: TileBlockOffset, num_planes: usize,
+) {
+  use crate::obmc::{ObmcPreds, Overlaps};
+  let overlaps = Overlaps::new(&cw.bc.blocks.as_const(), tile_bo, bsize);
+  let preds = ObmcPreds::new(fi, ts, &overlaps, tile_bo, bsize, num_planes);
+  for p in 0..num_planes {
+    let rec = &mut ts.rec.planes[p];
+    let mut dst = rec.subregion_mut(Area::BlockStartingAt { bo: tile_bo.0 });
+    preds.blend(p, &mut dst, &overlaps, bsize, fi.cpu_feature_level);
   }
 }
 
@@ -1846,9 +1913,10 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
   cw: &mut ContextWriter, w: &mut W, luma_mode: PredictionMode,
   chroma_mode: PredictionMode, angle_delta: AngleDelta,
   ref_frames: [RefType; 2], mvs: [MotionVector; 2], filters: [FilterMode; 2],
-  bsize: BlockSize, tile_bo: TileBlockOffset, decision: impl Into<BlockSkip>,
-  cfl: CFLParams, tx_size: TxSize, tx_type: TxType, mode_context: usize,
-  mv_stack: &[CandidateMV], rdo_type: RDOType, need_recon_pixel: bool,
+  motion_mode: MotionMode, bsize: BlockSize, tile_bo: TileBlockOffset,
+  decision: impl Into<BlockSkip>, cfl: CFLParams, tx_size: TxSize,
+  tx_type: TxType, mode_context: usize, mv_stack: &[CandidateMV],
+  rdo_type: RDOType, need_recon_pixel: bool,
   enc_stats: Option<&mut EncoderStats>,
 ) -> (bool, ScaledDistortion) {
   let decision = decision.into();
@@ -1870,8 +1938,41 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
   if is_inter {
     assert!(luma_mode == chroma_mode);
   };
+  // AV1: a motion mode is read only where read_motion_mode reads one.
+  let motion_mode_coded = is_inter
+    && !skip_mode
+    && motion_mode_signalled(
+      fi,
+      &cw.bc.blocks.as_const(),
+      tile_bo,
+      bsize,
+      luma_mode,
+      ref_frames,
+    );
+  let motion_mode = if motion_mode_coded {
+    motion_mode
+  } else {
+    MotionMode::SIMPLE_TRANSLATION
+  };
+  // libaom: motion_mode_allowed admits warped motion with at least one
+  // sample; a model the decoder would reject is coded as translation.
+  let warp_allowed = motion_mode_coded
+    && fi.allow_warped_motion
+    && fi.force_integer_mv == 0
+    && !find_samples(&cw.bc.blocks.as_const(), tile_bo, bsize, ref_frames[0])
+      .is_empty();
+  let motion_mode = if motion_mode == MotionMode::WARPED_CAUSAL
+    && (!warp_allowed
+      || warp_model(ts, cw, bsize, tile_bo, ref_frames[0], mvs[0]).is_none())
+  {
+    MotionMode::SIMPLE_TRANSLATION
+  } else {
+    motion_mode
+  };
+  // libaom: av1_is_interp_needed is false for warped motion.
   let signal_filters = fi.is_filter_switchable
     && !skip_mode
+    && motion_mode != MotionMode::WARPED_CAUSAL
     && luma_mode.needs_interp_filter(
       bsize,
       ref_frames,
@@ -1879,6 +1980,8 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
     );
   let filters = if fi.is_filter_switchable && !signal_filters {
     [FilterMode::REGULAR; 2]
+  } else if motion_mode == MotionMode::WARPED_CAUSAL {
+    [fi.default_filter; 2]
   } else {
     filters
   };
@@ -1908,6 +2011,11 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
   cw.bc.blocks.set_ref_frames(tile_bo, bsize, ref_frames);
   cw.bc.blocks.set_motion_vectors(tile_bo, bsize, mvs);
   cw.bc.blocks.set_interp_filters(tile_bo, bsize, filters);
+  cw.bc.blocks.set_motion_mode(
+    tile_bo,
+    bsize,
+    motion_mode_coded.then_some(motion_mode),
+  );
 
   //write_q_deltas();
   if cw.bc.code_deltas
@@ -1957,10 +2065,17 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
         }
       }
 
+      // libaom: setup_ref_mv_list pads the stack with gm_mv_candidates
+      let tgmv = crate::global_motion::global_mvs(
+        fi,
+        ref_frames,
+        bsize,
+        ts.to_frame_block_offset(tile_bo).0,
+      );
       let ref_mvs = if num_mv_found > 0 {
         [mv_stack[ref_mv_idx].this_mv, mv_stack[ref_mv_idx].comp_mv]
       } else {
-        [MotionVector::default(); 2]
+        tgmv
       };
 
       let mv_precision = if fi.force_integer_mv != 0 {
@@ -2005,17 +2120,18 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
           assert!(mv_stack[ref_mv_idx].this_mv.row == mvs[0].row);
           assert!(mv_stack[ref_mv_idx].this_mv.col == mvs[0].col);
         } else {
-          assert!(0 == mvs[0].row);
-          assert!(0 == mvs[0].col);
+          assert_eq!(mvs[0], tgmv[0]);
         }
       } else if luma_mode == PredictionMode::NEARESTMV {
         if mv_stack.is_empty() {
-          assert_eq!(mvs[0].row, 0);
-          assert_eq!(mvs[0].col, 0);
+          assert_eq!(mvs[0], tgmv[0]);
         } else {
           assert_eq!(mvs[0].row, mv_stack[0].this_mv.row);
           assert_eq!(mvs[0].col, mv_stack[0].this_mv.col);
         }
+      }
+      if motion_mode_coded {
+        cw.write_motion_mode(w, bsize, motion_mode, warp_allowed);
       }
       if signal_filters {
         cw.write_interp_filters(w, tile_bo, ref_frames, filters);
@@ -2140,7 +2256,17 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
 
   if is_inter {
     motion_compensate(
-      fi, ts, cw, luma_mode, ref_frames, mvs, filters, bsize, tile_bo, false,
+      fi,
+      ts,
+      cw,
+      luma_mode,
+      ref_frames,
+      mvs,
+      filters,
+      motion_mode,
+      bsize,
+      tile_bo,
+      false,
     );
     write_tx_tree(
       fi,
@@ -2557,6 +2683,7 @@ pub fn encode_block_with_modes<T: Pixel, W: Writer>(
     ref_frames,
     mvs,
     mode_decision.interp_filters,
+    mode_decision.motion_mode,
     bsize,
     tile_bo,
     skip,
@@ -3053,8 +3180,48 @@ fn encode_partition_topdown<T: Pixel, W: Writer>(
             && mvs[0].col == 0
             && mvs[1].row == 0
             && mvs[1].col == 0
+            && ref_frames.iter().all(|r| {
+              fi.global_motion[r.to_index()].wmtype == GlobalMVMode::IDENTITY
+            })
           {
             mode_luma = PredictionMode::GLOBAL_GLOBALMV;
+          }
+          mode_chroma = mode_luma;
+        } else if !is_compound
+          && mode_luma != PredictionMode::GLOBALMV
+          && fi.global_motion[ref_frames[0].to_index()].wmtype
+            != GlobalMVMode::IDENTITY
+        {
+          // A reference with a model: GLOBALMV would change the prediction,
+          // so only a stack entry, padded with the global vector as the
+          // decoder pads it, can replace NEWMV.
+          // libaom: setup_ref_mv_list (gm_mv_candidates padding)
+          let tgmv = crate::global_motion::global_mvs(
+            fi,
+            ref_frames,
+            bsize,
+            ts.to_frame_block_offset(tile_bo).0,
+          );
+          mode_luma = PredictionMode::NEWMV;
+          for (k, m) in [
+            PredictionMode::NEARESTMV,
+            PredictionMode::NEAR0MV,
+            PredictionMode::NEAR1MV,
+            PredictionMode::NEAR2MV,
+          ]
+          .into_iter()
+          .enumerate()
+          {
+            let cand = if k < mv_stack.len() {
+              mv_stack[k].this_mv
+            } else if k < 2 {
+              tgmv[0]
+            } else {
+              continue;
+            };
+            if cand == mvs[0] {
+              mode_luma = m;
+            }
           }
           mode_chroma = mode_luma;
         } else if !is_compound && mode_luma != PredictionMode::GLOBALMV {
@@ -3117,6 +3284,7 @@ fn encode_partition_topdown<T: Pixel, W: Writer>(
         ref_frames,
         mvs,
         part_decision.interp_filters,
+        part_decision.motion_mode,
         bsize,
         tile_bo,
         skip,
@@ -3370,6 +3538,23 @@ fn encode_tile_group<T: Pixel>(
   }
   for tile_stats in stats {
     fs.enc_stats += &tile_stats;
+  }
+  // Count each final block once, at its top-left 4x4, after every partition
+  // trial has been rolled back.
+  if fi.is_motion_mode_switchable {
+    for y in 0..blocks.rows {
+      for (x, b) in blocks[y].iter().enumerate() {
+        if b.n4_w > 0
+          && b.n4_h > 0
+          && x % b.n4_w as usize == 0
+          && y % b.n4_h as usize == 0
+        {
+          if let Some(m) = b.motion_mode {
+            fs.enc_stats.motion_mode_counts[m as usize] += 1;
+          }
+        }
+      }
+    }
   }
   #[cfg(test)]
   for y in 0..blocks.rows {
@@ -4074,6 +4259,7 @@ pub fn encode_frame<T: Pixel>(
     fs.segmentation = get_initial_segmentation(fi);
     segmentation_optimize(fi, fs);
   }
+  crate::global_motion::estimate_global_motion(fi, &fs.input, inter_cfg);
   let (tile_group, fixed_filter) = encode_tile_group(fi, fs, inter_cfg);
   if fi.frame_type.has_inter() {
     fs.enc_stats.interp_frame_counts
@@ -4139,6 +4325,7 @@ pub fn update_rec_buffer<T: Pixel>(
     temporal_counts: fs.enc_stats.temporal_counts,
     output_frameno,
     segmentation: fs.segmentation,
+    global_motion: fi.global_motion,
   });
   for i in 0..REF_FRAMES {
     if (fi.refresh_frame_flags & (1 << i)) != 0 {

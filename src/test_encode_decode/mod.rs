@@ -32,6 +32,8 @@ mod aom;
 mod cdef;
 #[cfg(feature = "decode_test_dav1d")]
 mod dav1d;
+#[cfg(test)]
+mod motion_mode;
 mod partition;
 #[cfg(test)]
 mod temporal;
